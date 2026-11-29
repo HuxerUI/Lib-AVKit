@@ -6,7 +6,7 @@ The Lib-AVKit design separates a headless C++ production engine, embeddable Huxe
 
 ## Capture, preview, and project export
 
-`CameraRecording` receives camera textures through Lib-Camera's frame processor. `Record` acquires confirmed microphone PCM through AudioCapture, aligns the clocks, and supervises the take until it finishes. Capture shows and encodes the same completed composite. The current preview can also be saved as a composed JPEG. The recorder can renegotiate a failed first platform texture transfer before admitting video and audio to the encoder.
+The workbench applies live visual effects through Lib-Camera's frame processor and live voice effects through Lib-AudioCapture's PCM processor. Camera synchronizes those outputs and records them to MP4. The current composed preview can also be saved as a JPEG.
 
 `TimelinePreviewSession` owns playback, seek, frame sampling and renderer lifetime. Register the presentation callback when creating the session. Use `ApplyProject` to install a revision, `Seek` to move the playhead without changing the requested play state, and `Play` and `Pause` to control transport. `SetTransform` and `SetTransformDelta` change the layout of a paused frame using its retained media sample. The session combines pending commands and cancels superseded presentations. Each presentation carries the project revision, frame sequence, PTS, and the request ID of any applied temporary transform. Use `PreviewFrame::FindLayout` to query a target or `PreviewFrame::HitTest` to find the topmost editable target at a canvas position. Where the platform supports deferred publication, the host commits the prepared texture and uses its matching layout on the UI sequence. An in-playback seek resets the PCM epoch and reuses valid prepared decode windows.
 
@@ -36,12 +36,12 @@ Core reuses the HuxerUI SDK's `File`, `FileReference`, `RawAsset`, `ImageAsset`,
 
 ### Capture, voice effects, and recording
 
-1. **Start capture.** Call `UseAvKitCapture` in a HuxerUI composition. Video and audio devices use `camera::CameraOptions` and `audio::CaptureOptions`, respectively. The host requests permission, the composition owns the capture lifecycle, and `Camera()` exposes existing controls such as focus and lighting.
-2. **Select and edit a scene.** Register the scene assets in a `ResourceCatalog` before opening the session. In one transaction, `CaptureSession::EditAsync` can apply a scene template, add stickers manually, adjust existing beauty effects, and select voice effects and background music. Visual and audio effects share the same instance data format and validate their targets by domain. Applying a template publishes a new revision after its models and textures are ready. Override template node parameters by stable instance ID. User-added items have their own instances and layouts, so their effects can carry over when changing templates.
-3. **Record the current scene.** `RecordVideoAsync` takes a destination and a `RecordingRequest`. An optional `RecordingAudio` specifies both the audio source and encoding settings. The microphone signal passes through voice effects, gain, and envelopes before mixing with the independent background music branch. Preview and recording use the same scene revision. JS and ECS can update sticker-local transforms each frame.
-4. **Stop and import.** `PauseRecording` and `ResumeRecording` control the intervals included in the recording. `StopRecording` requests finalization, and the caller awaits the original recording task for its `MovieResult`. Local files and file references can be imported directly into an edit. To support changing the original beauty or voice effects after recording, retain the raw video, dry audio, and intervals in which each scene revision took effect. Single-file and segmented modes determine how the output is muxed.
+1. **Start capture.** Use `camera::UseCamera` and `audio::UseAudioCapture` in a HuxerUI composition. The host requests device permissions and registers the visual and PCM processors in the respective options.
+2. **Apply effects.** Register scene assets in a `ResourceCatalog` and evaluate the AVKit scene for each incoming camera frame. Process the microphone block in the PCM callback. The workbench keeps the current sticker and voice settings in the processor instances.
+3. **Record.** Call `CameraSession::RecordVideoAsync` with the destination and microphone session once the PCM format is available. The Camera session uses the processed frames for preview and recording.
+4. **Stop and import.** Use `PauseRecording`, `ResumeRecording`, and `StopRecording` on the Camera session. Await the original recording task before importing the MP4 into an edit.
 
-Still photography uses the same capture session. `OriginalStill` returns a separate JPEG from Camera. `ProcessedStill` freezes the scene at shutter time, decodes the still JPEG, runs analysis and rendering again, and encodes the result. `PreviewSnapshot` uses a completed preview frame. Camera defines the flash, orientation, and capture dimensions for still photos. Once the file is ready, a separate Lib-Media `SaveImageAsync` or `SaveVideoAsync` call can publish it to the media library. [Camera photo capture contract](../../Lib-Camera/include/huxerui/camera.h#L481-L506) · [Media library publishing](../../Lib-Media/include/huxerui/media_library.h#L288-L314)
+The workbench saves a snapshot of the latest composed preview as a JPEG. Camera also exposes a still-photo API for native camera capture. [Camera photo capture contract](../../Lib-Camera/include/huxerui/camera.h#L481-L506)
 
 ### One-click assembly and manual editing
 
@@ -86,7 +86,7 @@ The following C++20 declarations compose in document order and define the interf
 
 namespace huxerui::avkit {
 
-enum class ErrorCode { InvalidRequest, Unsupported, ClockUnavailable, Busy, StaleRevision,
+enum class ErrorCode { InvalidRequest, Unsupported, Busy, StaleRevision,
                        Interrupted, Canceled, Processing, Io };
 struct Error { ErrorCode code; std::string message; };
 template<class T> using AvKitResult = huxerui::Result<T, Error>;
@@ -435,7 +435,7 @@ Cache keys include the retained catalog media record, local file metadata, track
 
 ## Production sessions and output
 
-Recording and export share container, video, and delivery settings. With `RecordingRequest::audio` omitted, the output is silent. When set, it specifies both the recording audio source and output settings such as AAC. `ExportRequest::audio` controls whether to encode the evaluated project audio. The media adapter determines the pixel layout, memory location, and negotiated format for encoding.
+Project export uses container, video, and delivery settings. `ExportRequest::audio` controls whether to encode the evaluated project audio. The media adapter determines the pixel layout, memory location, and negotiated format for encoding.
 
 ```cpp
 namespace huxerui::avkit {
@@ -469,14 +469,6 @@ struct MovieOutput {
     StreamDelivery delivery{StreamDelivery::AfterFinish};
     CodecPolicy codec_policy{CodecPolicy::Auto};
 };
-enum class RecordingMode { SingleFile, Segmented };
-enum class RecordingAudioSource { Microphone, Music, Mix };
-struct RecordingAudio { RecordingAudioSource source; AudioOutput output; };
-struct RecordingRequest {
-    MovieOutput output;
-    std::optional<RecordingAudio> audio;
-    RecordingMode mode{RecordingMode::SingleFile};
-};
 struct ExportRequest { MovieOutput output; TimeRange range; std::optional<AudioOutput> audio; };
 using MovieDestination = std::variant<File, RandomAccessStream, OutputStream>;
 struct StreamReceipt { std::uint64_t bytes_written; };
@@ -499,24 +491,6 @@ public:
     virtual WorkProgress Progress() const = 0;
 };
 
-struct SceneSnapshot {
-    std::uint64_t revision;
-    VisualState visual;
-    AudioState microphone;
-    std::optional<ResourceRef> music;
-    AudioState music_mix;
-    std::optional<Ducking> ducking;
-};
-class CaptureEdit {
-public:
-    VisualEdit& Visual();
-    AudioEdit& Microphone();
-    void SetMusic(std::optional<ResourceRef> music);
-    AudioEdit& Music();
-    void SetDucking(std::optional<Ducking> ducking);
-};
-
-class RealtimeSession;
 class TimelineSession;
 class CodecProvider;
 namespace render { class RenderBackend; }
@@ -530,8 +504,6 @@ public:
     AvKitResult<std::shared_ptr<Project>> OpenProject(ProjectSource source);
     AvKitResult<void> SaveProject(std::shared_ptr<const ProjectSnapshot> project, ProjectSource target);
     AvKitResult<ResourceRef> Import(Project& project, ImportSource source, ImportMode mode);
-    AvKitResult<std::shared_ptr<RealtimeSession>> OpenRealtime(PixelSize canvas,
-                                                               std::function<void()> wakeup = {});
     AvKitResult<std::shared_ptr<TimelineSession>> OpenTimeline(
         std::shared_ptr<const ProjectSnapshot> project, std::function<void()> wakeup = {});
     AvKitResult<std::shared_ptr<ResultJob<ThumbnailStrip>>> StartThumbnails(
@@ -551,45 +523,19 @@ AvKitResult<std::shared_ptr<Engine>> CreateEngine(
 }
 ```
 
-`ResultJob` returns an empty value from `TryTakeResult` while work is pending and delivers a result or failure once. `Cancel` requests termination. Production jobs also expose progress through `MovieJob`. For regular files, stage the successfully muxed output before delivering it according to the destination's commit semantics. `AfterFinish` can also copy a muxed file to a provider or stream. `Direct` requires compatible write capabilities, and the receiver retains any prefix already written. The first release accepts a local `File` for segmented recording and returns the recording time offset of each completed segment. An interruption can return usable output with its cause. Return an error when no usable output exists. Recording follows the source cadence by default. The recording configuration can specify a fixed frame rate. Export requires a target frame interval or preset.
+`ResultJob` returns an empty value from `TryTakeResult` while work is pending and delivers a result or failure once. `Cancel` requests termination. Export jobs also expose progress through `MovieJob`. For regular files, stage the successfully muxed output before delivering it according to the destination's commit semantics. `AfterFinish` can also copy a muxed file to a provider or stream. `Direct` requires compatible write capabilities, and the receiver retains any prefix already written. Export requires a target frame interval or preset.
 
 ### HuxerUI entry points
 
-The UI suite uses `Task` to bridge Core jobs, device controls, and asynchronous file providers. Codec and GPU work runs on its designated execution sequence. Edit callbacks run on the caller's side. The session serializes resource preparation and edit commits. A successful live edit returns a new scene revision. Video and DSP select revisions by their effective time. Canceling preparation can preserve the current scene. Asynchronous results from earlier revisions retire by generation.
+The UI suite uses `Task` to bridge Core jobs and asynchronous file providers. Codec and GPU work runs on its designated execution sequence. Edit callbacks run on the caller's side. Asynchronous results from earlier project revisions retire by generation.
 
 ```cpp
-#include <huxerui/audiocapture.h>
-#include <huxerui/camera.h>
 #include <huxerui/media_playback.h>
 #include <huxerui/task.h>
 
 namespace huxerui::avkit {
 
-enum class PhotoMode { OriginalStill, ProcessedStill, PreviewSnapshot };
-struct PhotoRequest {
-    PhotoMode mode{PhotoMode::OriginalStill};
-    camera::PhotoOptions camera_options;
-    std::optional<PixelSize> processed_size;
-};
 using UiMovieDestination = std::variant<File, FileReference, RandomAccessStream, OutputStream, AsyncOutputStream>;
-enum class RecordingRoute { Auto, Camera, AvKit };
-
-class CaptureSession {
-public:
-    camera::CameraSession Camera() const;
-    std::optional<audio::CaptureStatus> MicrophoneStatus() const;
-    std::shared_ptr<ExternalTexture> PreviewTexture() const;
-    std::shared_ptr<const SceneSnapshot> SnapshotScene() const;
-    Task<AvKitResult<std::shared_ptr<const SceneSnapshot>>> EditAsync(std::function<void(CaptureEdit&)> changes);
-    Task<AvKitResult<ImageAsset>> CapturePhotoAsync(PhotoRequest request);
-    Task<AvKitResult<MovieResult>> RecordVideoAsync(UiMovieDestination target, RecordingRequest request,
-                                                  RecordingRoute route = RecordingRoute::Auto);
-    WorkProgress RecordingProgress() const;
-    std::optional<RecordingRoute> ActiveRecordingRoute() const;
-    AvKitResult<void> PauseRecording();
-    AvKitResult<void> ResumeRecording();
-    AvKitResult<void> StopRecording();
-};
 
 class EditSession {
 public:
@@ -601,9 +547,6 @@ public:
     std::shared_ptr<ExternalTexture> PreviewTexture() const;
 };
 
-[[huxerui::composable]]
-CaptureSession UseAvKitCapture(Engine& engine, camera::CameraOptions options,
-                              std::optional<audio::CaptureOptions> microphone = {});
 AvKitResult<std::shared_ptr<EditSession>> OpenEditorPreview(Engine& engine,
                                                           std::shared_ptr<const ProjectSnapshot> project);
 Task<AvKitResult<ResourceRef>> ImportAsync(Engine& engine, std::shared_ptr<Project> project,
@@ -627,13 +570,11 @@ Task<AvKitResult<MovieResult>> ExportAsync(Engine& engine, std::shared_ptr<const
 
 ### Recording clock and audio
 
-Each recording holds one microphone reader. Camera-managed recording uses H.264, optional AAC-LC, and the corresponding MP4 layout under Camera's public contract. A visual effect must return the matching frame within the synchronous frame callback. This route can accept processed PCM that preserves `PcmTiming::CaptureTime`. Changing the AudioCapture processor factory restarts capture. Live parameter changes use the current processor instance at block boundaries. AVKit manages mixing with background music, complex live scenes, and hardware and software codec selection. `Auto` validates active effects, audio sources, clocks, and output settings before opening the destination. [Camera-managed recording](../../Lib-Camera/include/huxerui/camera.h#L508-L542) · [AudioCapture PCM contract](../../Lib-AudioCapture/include/huxerui/audiocapture.h#L112-L148)
+Camera owns the microphone reader and the recording clock. It writes H.264 video and, when a microphone is supplied, AAC-LC audio to MP4. The synchronous frame callback supplies the processed picture. The PCM processor preserves `PcmTiming::CaptureTime` and the sample count so Camera can match audio to video. Changing the AudioCapture processor factory restarts capture. Live parameter changes use the current processor instance at block boundaries. [Camera recording contract](../../Lib-Camera/include/huxerui/camera.h#L508-L542) · [AudioCapture PCM contract](../../Lib-AudioCapture/include/huxerui/audiocapture.h#L112-L148)
 
-AVKit-managed camera and microphone recording uses Camera's `FrameObservation` for source generation, physical dimensions, orientation, mirroring, and an optional timestamp on AudioCapture's clock domain. Acquire an immutable platform snapshot within the observer before dispatching work. On macOS, Camera and AudioCapture map each session's CoreMedia time to the host clock. A standalone host can submit inputs it has already correlated. With no shared clock, `Auto` can delegate to Camera when that route satisfies the full request. Other requests that include a microphone return `ClockUnavailable`. Once recording starts, the route and output settings are fixed, and scene updates are validated against the active route's capabilities. [Camera frame observation](../../Lib-Camera/include/huxerui/camera.h) · [AudioCapture capture clock](../../Lib-AudioCapture/README.md#synchronize-with-camera) · [Apple capture session clock](https://developer.apple.com/documentation/avfoundation/avcapturesession/synchronizationclock)
+In project editing, sample audio clips and music at project time before applying voice effects, gain, and envelopes. The sidechain feeds the voice envelope into background music attenuation, with the connection stored explicitly in the project. Speed changes and reverse playback use the project-time mapping. Offline loudness processing can analyze audio before applying gain. Audio blocks advance continuously by output sample count, with drift correction where supported.
 
-At a given recording time, apply voice effects, gain, and envelopes to the microphone PCM. Decode music separately, sample it against the recording clock, then mix it in. Editing uses the same DSP on audio clips and tracks. The sidechain feeds the voice envelope into background music attenuation, with the connection stored explicitly in the project. Live pitch shifting preserves duration and compensates for algorithmic latency. Speed changes and reverse playback use the project-time mapping. Offline loudness processing can analyze audio before applying gain. Audio blocks advance continuously by output sample count, with drift correction where supported.
-
-Pause and resume define active intervals on the recording clock. Video and PCM exclude the same gaps. Stopping sets the cutoff and closes video input for the recording. The audio reader closes input on its capture clock and reads to EOF. Core trims queued tail PCM to the active interval before draining DSP and codecs. The UI awaits the original recording task while muxing finishes. When a Core job or UI `Task` is canceled, adapters hold resources until retirement and handle delivered output according to the destination's semantics. Device or encoder loss reports an interruption. Segmented recording can continue with a new random-access segment. [AudioReader input finalization](../../Lib-AudioCapture/include/huxerui/audiocapture.h#L283-L319)
+Camera handles pause, resume, and the shared audio and video cutoff at stop. The UI awaits the recording task while Camera finalizes the file and propagates any recording error. [Camera recording contract](../../Lib-Camera/include/huxerui/camera.h#L508-L542)
 
 ### File decoding, preview, and export
 
@@ -645,7 +586,7 @@ The muxer gets track descriptions and parameter sets from encoder format events.
 
 ## EntityX runtime and extensions
 
-The project snapshot owns its media catalog, `TimelineTrack` entries, and `TimelineClip` entries. Clips carry stable IDs, authored ranges, resource keys, and edit parameters. The timeline projects each new revision into an EntityX scene. Capture uses the same overlay projection as the editor, including timed layers, typography, replacements, and stable instance IDs. `CameraRecording::SetOverlays` publishes a complete authored layer list for live frames. Components can be ordinary C++ structs, including types defined by an application. The entity manager and its entities belong to one execution sequence. ECS entities are session-local and project I/O continues to use stable project identifiers. [Scene API](../include/huxerui/avkit/scene.h) · [Scene components](../include/huxerui/avkit/component.h) · [EntityX 1.3.0](https://github.com/alecthomas/entityx/tree/1.3.0)
+The project snapshot owns its media catalog, `TimelineTrack` entries, and `TimelineClip` entries. Clips carry stable IDs, authored ranges, resource keys, and edit parameters. The timeline projects each new revision into an EntityX scene. The workbench frame processor uses the same overlay projection as the editor. Components can be ordinary C++ structs, including types defined by an application. The entity manager and its entities belong to one execution sequence. ECS entities are session-local and project I/O continues to use stable project identifiers. [Scene API](../include/huxerui/avkit/scene.h) · [Scene components](../include/huxerui/avkit/component.h) · [EntityX 1.3.0](https://github.com/alecthomas/entityx/tree/1.3.0)
 
 `avkit/component.h` groups AVKit's ECS-specific declarations by who supplies them and how long they live. Applications can attach authored inputs to their own entities. Source adapters publish the current picture or PCM block. The scene owns its relationships, root context, and evaluated layer state. Extensions can read the current state on the owning sequence. The internal root records retain borrowed services and per-evaluation requests for the durations documented in the header.
 
@@ -752,7 +693,7 @@ A source switch, seek, input geometry change, or model change assigns a new gene
 | File seeking, reverse playback, and offline export | Prepare the required window for the target frame. Preroll stateful analysis forward in source presentation order or restore a verified checkpoint. Reverse playback reads the corresponding results in project time. Export waits for the requested target-frame result and handles missing samples at file boundaries according to the model definition. |
 | Still photos | Run detection again on pixels decoded from the separate JPEG. Models that depend on video state use their declared single-image path or return a capability result. |
 
-Camera-managed recording must deliver the matching image within the synchronous frame callback. Templates that buffer frames while waiting for a matching result use the Core-managed recording route. Route negotiation validates each effect's analysis requirements. [Camera frame processing callback](../../Lib-Camera/include/huxerui/camera.h#L222-L240)
+Live camera effects must deliver the matching image within the synchronous frame callback. A template that requires future frames can be applied in the timeline after capture. [Camera frame processing callback](../../Lib-Camera/include/huxerui/camera.h#L222-L240)
 
 Analysis landmarks use normalized coordinates within the valid source image after orientation correction and before display mirroring, with a top-left origin. Undo model-input scaling, padding, and cropping when mapping landmarks into that space. Core computes final coordinates in the actual render order for mirroring, project cropping, picture-in-picture, and warping. 2D anchor points, expressions, skeletal poses, masks, and depth share the frame identifier. [Data textures](#data-textures) · [Camera frame geometry](../../Lib-Camera/include/huxerui/camera.h#L201-L219)
 
@@ -1022,52 +963,18 @@ struct InstanceMask {
 
 Core organizes the input window in source presentation order and attaches each frame's ROI in source-image coordinates. The job ID distinguishes multiple ROIs on one frame within a session, and `target` identifies the image being analyzed. Isolate stateful sessions by model configuration, source generation, and continuous ROI sequence. Upon accepting a submission, the session retains the inputs and leases it needs. On `WouldBlock`, the caller retains the original request. In an active session, every accepted job reports completion, a skip, or failure once. Use `wakeup` to schedule Core when output is ready or queue capacity returns.
 
-When seeking, switching cameras, or stopping a job, Core retires the corresponding generation and calls `Cancel`. The provider stops accepting inputs and releases in-flight resources after the underlying work completes. Submitted GPU work holds leases through the last read. Validate late results by job and target frame before retiring them. Session wakeups schedule Core, and each world accepts results on its own execution sequence. Recording route negotiation checks the active session's temporal window and handoff requirements. Strict same-frame effects that wait for future frames or asynchronous GPU data use AVKit-managed recording.
+When seeking, switching cameras, or stopping a job, Core retires the corresponding generation and calls `Cancel`. The provider stops accepting inputs and releases in-flight resources after the underlying work completes. Submitted GPU work holds leases through the last read. Validate late results by job and target frame before retiring them. Session wakeups schedule Core, and each world accepts results on its own execution sequence.
 
 Validate result ports by capability name, schema version, and C++ value type. A model can deliver several result types in one job. Packs and projects store capability names, versions, and model references, while `AnalysisValue` checks types in process. Core dispatches existing `AnalysisResult<T>` values by target frame. Landmark, expression, and pose ports can each provide a list of subjects. Whole-image instance segmentation can provide a list of `InstanceMask` results. Local inference can associate a person through its job. Core sets `MaskCoverage::person` after association.
 
 Interpret `FaceExpression` weights using the semantic names and value ranges in the port schema. Express 3D points in camera axes aligned with the orientation-corrected image. X points right, Y points down, and Z points forward along the optical axis. `Pose3D` specifies origin and units. The character system retrieves these data by the same person track and actual observation frame, then retargets joints to local transforms in the character skeleton. For real-world occlusion, first calibrate 3D observations to the same camera space and metric scale as the depth map. [MediaPipe Face Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker) · [MediaPipe Pose Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/pose_landmarker)
 
-## Core frame submission and timeline sampling
-
-A standalone host can submit one video source and one microphone PCM stream to a live session. Core decodes background music from the pack. `LiveVideo` carries a media frame or a retained RGB surface. A media frame uses its own PTS, and a surface supplies `surface_pts`. Set `common_time` only after the adapter verifies a shared clock domain and origin. Switching sources advances the generation and retires video, audio, and analysis results together.
+## Timeline sampling
 
 ```cpp
 namespace huxerui::avkit {
 
-struct CaptureStamp {
-    std::uint64_t source_generation;
-    std::optional<media::MediaTimestamp> common_time;
-};
-struct LiveVideo {
-    render::RenderInput image;
-    std::optional<media::MediaTimestamp> surface_pts;
-    CaptureStamp capture;
-};
-struct LiveAudio { media::AudioFrame frame; CaptureStamp capture; };
 struct PreviewFrame { render::Texture surface; media::MediaTimestamp pts; };
-
-class RealtimeRecording : public MovieJob {
-public:
-    virtual AvKitResult<void> Pause(std::optional<media::MediaTimestamp> at) = 0;
-    virtual AvKitResult<void> Resume(std::optional<media::MediaTimestamp> at) = 0;
-    virtual AvKitResult<void> Stop(std::optional<media::MediaTimestamp> cutoff,
-                                    std::optional<Error> interruption = {}) = 0;
-    virtual AvKitResult<void> FinishAudio(std::optional<Error> interruption = {}) = 0;
-};
-class RealtimeSession {
-public:
-    AvKitResult<std::shared_ptr<const SceneSnapshot>> Edit(
-        const std::function<void(CaptureEdit&)>& changes, std::stop_token stop = {});
-    std::shared_ptr<const SceneSnapshot> SnapshotScene() const;
-    AvKitResult<media::SubmitStatus> TrySubmitVideo(const LiveVideo& input);
-    AvKitResult<media::SubmitStatus> TrySubmitAudio(const LiveAudio& input);
-    AvKitResult<std::optional<PreviewFrame>> TryTakePreview();
-    AvKitResult<ImageAsset> ProcessStill(std::shared_ptr<const SceneSnapshot> scene, ImageAsset image,
-                                        std::optional<PixelSize> processed_size, int jpeg_quality);
-    AvKitResult<std::shared_ptr<RealtimeRecording>> StartRecording(
-        MovieDestination target, RecordingRequest request, std::function<void()> wakeup = {});
-};
 class TimelineSession {
 public:
     AvKitResult<void> ApplyProject(std::shared_ptr<const ProjectSnapshot> project);
@@ -1080,9 +987,7 @@ public:
 }
 ```
 
-The bounded queue retains an input's lease once it accepts the input. On `WouldBlock`, the caller keeps the original frame and retries. `TimelineSession` has one pending request per stream. Retry with the same parameters when the result is empty. `Reset` and a change of project revision retire old requests. Within a generation, sample audio in contiguous sample intervals. After a seek, restore the history required by DSP.
-
-Recording with a microphone requires shared capture times for control points. Video with packaged music can generate continuous PCM against video time. `Stop` closes video input for recording and fixes the boundary. The active audio input can continue submitting PCM before that cutoff. `FinishAudio` reports that the reader has been drained. Preview can still accept the next frame. When there is no external microphone, the recorder finalizes the music branch over the active interval.
+`TimelineSession` has one pending request per stream. Retry with the same parameters when the result is empty. `Reset` and a change of project revision retire old requests. Within a generation, sample audio in contiguous sample intervals. After a seek, restore the history required by DSP.
 
 ## Codec adapters and automatic fallback
 
@@ -1119,7 +1024,7 @@ The default `Auto` policy prefers hardware implementations that can hand off GPU
 | File decoding fails midstream | Freeze the source's delivery position, advance the decoder generation, and drop late results from the retired session. Replay configuration and compressed packets in decode order from an independently recoverable random-access point. Prefer a bounded packet cache and seek the demuxer again if needed. Deduplicate delivered frames by source PTS and presentation order, then catch up to the current playback target. Offline processing waits for the first frame still to be delivered. |
 | Preview decoder recovery | Keep the last valid image. Audio can continue within its buffered range. Once video recovers, catch up using the audio clock. If the product waits for video, pause and resume at the same playback position. Recovery latency depends on the random-access interval, device performance, and cache. |
 | Export encoding failure | Recreate the encoder and replay the current attempt's inputs while the muxer has committed none of that encoder session's dependent data. Once bitstream configuration or samples have been committed, recreate the temporary destination from the same project and resource snapshot and complete the job in software from the start. If direct streaming has already published bytes, end the attempt as an interrupted stream. |
-| AVKit-managed live recording encoding failure | Source frames arrive in real time. In segmented mode, start a software-encoded segment with the next available raw frame. The first encoded frame must be independently decodable, and the gap is recorded. For a continuous single file, finalize according to muxer and session capabilities and report the interruption cause. Camera-managed recording uses Camera's failure result. |
+| Live camera recording failure | Report the failure from `CameraSession::RecordVideoAsync` to the workbench. |
 
 Switching encoders can change parameter sets, B-frame reordering, timestamps, and encoding latency. Segment-based export recovery applies to segments that can be validated and muxed independently. Each has its own random-access point, bitstream description, and time offset. The first release restarts the temporary single-file export job to preserve readability and timing precision.
 
@@ -1148,7 +1053,7 @@ The macOS implementation runs bgfx submission inline with one Metal frame in fli
 | Follow-up stage | Acceptance checks |
 | --- | --- |
 | [File-based production](#macos-file-media-milestone) | Import one video and one audio track. Use one composition plan for preview, seek, MP4 export, and reimport. Verify audio and video duration, PTS, backpressure, temporary output after encoding failure, and software fallback. |
-| [Capture and voice effects](#camera-and-microphone-recording) | Run Camera-managed recording and still capture. After integrating retained frames and a correlatable clock, run AVKit-managed recording. Check the single reader, voice effect switching, pause and resume consistency, trimming at stop, and muxed output. |
+| [Capture and voice effects](#camera-and-microphone-recording) | Record with a sticker and voice effect, switch the effects during the take, pause and resume, inspect the muxed output, and save a composed still. |
 | [ECS scene evaluation](#macos-ecs-sticker-milestone) | Register an application-side component and system, reparent a sticker, sample equivalent and backward media timestamps, and check the resulting draw in preview, recording, and file export. |
 | [Timeline and edit templates](#macos-timeline-and-edit-template-milestone) | Edit two clips and two sticker instances. Check undo, redo, reopening, and asset relinking. Assemble the same inputs twice and compare preview, seek, and export. |
 | [Animated transitions](#macos-animated-mask-transition-milestone) | Change a transition's start and duration and compare instance identity, curve progress, mask sampling, and export pixels. |
@@ -1177,17 +1082,9 @@ AV1 requires a Lib-Media decoder for that configuration or FFmpeg with `libdav1d
 
 ## Camera and microphone recording
 
-`AVKit::Capture` supplies `CameraRecording` on macOS and Android. The workbench uses the same recording page on both platforms. The application requests permissions, opens Camera and AudioCapture, chooses the sticker and voice settings, and displays the preview. Both take creation and MP4 finalization belong to the recorder. Still photos save the composed preview frame through `CameraRecording::CapturePhoto`.
+The Android and macOS workbench requests permissions, opens Camera and AudioCapture, applies effect settings, and displays the Camera preview. The `FrameProcessor` sends the retained camera texture to the AVKit render sequence and returns the composed frame. Scene systems apply crop, rotation, and mirroring and evaluate the sticker. Camera uses the resulting frame for preview and recording. The workbench can also save the latest composed frame as a JPEG. [Capture example](../examples/preview/src/capture_avkit_device.cpp) · [Effect processors](../examples/preview/src/capture_effects.cpp)
 
-`CameraRecording::Connect` binds a Camera `FrameProcessor` and an observer. The observer contributes the source generation and capture timestamp correlated to the microphone clock. While Camera retains the input, the processor hands the texture to the AVKit render sequence. The scene systems fit the camera source using its crop, rotation, and mirror geometry and evaluate the sticker at the current media time. The renderer executes the compiled plan. One completed composite feeds the retained HuxerUI preview texture and the negotiated encoder transfer.
-
-Recording and the editor each open one `BgfxPreviewTexture` for their canvas size. The render sequence publishes completed output leases to the same HuxerUI `ExternalTexture` for playback, paused seeks, and gesture refreshes. `Finish()` preserves the last frame. Metal publishes a GPU snapshot. When the Android host supports hardware bitmaps, the GLES adapter blits to an Android hardware buffer for presentation in the same Canvas as editor controls. The Android adapter can also publish a GLES layer for standalone hosts. [Preview texture API](../include/huxerui/avkit/timeline.h)
-
-For a paused seek or gesture, the render worker prepares the completed picture and forwards it with the matching project time and transform. The application keeps the latest request and commits the texture update and its selection geometry on the same UI turn. Replaced or canceled requests discard their prepared frames. Recording publishes directly from its render worker.
-
-The recorder requires a common capture clock on both inputs. macOS uses CoreMedia host time, and Android uses boot time when Camera reports real-time sensor timestamps. The first eligible video frame after the microphone starts defines time zero. Active intervals share the PCM sample grid. Pause closes an interval while camera preview continues, and resume starts another interval at the previous movie boundary. Stop seals the video duration and drains the microphone through the same cutoff. Robot voice applies ring modulation to the retained PCM without changing its sample count.
-
-`WriteLiveMovie` supplies codec negotiation, AAC trim, and staged MP4 output. Recording and workbench export use `FileExportSettings::Sdr` for limited-range BT.709 and the platform AAC policy. On Android it selects FFmpeg for AAC to preserve the exact sample cutoff when the platform encoder omits priming and padding. The video encoder uses the platform provider with software fallback during negotiation. A failure after a live input starts does not replay consumed frames. [Camera recording API](../include/huxerui/avkit/camera_recording.h) · [File media API](../include/huxerui/avkit/file_movie.h)
+The processed frame uses a retained GLES texture on Android and a pixel-buffer-backed texture on macOS. The `PcmProcessor` applies ring modulation for the robot voice and preserves the timing and sample count. `CameraSession::RecordVideoAsync` handles synchronization, encoding, and MP4 finalization. Project export uses AVKit's file media API. [Camera recording contract](../../Lib-Camera/include/huxerui/camera.h#L508-L542) · [File media API](../include/huxerui/avkit/file_movie.h)
 
 ## macOS ECS sticker milestone
 

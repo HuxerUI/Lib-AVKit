@@ -106,5 +106,3 @@ target_link_libraries(avkit_render PUBLIC AVKit::Bgfx AVKit::Media AVKit::PAG)
 set_target_properties(avkit_render PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
 target_link_libraries(huxerui_avkit PUBLIC AVKit::Render AVKit::FFmpeg AVKit::NCNN)
-
-include(cmake/AVKitCapture.cmake)

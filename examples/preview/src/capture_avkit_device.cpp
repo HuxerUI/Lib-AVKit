@@ -1,14 +1,11 @@
 #include "capture_device.h"
 
-#include "timeline_resources.h"
-#include "workbench_media.h"
-#include "workbench_platform.h"
+#include "capture_effects.h"
+#include "workbench_overlay.h"
 
 #include <chrono>
 #include <stdexcept>
 #include <utility>
-
-#include <huxerui/avkit/camera_recording.h>
 
 namespace avkit_preview {
 namespace {
@@ -16,7 +13,17 @@ namespace {
 using namespace huxerui;
 using namespace huxerui::avkit;
 using namespace std::chrono_literals;
-using RecordingState = CameraRecordingStatus::State;
+
+Task<void> WaitForMicrophone(audio::AudioCaptureSession microphone) {
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  for (;;) {
+    const auto status = microphone.Status();
+    if (status.error) throw std::runtime_error(status.error->message);
+    if (status.state == audio::SessionState::Running && status.format) co_return;
+    if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Microphone did not publish its PCM format");
+    co_await Delay(40ms);
+  }
+}
 
 } // namespace
 
@@ -24,31 +31,23 @@ CaptureDevice UseCaptureDevice(State<bool> robot, State<bool> sticker) {
   const auto application = UseApplication();
   const auto tasks = UseTaskScope();
   const auto resources = UseService<Resources>();
-  // Keep the preview and encoder geometry stable for the lifetime of the capture page.
   const auto canvas = UseState(UseViewportClass() == ViewportClass::Compact ? PixelSize{360, 640} : PixelSize{640, 360}).Get();
-  const auto recorder = UseState(std::shared_ptr<CameraRecording>{});
-  const auto observed = UseState(CameraRecordingStatus{});
+  const auto effect_state = UseState(std::shared_ptr<CaptureEffects>{});
+  const auto elapsed = UseState(std::chrono::microseconds{});
   const auto camera_active = UseState(false);
   const auto microphone_active = UseState(false);
   const auto permission_error = UseState(std::string{});
-  const auto recording = recorder.Get();
-  const auto microphone = audio::UseAudioCapture({.active = microphone_active, .sample_rate = 48'000,
-      .channel_layout = media::AudioChannelLayout::Mono});
+  const auto effects = effect_state.Get();
 
-  camera::CameraOptions options{.active = bool(recording) && camera_active.Get(), .preferred_capture_pixel_width = 1280,
-      .preferred_capture_pixel_height = 720, .preferred_capture_fps = 30};
-  if (recording) recording->Connect(options);
-  const auto camera = camera::UseCamera(std::move(options));
-  const auto camera_status = camera.Status();
+  const auto microphone = audio::UseAudioCapture({.active = microphone_active, .sample_rate = 48'000,
+      .channel_layout = media::AudioChannelLayout::Mono, .pcm_processor = effects ? effects->Audio() : nullptr});
+  const auto camera = camera::UseCamera({.active = bool(effects) && camera_active.Get(),
+      .frame_processor_factory = effects ? effects->Video() : nullptr, .preferred_capture_pixel_width = 1280,
+      .preferred_capture_pixel_height = 720, .preferred_capture_fps = 30});
+  const auto status = camera.Status();
 
   Lifecycle([=] {
-    auto active = std::make_shared<CameraRecording>(canvas,
-        SceneConfiguration{.resources = LoadWorkbenchResources(*resources)},
-        [](const CodecFallback& fallback) {
-          LogWorkbench(WorkbenchLogLevel::Warning, "Recording codec fallback %s to %s: %s",
-              fallback.from.c_str(), fallback.to.c_str(), fallback.cause.message.c_str());
-        });
-    recorder = active;
+    effect_state = std::make_shared<CaptureEffects>(canvas, LoadWorkbenchResources(*resources), sticker.Get(), robot.Get());
     tasks.Launch([=]() -> Task<void> {
       try {
         co_await RequestCapturePermission(application, Permission::Camera);
@@ -57,59 +56,49 @@ CaptureDevice UseCaptureDevice(State<bool> robot, State<bool> sticker) {
         permission_error = std::string(error.what());
       }
     });
-    return [active] { active->Close(); };
+    tasks.Launch([camera, elapsed]() -> Task<void> {
+      for (;;) {
+        const auto duration = camera.RecordedDuration();
+        if (duration != elapsed.Get()) elapsed = duration;
+        co_await Delay(60ms);
+      }
+    });
   });
 
   const bool robot_enabled = robot.Get(), sticker_enabled = sticker.Get();
   Lifecycle([=] {
-    if (recording) {
-      recording->SetVoiceEffect(robot_enabled ? std::optional{VoiceEffect::Robot} : std::nullopt);
-      recording->SetOverlays(sticker_enabled ? std::vector{CaptureSticker(canvas)} : std::vector<OverlayInstance>{});
-    }
-  }, recording, robot_enabled, sticker_enabled, canvas);
+    if (effects) effects->SetEnabled(sticker_enabled, robot_enabled);
+  }, effects, sticker_enabled, robot_enabled);
 
-  Lifecycle([recording, observed, tasks] {
-    if (!recording) return;
-    tasks.Launch([=]() -> Task<void> {
-      for (;;) {
-        const auto status = recording->Status();
-        if (status != observed.Get()) observed = status;
-        co_await Delay(60ms);
-      }
-    });
-  }, recording);
-
-  const bool paused = observed->state == RecordingState::Paused;
-  const bool ready = recording && camera_status.state == camera::SessionState::Running && camera_status.preview;
+  const bool ready = status.state == camera::SessionState::Running && status.preview.has_value();
   return {
-    .preview = ready ? WorkbenchVideoPicture(recording->Texture()).With(Grow()) : View{},
+    .preview = ready ? camera::CameraPreview(camera, {.fit = ImageFit::Contain, .mirror = camera::MirrorMode::Off}).With(Grow()) : View{},
     .ready = ready,
-    .recording = paused || observed->state == RecordingState::Recording,
-    .paused = paused,
+    .recording = status.recording_video,
+    .paused = status.recording_paused,
     .sticker_available = true,
-    .seconds = observed->sample_rate ? double(observed->samples) / observed->sample_rate : 0.0,
-    .error = camera_status.error ? camera_status.error->message : permission_error.Get(),
-    .photo = [recording](File destination) -> Task<void> {
-      if (!recording) throw std::runtime_error("相机未就绪");
-      co_await recording->CapturePhoto(std::move(destination));
+    .seconds = std::chrono::duration<double>(elapsed.Get()).count(),
+    .error = status.error ? status.error->message : permission_error.Get(),
+    .photo = [camera](File destination) -> Task<void> {
+      const auto preview = camera.Status().preview;
+      if (!preview) throw std::runtime_error("相机未就绪");
+      auto image = co_await preview->texture->SnapshotAsync();
+      if (!image || !co_await image->SaveAsync(std::move(destination), {.format = ImageFormat::Jpeg}))
+        throw std::runtime_error("无法保存合成照片");
     },
     .record = [=](File destination) -> Task<void> {
-      if (!recording) throw std::runtime_error("录制未就绪");
       co_await RequestCapturePermission(application, Permission::Microphone);
       microphone_active = true;
-      try {
-        const auto status = co_await recording->Record(std::move(destination), camera, microphone);
-        LogWorkbench(WorkbenchLogLevel::Info, "Recorded %zu frames, %lld samples at %u Hz, paused %lld samples",
-            status.video_frames, static_cast<long long>(status.samples), status.sample_rate,
-            static_cast<long long>(status.paused_samples));
-      } catch (...) {
-        microphone_active = false;
-        throw;
-      }
-      microphone_active = false;
+      struct StopMicrophone {
+        State<bool> active;
+        ~StopMicrophone() { active = false; }
+      } stop{microphone_active};
+      co_await WaitForMicrophone(microphone);
+      const auto result = co_await camera.RecordVideoAsync(std::move(destination), microphone);
+      if (!result.Succeeded()) throw std::runtime_error(result.Error().message);
     },
-    .pause = [recording](bool paused) { if (recording) recording->Pause(paused); },
-    .stop = [recording] { if (recording) recording->Stop(); },
+    .pause = [camera](bool paused) { if (paused) camera.PauseRecording(); else camera.ResumeRecording(); },
+    .stop = [camera] { camera.StopRecording(); },
   };
 }
 

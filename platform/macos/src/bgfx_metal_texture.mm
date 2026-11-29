@@ -116,6 +116,28 @@ id<MTLTexture> TextureFromSurface(const Texture& surface) {
   return storage ? storage->texture : nil;
 }
 
+Owned<CVPixelBufferRef> RenderNv12(const Texture& surface, PixelBufferPool& pool, CIContext* context,
+                                 CGColorSpaceRef srgb) {
+  auto pixels = pool.Allocate(surface.Info().size, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+  CVBufferSetAttachment(pixels.get(), kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
+                        kCVAttachmentMode_ShouldPropagate);
+  CVBufferSetAttachment(pixels.get(), kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
+                        kCVAttachmentMode_ShouldPropagate);
+  CVBufferSetAttachment(pixels.get(), kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                        kCVAttachmentMode_ShouldPropagate);
+  auto* image = [CIImage imageWithMTLTexture:TextureFromSurface(surface)
+                                     options:@{kCIImageColorSpace: (__bridge id)srgb}];
+  auto* destination = [[CIRenderDestination alloc] initWithPixelBuffer:pixels.get()];
+  Owned<CGColorSpaceRef> bt709(CGColorSpaceCreateWithName(kCGColorSpaceITUR_709));
+  destination.colorSpace = bt709.get();
+  destination.flipped = NO;
+  NSError* error = nil;
+  auto* task = image ? [context startTaskToRender:image toDestination:destination error:&error] : nil;
+  if (!task || ![task waitUntilCompletedAndReturnError:&error])
+    throw std::runtime_error("Core Image could not render the encoder's NV12 frame");
+  return pixels;
+}
+
 Texture RetainTexture(id<MTLTexture> texture, PixelFormat format, RowOrigin origin) {
   if (!CanSample(texture) || texture.width > std::numeric_limits<std::uint16_t>::max() ||
       texture.height > std::numeric_limits<std::uint16_t>::max()) {
@@ -148,6 +170,31 @@ private:
   }
 
   std::shared_ptr<MetalTexture> texture_;
+};
+
+class CameraFrameTexture final : public PreviewTexture {
+public:
+  explicit CameraFrameTexture(PixelSize size)
+      : texture_(std::make_shared<PixelBufferTexture>(Size{float(size.width), float(size.height)})) {}
+
+  std::shared_ptr<ExternalTexture> Texture() const override { return texture_; }
+  void Finish() noexcept override { texture_->Finish(); }
+
+private:
+  void PublishFrame(const render::Texture& surface) override {
+    if (!context_) {
+      id<MTLTexture> image = TextureFromSurface(surface);
+      if (!image) throw std::runtime_error("Expected a completed Metal camera frame");
+      context_ = [CIContext contextWithMTLDevice:image.device];
+    }
+    auto pixels = RenderNv12(surface, pool_, context_, srgb_.get());
+    texture_->Publish(pixels.get());
+  }
+
+  std::shared_ptr<PixelBufferTexture> texture_;
+  PixelBufferPool pool_;
+  CIContext* context_{};
+  Owned<CGColorSpaceRef> srgb_{CGColorSpaceCreateWithName(kCGColorSpaceSRGB)};
 };
 
 class MetalTextureBridge final : public render::detail::BgfxTextureBridge {
@@ -256,24 +303,7 @@ public:
     }
     @autoreleasepool {
       try {
-        auto pixels = encoder_pool_.Allocate(surface.Info().size, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-        CVBufferSetAttachment(pixels.get(), kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
-                              kCVAttachmentMode_ShouldPropagate);
-        CVBufferSetAttachment(pixels.get(), kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
-                              kCVAttachmentMode_ShouldPropagate);
-        CVBufferSetAttachment(pixels.get(), kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-                              kCVAttachmentMode_ShouldPropagate);
-        auto* image = [CIImage imageWithMTLTexture:TextureFromSurface(surface)
-                                          options:@{kCIImageColorSpace: (__bridge id)Srgb()}];
-        auto* destination = [[CIRenderDestination alloc] initWithPixelBuffer:pixels.get()];
-        Owned<CGColorSpaceRef> bt709(CGColorSpaceCreateWithName(kCGColorSpaceITUR_709));
-        destination.colorSpace = bt709.get();
-        destination.flipped = NO;
-        NSError* error = nil;
-        auto* task = image ? [Context() startTaskToRender:image toDestination:destination error:&error] : nil;
-        if (!task || ![task waitUntilCompletedAndReturnError:&error]) {
-          return R::Failure({RenderErrorCode::Unsupported, "Core Image could not render the encoder's NV12 frame"});
-        }
+        auto pixels = RenderNv12(surface, encoder_pool_, Context(), Srgb());
         if (cpu) return R::Success(ReadI420(pixels.get(), format, pts, duration));
         auto mailbox = std::make_shared<PixelBufferTexture>(Size{float(format.width), float(format.height)});
         mailbox->Publish(pixels.get());
@@ -336,6 +366,10 @@ id<MTLTexture> GetMetalTexture(const render::Texture& surface) {
 } // namespace huxerui::avkit::macos
 
 namespace huxerui::avkit::render::detail {
+
+std::unique_ptr<PreviewTexture> OpenCameraFrameTexture(PixelSize size) {
+  return std::make_unique<macos::CameraFrameTexture>(size);
+}
 
 std::unique_ptr<PreviewTexture> OpenPlatformBgfxPreviewTexture(PixelSize size) {
   return std::make_unique<macos::MetalPreviewTexture>(size);

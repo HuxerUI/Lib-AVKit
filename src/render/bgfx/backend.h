@@ -9,6 +9,11 @@
 
 namespace huxerui::avkit::render {
 
+namespace detail {
+/// @brief Opens a stable texture that Camera can preview and submit to its platform encoder.
+std::unique_ptr<PreviewTexture> OpenCameraFrameTexture(PixelSize size);
+}
+
 /// @brief Reads a completed output lease from its owning bgfx backend.
 /// The tightly packed bytes are in the surface's format and row origin. Call on the backend's
 /// owning sequence. This operation waits for the GPU.

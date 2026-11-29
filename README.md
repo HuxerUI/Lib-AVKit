@@ -13,7 +13,6 @@ Lib-AVKit is a C++20 audio and video post-processing library for HuxerUI. It pro
 | `AVKit::NCNN` | Cross-platform CPU provider for face, body, and hand landmarks and portrait segmentation. |
 | `AVKit::PAG` | PAG animation, editable text and image slots, and platform transition interop. |
 | `AVKit::Render` | Timeline compositing, versioned effect resource resolution, and texture transfer for preview and export. |
-| `AVKit::Capture` | Camera frame processing, synchronized microphone input, and composited recording on macOS and Android. |
 | `HuxerUI::AVKit` | HuxerUI application hook and the combined AVKit library targets. |
 
 Core and the media orchestration use public HuxerUI and Lib-Media types. The file profile accepts SDR video in MP4, MOV, Matroska, WebM, MPEG-TS, and AVI. Supported codecs depend on the container and the available decoders. The workbench integrates file editing on macOS and Android. The recording workbench is available on macOS and Android. [File profile](docs/architecture.md#macos-file-media-milestone) [Platform plan](docs/architecture.md#external-video-frames)
@@ -48,7 +47,7 @@ cmake -S . -B build/core \
 cmake --build build/core --target avkit_core
 ```
 
-Capture on macOS and Android requires Lib-Camera and Lib-AudioCapture. Place the source checkouts next to Lib-AVKit or set `AVKIT_LIB_CAMERA_SOURCE_DIR` to the Camera checkout. The recording page supports JPEG photos, microphone audio, live voice processing, pause and resume, and saving a copy. macOS and Android use the AVKit bgfx sticker compositor and codec selection for recording.
+Capture on macOS and Android requires Lib-Camera and Lib-AudioCapture. Place the source checkouts next to Lib-AVKit or set `AVKIT_LIB_CAMERA_SOURCE_DIR` to the Camera checkout. The recording page supports JPEG photos, microphone audio, live voice processing, pause and resume, and saving a copy. AVKit's bgfx compositor applies the sticker and Camera records the result.
 
 The macOS workbench supports file editing, export, PAG, and ncnn. Point `PKG_CONFIG_PATH` at the target-compatible FFmpeg installation described in the [file workflow](docs/architecture.md#macos-file-media-milestone), and supply matching libpag headers and the macOS library.
 
@@ -81,7 +80,7 @@ For independent processing, sample a `TimelineSession` or build a `TimelineFrame
 
 `InspectTimelineVisual` imports movies and PNG or JPEG stills. `ProjectEdit::InsertImage` defaults to three seconds and accepts a duration override. The image remains a still in the project. `OpenEditTemplate` and `CreateTemplateProject` resolve a versioned recipe and produce a normal editable project. [Project API](include/huxerui/avkit/project.h) · [Template API](include/huxerui/avkit/edit_template.h)
 
-Applications with `HuxerUI::Camera` resolved can call `avkit_add_capture_target()` and link `AVKit::Capture` on macOS and Android. `CameraRecording` connects Camera's frame processor, captures a composed still, and records against the AudioCapture clock. The application owns permissions, device selection, preview layout, and destination selection. [Capture API](include/huxerui/avkit/camera_recording.h)
+On macOS and Android, the preview example registers AVKit's compositor as a Camera frame processor and a duration-preserving voice effect as an AudioCapture PCM processor. Camera synchronizes audio and video and writes the MP4. The application owns permissions, device selection, preview layout, destination selection, and saving a composed still. [Capture example](examples/preview/src/capture_avkit_device.cpp)
 
 The ncnn provider accepts [YuNet](models/yunet/2023mar) and [MediaPipe body and hand](models/mediapipe/body-hand) model packs through the [C++ factories](include/huxerui/avkit/ncnn.h). See [body and hand tracking](docs/architecture.md#ncnn-body-and-hand-provider) for the provider behavior.
 

@@ -145,6 +145,10 @@ public:
 
 } // namespace
 
+std::unique_ptr<PreviewTexture> OpenCameraFrameTexture(PixelSize size) {
+  return std::make_unique<GlPreviewTexture>(size);
+}
+
 std::unique_ptr<PreviewTexture> OpenPlatformBgfxPreviewTexture(PixelSize size) {
   JavaVM* vm = nullptr;
   try { vm = OpenAndroidCanvasTextureVm(); }
