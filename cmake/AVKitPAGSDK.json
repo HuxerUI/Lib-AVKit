@@ -1,0 +1,53 @@
+{
+  "version": "0.1.2",
+  "packages": {
+    "windows-x86_64": {
+      "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-0.1.2-windows-x86_64.zip",
+      "sha256": "4e4a9b5158a368b5b548ff75a6b991796bd65c308b59601569d9073efc7851f8"
+    },
+    "linux-x86_64": {
+      "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-0.1.2-linux-x86_64.zip",
+      "sha256": "fe505d223166e19f7d78c7c3221ec99c6e9961dcb5e0a3deb6ab7079e45fcfb6"
+    },
+    "linux-arm64": {
+      "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-0.1.2-linux-arm64.zip",
+      "sha256": "abdadcdbb48821a1b0717efab38ffdce825865d6adc4c430cddc09831493947d"
+    },
+    "macos-x86_64": {
+      "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-0.1.2-macos-x86_64.zip",
+      "sha256": "3e92d1a727a813042c2bc452fcda92887545c4556e92013abb4ff2ab0d3ad152"
+    },
+    "macos-arm64": {
+      "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-0.1.2-macos-arm64.zip",
+      "sha256": "4248b9658149bfc118d52eac39c932ea1e5261ac6da1f4fedf85b8794e3b3888"
+    },
+    "android-x86_64": {
+      "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-0.1.2-android-x86_64.zip",
+      "sha256": "d992400d5a5a8de44327ca1dc19ea1ff4d7653fd415da2a11b4b352179db14aa"
+    },
+    "android-arm64-v8a": {
+      "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-0.1.2-android-arm64-v8a.zip",
+      "sha256": "0ce3895614a1dc0ab6cb0ed19f3534957a601f9abf9557fd10131d01ede5bfa7"
+    },
+    "ios-device-arm64": {
+      "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-0.1.2-ios-device-arm64.zip",
+      "sha256": "5fa7aab83bb8bbb6f418be4b6be60fb278bb0b442dd411863cbf843566c849d5"
+    },
+    "ios-simulator-arm64": {
+      "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-0.1.2-ios-simulator-arm64.zip",
+      "sha256": "6f17da8034f48ce400338ec9789421b7af27defb1237713551d2eabe10599e86"
+    },
+    "web-wasm32": {
+      "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-0.1.2-web-wasm32.zip",
+      "sha256": "3c5d9576cee60a89a6b51e3d723c13cd4d50e5efec3d11b935b9fefcb335c836"
+    },
+    "ios-simulator-x86_64": {
+      "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-0.1.2-ios-simulator-x86_64.zip",
+      "sha256": "2d2c9e2222c66aa71d43eb966dfd836e09314ed25094fd86901b157a497a79b1"
+    }
+  },
+  "androidRuntime": {
+    "url": "https://github.com/HuxerUI/pag-sdk/releases/download/v0.1.2/huxer-pag-android-runtime-0.1.2.jar",
+    "sha256": "b09c002aa14bfb44867a060f202c7b96a57c860b81a43e3e7a08c94778aa8b19"
+  }
+}

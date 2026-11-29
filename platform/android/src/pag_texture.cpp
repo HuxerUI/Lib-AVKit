@@ -132,4 +132,17 @@ std::unique_ptr<PagGpuTarget> CreatePagGpuTarget(render::RenderBackend& backend,
   return std::make_unique<PagGlesTarget>(backend, size);
 }
 
+std::shared_ptr<pag::PAGImage> ImportPagTransitionImage(render::RenderBackend& backend, const render::Texture& image) {
+  const auto name = static_cast<GLuint>(render::detail::GetBgfxInteropTexture(backend, image));
+  if (!name || image.Info().format != render::PixelFormat::Rgba8Unorm)
+    throw std::runtime_error("PAG requires an RGBA8 texture from the Android compositor");
+  const auto egl = SharedContext();
+  CurrentEgl current(*egl);
+  const auto [width, height] = image.Info().size;
+  const auto origin = image.Origin() == render::RowOrigin::TopLeft ? pag::ImageOrigin::TopLeft : pag::ImageOrigin::BottomLeft;
+  const pag::BackendTexture texture(pag::GLTextureInfo{name, GL_TEXTURE_2D, GL_RGBA8},
+                                    static_cast<int>(width), static_cast<int>(height));
+  return pag::PAGImage::FromTexture(texture, origin);
+}
+
 } // namespace huxerui::avkit::detail

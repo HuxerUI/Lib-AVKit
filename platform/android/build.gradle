@@ -1,5 +1,76 @@
+import groovy.json.JsonSlurper
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
 plugins {
     id "com.android.library"
+}
+
+abstract class FetchPagRuntime extends DefaultTask {
+    @Input
+    abstract Property<String> getDownloadUrl()
+
+    @Input
+    abstract Property<String> getExpectedSha256()
+
+    @OutputFile
+    abstract RegularFileProperty getRuntimeJar()
+
+    @TaskAction
+    void download() {
+        def output = runtimeJar.get().asFile.toPath()
+        Files.createDirectories(output.parent)
+        def partial = Files.createTempFile(output.parent, "pag-runtime-", ".part")
+        try {
+            def connection = URI.create(downloadUrl.get()).toURL().openConnection()
+            connection.connectTimeout = 30_000
+            connection.readTimeout = 30_000
+            connection.inputStream.withCloseable { stream ->
+                Files.copy(stream, partial, StandardCopyOption.REPLACE_EXISTING)
+            }
+            def sha256 = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(partial)).encodeHex().toString()
+            if (sha256 != expectedSha256.get()) {
+                throw new GradleException("PAG Java runtime checksum mismatch")
+            }
+            Files.move(partial, output, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(partial)
+        }
+    }
+}
+
+def pagSdkRoot = providers.environmentVariable("AVKIT_PAG_SDK_ROOT").orNull
+def pagRuntime
+if (pagSdkRoot) {
+    def root = file(pagSdkRoot)
+    def abis = providers.gradleProperty("huxeruiAbis").orElse("").get().tokenize(",")
+    def config = "lib/cmake/HuxerPAG/HuxerPAGConfig.cmake"
+    def packages = abis ? abis.collect { abi ->
+        def target = new File(root, "android-${abi}")
+        new File(target, config).isFile() ? target : root
+    }.unique() : [root]
+    def jars = packages.collect { new File(it, "lib/pag-android-runtime.jar") }
+    jars.each { jar ->
+        if (!jar.isFile()) throw new GradleException("PAG Java runtime is missing from the local SDK: ${jar}")
+    }
+    def checksums = jars.collect { MessageDigest.getInstance("SHA-256").digest(it.bytes).encodeHex().toString() }
+    if (checksums.unique().size() != 1) throw new GradleException("PAG SDKs must share one Java runtime across Android ABIs")
+    pagRuntime = files(jars.first())
+} else {
+    def sdk = new JsonSlurper().parse(file("../../cmake/AVKitPAGSDK.json"))
+    def runtime = tasks.register("fetchPagRuntime", FetchPagRuntime) {
+        downloadUrl.set(sdk.androidRuntime.url)
+        expectedSha256.set(sdk.androidRuntime.sha256)
+        runtimeJar.set(layout.buildDirectory.file("pag-sdk/${sdk.version}/pag-android-runtime.jar"))
+    }
+    pagRuntime = files(runtime.flatMap { it.runtimeJar })
+}
+
+dependencies {
+    api(pagRuntime)
+    // libpag resolves ExifInterface through JNI when it reads image orientation.
+    implementation("androidx.exifinterface:exifinterface:1.3.3")
 }
 
 android {

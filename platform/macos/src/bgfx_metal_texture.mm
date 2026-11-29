@@ -381,9 +381,7 @@ std::unique_ptr<RenderBackend> CreatePlatformBgfxBackend(ImageInfo target, bgfx:
     return CreateBgfxBackend(target, init, stop);
   }
   @autoreleasepool {
-    // PAG needs both clip surfaces while the previous composite may still await presentation.
-    constexpr std::size_t kOutputSlots = 3;
-    return macos::CreateBgfxBackend(MTLCreateSystemDefaultDevice(), target, kOutputSlots, stop);
+    return macos::CreateBgfxBackend(MTLCreateSystemDefaultDevice(), target, 2, stop);
   }
 }
 

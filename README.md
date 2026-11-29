@@ -11,8 +11,7 @@ Lib-AVKit is a C++20 audio and video post-processing library for HuxerUI. It pro
 | `AVKit::FFmpeg` | FFmpeg software codec provider for the file profile. |
 | `AVKit::Bgfx` | Shared GPU compositor with platform shader binaries and SDK texture transfer. |
 | `AVKit::NCNN` | Cross-platform CPU provider for face, body, and hand landmarks and portrait segmentation. |
-| `AVKit::PAG` | PAG animation, editable text and image slots, and platform transition interop. |
-| `AVKit::Render` | Timeline compositing, versioned effect resource resolution, and texture transfer for preview and export. |
+| `AVKit::Render` | Timeline compositing, PAG animation and transitions, and texture transfer for preview and export. |
 | `HuxerUI::AVKit` | HuxerUI application hook and the combined AVKit library targets. |
 
 Core and the media orchestration use public HuxerUI and Lib-Media types. The file profile accepts SDR video in MP4, MOV, Matroska, WebM, MPEG-TS, and AVI. Supported codecs depend on the container and the available decoders. The workbench integrates file editing on macOS and Android. The recording workbench is available on macOS and Android. [File profile](docs/architecture.md#macos-file-media-milestone) [Platform plan](docs/architecture.md#external-video-frames)
@@ -36,41 +35,55 @@ In documentation and identifiers, use *platform* for platform adapters, capabili
 
 Use CMake 3.21 or newer and a HuxerUI SDK or source checkout selected through `HUXERUI_HOME`. The build uses the pinned Lib-Media Git revision by default. Set `AVKIT_LIB_MEDIA_SOURCE_DIR` to use a local checkout.
 
-Each platform configures the same AVKit targets. Supply FFmpeg and libpag built for the target, including the selected architecture, ABI, or WebAssembly toolchain. Point `PKG_CONFIG_PATH` at the target FFmpeg installation and supply `AVKIT_PAG_INCLUDE_DIR` and `AVKIT_PAG_LIBRARY` for the matching libpag SDK. ncnn and bgfx are built from pinned sources. An application can link an individual AVKit target or `HuxerUI::AVKit` for the full set.
+Each platform configures the same AVKit targets. FFmpeg and PAG use HuxerUI prebuilt SDKs. ncnn and bgfx are built from pinned sources. An application can link an individual AVKit target or `HuxerUI::AVKit` for the full set.
+
+### FFmpeg SDK
+
+CMake selects a [HuxerUI FFmpeg SDK](https://github.com/HuxerUI/ffmpeg-sdk) package for the active target from the pinned release index, verifies its checksum and extracts it in the build directory. Set `AVKIT_FFMPEG_SDK_ROOT` to use a local package or a directory of packages extracted into their SDK target subdirectories. Configure one Apple architecture per build directory. Windows uses the Visual Studio x64 toolchain.
+
+```sh
+cmake -S . -B build/ffmpeg-debug -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/ffmpeg-debug --config Debug --target avkit_ffmpeg_probe
+```
+
+In CLion select `avkit_ffmpeg_probe` as the run target. It opens the software H.264 and AAC encoders and, when given a movie path, decodes the first video frame and audio block. Windows stages the linked runtime DLLs next to the probe.
 
 To build just the Core target after configuring the project, run the following commands.
 
 ```sh
-cmake -S . -B build/core \
-  -DAVKIT_PAG_INCLUDE_DIR="/path/to/libpag/include" \
-  -DAVKIT_PAG_LIBRARY="/path/to/target/libpag"
+cmake -S . -B build/core
 cmake --build build/core --target avkit_core
 ```
 
+### PAG SDK
+
+`AVKit::Render` uses the [HuxerUI PAG SDK](https://github.com/HuxerUI/pag-sdk). CMake selects and verifies the pinned package for the active target. Set `AVKIT_PAG_SDK_ROOT` to use a local extracted package or a parent directory containing extracted SDKs grouped by target name.
+
+The macOS and iOS adapters use Metal. Android shares OpenGL ES textures through EGL. Web uses WebGL 2 and initializes the browser runtime when the Emscripten module starts. Windows and Linux transfer the transition sides through pixels to accommodate the compositors' graphics APIs. Linux uses Fontconfig for system font fallback and requires its development headers.
+
+On Android, CMake supplies the PAG native libraries and Gradle supplies the matching Java runtime JAR from the pinned PAG SDK release. The preview initializes it before starting native playback. For a local Android SDK override, set `AVKIT_PAG_SDK_ROOT` in the environment before invoking Gradle so both build steps select the same SDK.
+
+### Preview workbench
+
+The workbench requires HuxerUI SDK 0.5.5 or a matching source checkout.
+
 Capture on macOS and Android requires Lib-Camera and Lib-AudioCapture. Place the source checkouts next to Lib-AVKit or set `AVKIT_LIB_CAMERA_SOURCE_DIR` to the Camera checkout. The recording page supports JPEG photos, microphone audio, live voice processing, pause and resume, and saving a copy. AVKit's bgfx compositor applies the sticker and Camera records the result.
 
-The macOS workbench supports file editing, export, PAG, and ncnn. Point `PKG_CONFIG_PATH` at the target-compatible FFmpeg installation described in the [file workflow](docs/architecture.md#macos-file-media-milestone), and supply matching libpag headers and the macOS library.
+The macOS workbench supports file editing, export, PAG, and ncnn. [File workflow](docs/architecture.md#macos-file-media-milestone)
 
 ```sh
-cmake -S examples/preview -B build/preview \
-  -DAVKIT_PAG_INCLUDE_DIR="/path/to/libpag/include" \
-  -DAVKIT_PAG_LIBRARY="/path/to/libpag.framework/libpag"
+cmake -S examples/preview -B build/preview
 cmake --build build/preview --target example_av_kit
 open build/preview/example_av_kit.app
 ```
 
 The Android workbench imports files in the file profile, plays and seeks the timeline, and exports BT.709 H.264/AAC MP4 through the system file picker. Lib-Media handles platform decoding and passes bgfx GLES composites to the MediaCodec AVC encoder surface. On a recoverable video encoder failure, export restarts from the beginning with FFmpeg and publishes the finalized MP4. Android export uses FFmpeg AAC-LC so the MP4 edit list carries exact priming and padding.
 
-Build static, position-independent FFmpeg for each Android ABI you run. Enable the file profile decoders and the AAC and `libx264` encoders. Build static, position-independent x264 for the same ABI and API level and make its pkg-config file available when configuring FFmpeg. The `libx264` encoder requires FFmpeg's GPL build option. Put each install prefix under one directory with its Android ABI name. For example, `build/android-ffmpeg/arm64-v8a` contains `include` and `lib`, with `libavcodec.a`, `libavutil.a`, `libswresample.a`, `libx264.a`, and their pkg-config files under `lib`. [File profile build](docs/architecture.md#macos-file-media-milestone) [FFmpeg x264 configuration](https://ffmpeg.org/general.html#x264)
+Android SDK packages contain static FFmpeg libraries for each ABI. For a local set of packages, extract them to target directories such as `android-arm64-v8a` and `android-x86_64` under `AVKIT_FFMPEG_SDK_ROOT`. An individual package can be used for a single-ABI build.
 
 ```sh
-AVKIT_ANDROID_FFMPEG_ROOT="$PWD/build/android-ffmpeg" \
-AVKIT_PAG_INCLUDE_DIR="/path/to/libpag/include" \
-AVKIT_ANDROID_PAG_AAR="/path/to/libpag-4.5.102.aar" \
-  huxerui run android --abi arm64-v8a
+huxerui run android --abi arm64-v8a
 ```
-
-The AAR must contain `libpag.so` and its runtime libraries for every selected ABI. AVKit links the library for the current ABI, and the preview APK packages the same AAR. [libpag release](https://github.com/Tencent/libpag/releases/tag/v4.5.102)
 
 All supported platforms build the bgfx compositor. Cross builds compile the pinned `shaderc` for the host with the host C++ toolchain. Set `AVKIT_BGFX_SHADERC` to reuse an existing host executable built from the same revision. The compositor uses Metal on macOS and iOS, OpenGL ES 3 on Android, WebGL 2 on Web, and D3D11 for Windows builds hosted on Windows. Other Windows builds use Vulkan. Linux uses OpenGL for a current compatible GDK/EGL context and Vulkan for independent rendering. Linux builds use GTK, epoxy, EGL, X11, and XCB development headers. [Render API](include/huxerui/avkit/render.h)
 

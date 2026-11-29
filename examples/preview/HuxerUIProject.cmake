@@ -27,6 +27,7 @@ if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
 endif ()
 
 if (NOT TARGET HuxerUI::huxerui AND NOT TARGET HuxerUI::huxerui_static)
+    set(huxerui_preview_minimum_sdk_version 0.5.5)
     set(HUXERUI_HOME "$ENV{HUXERUI_HOME}" CACHE PATH "HuxerUI framework directory")
     if (HUXERUI_HOME AND EXISTS "${HUXERUI_HOME}/CMakeLists.txt"
             AND EXISTS "${HUXERUI_HOME}/include/huxerui/huxerui.h")
@@ -36,13 +37,13 @@ if (NOT TARGET HuxerUI::huxerui AND NOT TARGET HuxerUI::huxerui_static)
         set(HUXERUI_BUILD_STATIC ON CACHE BOOL "" FORCE)
         add_subdirectory("${HUXERUI_HOME}" "${CMAKE_BINARY_DIR}/huxerui-sdk" EXCLUDE_FROM_ALL)
     elseif (HUXERUI_HOME)
-        find_package(HuxerUI CONFIG REQUIRED
+        find_package(HuxerUI ${huxerui_preview_minimum_sdk_version} CONFIG REQUIRED
                 PATHS "${HUXERUI_HOME}"
                 NO_DEFAULT_PATH
                 NO_CMAKE_FIND_ROOT_PATH
         )
     else ()
-        find_package(HuxerUI CONFIG REQUIRED)
+        find_package(HuxerUI ${huxerui_preview_minimum_sdk_version} CONFIG REQUIRED)
     endif ()
 endif ()
 

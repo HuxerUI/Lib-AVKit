@@ -7,9 +7,13 @@
 #include <huxerui/external_texture.h>
 #include <huxerui/media_codec.h>
 
+#include <cstddef>
+
 namespace huxerui::avkit::render {
 
 namespace detail {
+void ReserveBgfxOutputSlots(RenderBackend& backend, std::size_t count);
+
 /// @brief Opens a stable texture that Camera can preview and submit to its platform encoder.
 std::unique_ptr<PreviewTexture> OpenCameraFrameTexture(PixelSize size);
 }

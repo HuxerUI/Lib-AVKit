@@ -11,5 +11,5 @@ void main() {
     position += u_destination.xy;
     gl_Position = vec4(position, a_position.z, 1.0);
     v_texcoord0 = a_texcoord0;
-    v_targetcoord = position * vec2(0.5, -0.5) + vec2(0.5);
+    v_targetcoord = position * vec2(0.5, -0.5) + vec2_splat(0.5);
 }

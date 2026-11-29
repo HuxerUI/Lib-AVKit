@@ -15,7 +15,7 @@
 
 namespace huxerui::avkit::detail {
 
-/// @brief Registers the first face in a packaged font for use by PAG text layers. Link AVKit::PAG.
+/// @brief Registers the first face in a packaged font for use by PAG text layers.
 /// Share a font between animations using the same resource. The last owner releases the registration.
 class PagFont {
 public:

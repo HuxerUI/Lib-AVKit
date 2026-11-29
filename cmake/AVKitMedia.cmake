@@ -29,30 +29,21 @@ if (NOT EMSCRIPTEN)
     target_link_libraries(avkit_media PRIVATE Threads::Threads)
 endif ()
 
-function(avkit_find_ffmpeg)
-    if (ANDROID)
-        set(AVKIT_ANDROID_FFMPEG_ROOT "$ENV{AVKIT_ANDROID_FFMPEG_ROOT}" CACHE PATH "Android FFmpeg installation prefixes by ABI")
-        if (AVKIT_ANDROID_FFMPEG_ROOT)
-            set(avkit_ffmpeg_prefix "${AVKIT_ANDROID_FFMPEG_ROOT}/${ANDROID_ABI}")
-            foreach (library IN ITEMS avcodec avutil swresample)
-                if (NOT EXISTS "${avkit_ffmpeg_prefix}/lib/lib${library}.a"
-                        OR NOT EXISTS "${avkit_ffmpeg_prefix}/lib/pkgconfig/lib${library}.pc")
-                    message(FATAL_ERROR "Set AVKIT_ANDROID_FFMPEG_ROOT to a directory containing the static FFmpeg installation for ${ANDROID_ABI}")
-                endif ()
-            endforeach ()
-            list(PREPEND CMAKE_PREFIX_PATH "${avkit_ffmpeg_prefix}")
-            list(PREPEND CMAKE_FIND_ROOT_PATH "${avkit_ffmpeg_prefix}")
-        endif ()
-    endif ()
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(AVKIT_FFMPEG REQUIRED IMPORTED_TARGET
-            "libavcodec>=60" "libavutil>=58" libswresample
-    )
-endfunction()
-
-avkit_find_ffmpeg()
+include("${CMAKE_CURRENT_LIST_DIR}/AVKitFFmpeg.cmake")
 add_library(avkit_ffmpeg STATIC src/media/codec/ffmpeg_codec.cpp)
 add_library(AVKit::FFmpeg ALIAS avkit_ffmpeg)
 target_include_directories(avkit_ffmpeg PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(avkit_ffmpeg PUBLIC AVKit::Media PRIVATE PkgConfig::AVKIT_FFMPEG)
+target_link_libraries(avkit_ffmpeg PUBLIC AVKit::Media PRIVATE HuxerFFmpeg::avcodec)
 set_target_properties(avkit_ffmpeg PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+
+if (CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND CMAKE_SYSTEM_NAME MATCHES "^(Windows|Linux|Darwin)$")
+    add_executable(avkit_ffmpeg_probe EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/ffmpeg/probe.cpp")
+    target_link_libraries(avkit_ffmpeg_probe PRIVATE AVKit::FFmpeg)
+    if (WIN32)
+        add_custom_command(TARGET avkit_ffmpeg_probe POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                $<TARGET_RUNTIME_DLLS:avkit_ffmpeg_probe> $<TARGET_FILE_DIR:avkit_ffmpeg_probe>
+            COMMAND_EXPAND_LISTS VERBATIM
+        )
+    endif ()
+endif ()

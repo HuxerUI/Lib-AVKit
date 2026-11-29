@@ -89,7 +89,6 @@ include(cmake/AVKitBgfx.cmake)
 target_link_libraries(avkit_core PRIVATE bimg_decode bimg)
 include(cmake/AVKitMedia.cmake)
 include(cmake/AVKitNCNN.cmake)
-include(cmake/AVKitPAG.cmake)
 
 add_library(avkit_render STATIC src/render/thumbnail_source.cpp
         src/render/timeline_renderer.cpp src/render/timeline_preview.cpp)
@@ -102,7 +101,8 @@ target_include_directories(avkit_render PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src
 if (ANDROID)
     target_include_directories(avkit_render PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/platform/android/src")
 endif ()
-target_link_libraries(avkit_render PUBLIC AVKit::Bgfx AVKit::Media AVKit::PAG)
+target_link_libraries(avkit_render PUBLIC AVKit::Bgfx AVKit::Media)
 set_target_properties(avkit_render PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+include(cmake/AVKitPAG.cmake)
 
 target_link_libraries(huxerui_avkit PUBLIC AVKit::Render AVKit::FFmpeg AVKit::NCNN)

@@ -2,6 +2,7 @@ import com.android.build.api.artifact.SingleArtifact
 import com.android.build.api.variant.BuildConfigField
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
+import java.security.MessageDigest
 import javax.inject.Inject
 
 plugins {
@@ -39,11 +40,16 @@ def huxeruiCompileSdk = huxeruiProperty("huxeruiCompileSdk").toInteger()
 def huxeruiMinSdk = huxeruiProperty("huxeruiMinSdk").toInteger()
 def huxeruiTargetSdk = huxeruiProperty("huxeruiTargetSdk").toInteger()
 def huxeruiNdkVersion = huxeruiProperty("huxeruiNdkVersion")
+def huxeruiCmakeVersion = providers.gradleProperty("huxeruiCmakeVersion").orNull
 def huxeruiAbis = huxeruiProperty("huxeruiAbis").split(",")
 def huxeruiStl = huxeruiProperty("huxeruiStl")
-def pagArchive = providers.environmentVariable("AVKIT_ANDROID_PAG_AAR").orNull
-if (pagArchive == null || !file(pagArchive).isFile()) {
-    throw new GradleException("Set AVKIT_ANDROID_PAG_AAR to the libpag AAR for the preview app")
+
+def nativeStagingDirectory = null
+if (System.getProperty("os.name").startsWith("Windows")) {
+    // Keep native paths short and give each checkout its own build directory.
+    def projectHash = MessageDigest.getInstance("SHA-256")
+            .digest(projectDir.canonicalPath.getBytes("UTF-8")).encodeHex().toString().take(12)
+    nativeStagingDirectory = new File(System.getProperty("java.io.tmpdir"), "hxr-cxx/${projectHash}")
 }
 
 android {
@@ -66,7 +72,7 @@ android {
             cmake {
                 arguments "-DANDROID_STL=${huxeruiStl}",
                         "-DHUXERUI_HOME=${huxeruiHome.absolutePath}",
-                        "-DAVKIT_ANDROID_PAG_AAR=${file(pagArchive).absolutePath}",
+                        "-DAVKIT_PAG_SDK_ROOT=${providers.environmentVariable('AVKIT_PAG_SDK_ROOT').orElse('').get()}",
                         "-DHUXERUI_OPTIMIZATION=${providers.gradleProperty('huxeruiOptimization').orElse('default').get()}",
                         "-DHUXERUI_ENABLE_LTO=${providers.gradleProperty('huxeruiLto').orElse('OFF').get()}"
             }
@@ -94,6 +100,12 @@ android {
     externalNativeBuild {
         cmake {
             path = file("../../../CMakeLists.txt")
+            if (huxeruiCmakeVersion != null) {
+                version = huxeruiCmakeVersion
+            }
+            if (nativeStagingDirectory != null) {
+                buildStagingDirectory = nativeStagingDirectory
+            }
         }
     }
 
@@ -183,7 +195,6 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
 }
 
 dependencies {
-    implementation files(pagArchive)
     if (rootProject.gradle.ext.huxeruiUsesSource) {
         implementation project(":HuxerUI")
     } else {

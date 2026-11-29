@@ -142,6 +142,8 @@ private:
   }
 
   Texture DrawPagTransitions(PassRequest request) {
+    // Retain both transition sides while a previous output may still await presentation.
+    detail::ReserveBgfxOutputSlots(*backend_, 3);
     const auto& source = *request.plan;
     std::vector<std::optional<PassImageSlot>> slots(source.offscreen_passes.size());
     for (std::size_t index = 0; index < source.offscreen_passes.size(); ++index) {
@@ -150,7 +152,7 @@ private:
       const auto& sample = *pass.pag;
       auto& transition = pag_transitions_[sample.instance.value];
       if (!transition.animation || transition.resource != sample.resource) {
-        transition = {sample.resource, std::make_unique<PagTransition>(sample.resource, Catalog(), target_.size)};
+        transition = {sample.resource, std::make_unique<PagTransition>(sample.resource, Catalog(), target_.size, *backend_)};
       }
       const auto render_side = [&](std::uint32_t side) {
         return RenderPassRequest(SelectPasses(request, source.offscreen_passes.at(side).draws, slots));

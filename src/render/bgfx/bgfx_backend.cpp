@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -199,15 +200,19 @@ public:
       completion_ = CreateReadback({1, 1});
       if (!bgfx::isValid(completion_)) throw std::runtime_error("Could not allocate the completion texture");
     }
-    for (auto& target : targets_) {
-      target.storage = bridge_ ? bridge_->CreateOutput(image_) : std::make_shared<TextureBacking>();
-      const auto handle = bridge_
-          ? bridge_->GetTexture(TextureAccess::Make(image_, TargetOrigin(), target.storage)) : 0;
-      if (bridge_ && handle == 0) throw std::runtime_error("Could not import the platform render target");
-      target.texture = CreateTexture(image_, BGFX_TEXTURE_RT, nullptr, handle);
-      if (!bgfx::isValid(target.texture)) throw std::runtime_error("Could not allocate a bgfx render target");
-      target.framebuffer = bgfx::createFrameBuffer(1, &target.texture, false);
-      if (!bgfx::isValid(target.framebuffer)) throw std::runtime_error("Could not create the offscreen framebuffer");
+    for (auto& target : targets_) InitializeOutput(target);
+  }
+
+  void ReserveOutputSlots(std::size_t count) {
+    while (targets_.size() < count) {
+      auto& target = targets_.emplace_back();
+      try {
+        InitializeOutput(target);
+      } catch (...) {
+        DestroyTarget(target);
+        targets_.pop_back();
+        throw;
+      }
     }
   }
 
@@ -345,7 +350,7 @@ public:
 
 
   Texture CreateInteropTexture(ImageInfo image) {
-    if (!bridge_ || image.format != image_.format) throw std::runtime_error("No compatible bgfx interop texture bridge");
+    if (!bridge_ || !IsColorImageFormat(image.format)) throw std::runtime_error("No compatible bgfx interop texture bridge");
     auto storage = bridge_->CreateOutput(image);
     if (!storage) throw std::runtime_error("Cannot create a bgfx interop texture");
     return TextureAccess::Make(image, TargetOrigin(), std::move(storage));
@@ -398,6 +403,17 @@ public:
   }
 
 private:
+  void InitializeOutput(Target& target) {
+    target.storage = bridge_ ? bridge_->CreateOutput(image_) : std::make_shared<TextureBacking>();
+    const auto handle = bridge_
+        ? bridge_->GetTexture(TextureAccess::Make(image_, TargetOrigin(), target.storage)) : 0;
+    if (bridge_ && handle == 0) throw std::runtime_error("Could not import the platform render target");
+    target.texture = CreateTexture(image_, BGFX_TEXTURE_RT, nullptr, handle);
+    if (!bgfx::isValid(target.texture)) throw std::runtime_error("Could not allocate a bgfx render target");
+    target.framebuffer = bgfx::createFrameBuffer(1, &target.texture, false);
+    if (!bgfx::isValid(target.framebuffer)) throw std::runtime_error("Could not create the offscreen framebuffer");
+  }
+
   RowOrigin TargetOrigin() const {
     return bgfx::getCaps()->originBottomLeft ? RowOrigin::BottomLeft : RowOrigin::TopLeft;
   }
@@ -705,7 +721,7 @@ private:
   ImageInfo image_;
   std::unique_ptr<detail::BgfxTextureBridge> bridge_;
   bgfx::TextureHandle completion_ = BGFX_INVALID_HANDLE;
-  std::vector<Target> targets_;
+  std::deque<Target> targets_;
   std::vector<Target> offscreen_targets_;
   std::map<std::uint16_t, std::weak_ptr<const UploadedTexture>> uploads_;
   std::optional<Job> job_;
@@ -761,6 +777,12 @@ std::unique_ptr<RenderBackend> detail::OpenBgfxBackend(ImageInfo target, RenderP
   init.swapChain.height = handles.window ? target.size.height : 0;
   init.swapChain.maxFrameLatency = 1;
   return CreatePlatformBgfxBackend(target, init, stop);
+}
+
+void detail::ReserveBgfxOutputSlots(RenderBackend& backend, std::size_t count) {
+  auto* bgfx = dynamic_cast<BgfxBackend*>(&backend);
+  if (!bgfx) throw std::invalid_argument("Expected a bgfx backend");
+  bgfx->ReserveOutputSlots(count);
 }
 
 Result<BufferReference, RenderError> ReadBgfxPixels(RenderBackend& backend, const Texture& surface) {

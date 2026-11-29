@@ -20,7 +20,7 @@ vec2 sourceUv(vec2 uv, float flipV) {
 void main() {
     vec4 outgoing = normalizeColor(texture2D(s_source, sourceUv(v_texcoord0, u_input_flips.x)), u_input_color.x, u_input_color.z);
     vec4 incoming = normalizeColor(texture2D(s_incoming, sourceUv(v_texcoord0, u_input_flips.y)), u_input_color.y, u_input_color.w);
-    vec2 maskUv = clamp((v_texcoord0 - u_mask_region.xy) / u_mask_region.zw, vec2(0.0), vec2(1.0));
+    vec2 maskUv = clamp((v_texcoord0 - u_mask_region.xy) / u_mask_region.zw, vec2_splat(0.0), vec2_splat(1.0));
     float coverage = texture2D(s_mask, sourceUv(maskUv, u_input_flips.z)).r;
     coverage = mix(coverage, 1.0 - coverage, u_mask_parameters.y);
     float feather = u_mask_parameters.x * 0.5;

@@ -67,8 +67,11 @@ elseif (CMAKE_CROSSCOMPILING)
 
     set(avkit_shaderc_bin "${CMAKE_CURRENT_BINARY_DIR}/avkit-shaderc-host/bin")
     set(avkit_shaderc "${avkit_shaderc_bin}/shaderc")
+    set(avkit_shaderc_cmake_args)
     if (CMAKE_HOST_WIN32)
         string(APPEND avkit_shaderc ".exe")
+        # Leave room for compiler dependency file suffixes on Windows.
+        list(APPEND avkit_shaderc_cmake_args "-DCMAKE_OBJECT_PATH_MAX:STRING=240")
     endif ()
 
     # Use the same pinned sources with the host compiler and SDK.
@@ -78,12 +81,15 @@ elseif (CMAKE_CROSSCOMPILING)
             --unset=CMAKE_GENERATOR_PLATFORM --unset=CMAKE_GENERATOR_TOOLSET
             "${CMAKE_COMMAND}"
     )
+    # Keep the host compiler out of the target's nested dependency build directory.
     ExternalProject_Add(avkit_bgfx_host_shaderc
             SOURCE_DIR "${avkit_bgfx_cmake_source}"
             PREFIX "${CMAKE_CURRENT_BINARY_DIR}/avkit-shaderc-host"
+            BINARY_DIR "${CMAKE_BINARY_DIR}/avkit-shaderc"
             EXCLUDE_FROM_ALL TRUE
             CONFIGURE_COMMAND ${avkit_host_cmake}
                     -S <SOURCE_DIR> -B <BINARY_DIR> -G "${CMAKE_GENERATOR}"
+                    ${avkit_shaderc_cmake_args}
                     "-DCMAKE_MAKE_PROGRAM:FILEPATH=${CMAKE_MAKE_PROGRAM}"
                     -DCMAKE_BUILD_TYPE=Release
                     "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE:PATH=${avkit_shaderc_bin}"
@@ -171,6 +177,9 @@ if (ANDROID)
     target_include_directories(huxerui_avkit PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/platform/android/src")
 elseif (EMSCRIPTEN)
     target_sources(avkit_bgfx PRIVATE platform/web/src/bgfx_webgl_texture.cpp)
+    # This bx revision reads uppercase version macros. Emscripten 4.0.19 supplies lowercase names.
+    target_compile_definitions(bx PUBLIC __EMSCRIPTEN_MAJOR__=__EMSCRIPTEN_major__
+            __EMSCRIPTEN_MINOR__=__EMSCRIPTEN_minor__ __EMSCRIPTEN_TINY__=__EMSCRIPTEN_tiny__)
     target_compile_options(avkit_bgfx PRIVATE -fexceptions)
     target_link_options(avkit_bgfx INTERFACE "-sMIN_WEBGL_VERSION=2")
 elseif (APPLE)

@@ -39,7 +39,16 @@ void ValidateEditableIndices(pag::PAGFile& file, pag::LayerType type, std::span<
 
 } // namespace
 
+#if defined(AVKIT_PAG_INIT_RUNTIME)
+namespace detail {
+void InitializePagRuntime();
+}
+#endif
+
 std::shared_ptr<pag::PAGFile> detail::LoadPagFile(const ResourceCatalog& catalog, const ResourceRef& resource) {
+#if defined(AVKIT_PAG_INIT_RUNTIME)
+  InitializePagRuntime();
+#endif
   if (const auto file = catalog.FindLocalFile(resource)) return pag::PAGFile::Load(file->Path());
   const auto bytes = ReadResourceBytes(catalog, resource);
   return pag::PAGFile::Load(bytes.data(), bytes.size());

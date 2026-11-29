@@ -58,5 +58,5 @@ void main() {
         foreground *= coverage;
         foreground += u_sampling[5] * (1.0 - foreground.a);
     }
-    gl_FragColor = visibleAtDepth(v_targetcoord) ? foreground * u_input_flips.w : vec4(0.0);
+    gl_FragColor = visibleAtDepth(v_targetcoord) ? foreground * u_input_flips.w : vec4_splat(0.0);
 }

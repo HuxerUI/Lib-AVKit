@@ -68,6 +68,13 @@ endif ()
 
 target_include_directories(example_av_kit PRIVATE src "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
 
+if (WIN32)
+    add_custom_command(TARGET example_av_kit POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_RUNTIME_DLLS:example_av_kit> $<TARGET_FILE_DIR:example_av_kit>
+            COMMAND_EXPAND_LISTS VERBATIM)
+endif ()
+
 if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR ANDROID)
     if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
         enable_language(OBJCXX)
@@ -105,7 +112,6 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
             OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF
     )
     target_compile_options(example_av_kit PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-    avkit_embed_macos_pag(example_av_kit)
 elseif (ANDROID)
     target_sources(example_av_kit PRIVATE platform/android/src/workbench_platform.cpp)
     target_link_libraries(example_av_kit PRIVATE log)
