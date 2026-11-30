@@ -1,6 +1,6 @@
 #pragma once
 
-#include <huxerui/avkit/ncnn.h>
+#include "ncnn_provider.h"
 
 #include <net.h>
 

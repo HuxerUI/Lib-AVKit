@@ -3,7 +3,7 @@
 /// @file
 /// @brief Preparation and application of reusable edit recipes.
 ///
-/// Link AVKit::Core. Plan against an empty timeline with imported assets and a matching canvas.
+/// Link HuxerUI::AVKit. Plan against an empty timeline with imported assets and a matching canvas.
 /// Applying a valid plan publishes the assembled editable tracks in a single undoable transaction.
 
 #include <memory>
@@ -24,7 +24,7 @@ struct TemplateClip {
   /// Video placement in normalized canvas coordinates.
   Rect destination{0, 0, 1, 1};
   /// Clip-local drawable instances attached on assembly.
-  std::vector<OverlayInstance> stickers;
+  Overlays stickers;
   /// Optional background effect. Pack-relative masks resolve against the recipe.
   std::optional<BackgroundReplacementSpec> background;
   /// Sample source time in descending order.
@@ -76,7 +76,7 @@ struct EditTemplateRecipe {
   /// Tracks in assembly order, with video layers composed back to front.
   std::vector<TemplateTrack> tracks;
   /// Canvas overlays added after assembling the clips.
-  std::vector<OverlayInstance> overlays;
+  Overlays overlays;
   /// Explicit intervals are preserved. Sequence and Parallel fit the available source duration.
   TemplatePlacement placement{};
   /// Transitions reference local clip keys and use assembled project time.
@@ -86,15 +86,16 @@ struct EditTemplateRecipe {
 };
 
 /// @brief Retrieves a registered recipe by its exact resource identity.
-/// @param catalog Published template and effect catalog.
-/// @param reference Catalog key of the recipe.
-const EditTemplateRecipe& OpenEditTemplate(const ResourceCatalog& catalog, const ResourceRef& reference);
+/// @param resources Registered template and associated resources.
+/// @param reference Key of the recipe.
+/// @return An editable copy of the recipe.
+EditTemplateRecipe OpenEditTemplate(const ResourceInputs& resources, const ResourceRef& reference);
 
 /// @brief Creates an editable document from imported inputs in slot order.
-/// @param catalog Published template and effect catalog.
-/// @param reference Catalog key of the recipe.
+/// @param resources Registered template and associated resources.
+/// @param reference Key of the recipe.
 /// @param assets Imported media to bind to the template's named slots.
-Project CreateTemplateProject(const ResourceCatalog& catalog, const ResourceRef& reference,
+Project CreateTemplateProject(const ResourceInputs& resources, const ResourceRef& reference,
                               std::vector<AssetSource> assets);
 
 /// @brief Explicit binding of an imported asset to a template input slot.

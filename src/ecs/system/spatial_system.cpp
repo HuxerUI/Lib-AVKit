@@ -5,8 +5,11 @@
 #include <map>
 #include <stdexcept>
 
+#include "ecs/decoded_image_cache.h"
 #include "ecs/scene_evaluation.h"
+#include "media/timeline_video_source.h"
 #include "render/target_layout.h"
+#include "support/cancellation.h"
 #include "support/geometry.h"
 
 namespace huxerui::avkit::detail {
@@ -45,7 +48,7 @@ struct SpatialResolver {
   }
 
   std::optional<ResolvedLayer> Resolve(entityx::Entity entity, PixelSize canvas,
-      const RenderPlanCompilation& request) {
+      const RenderPlanRequest& request) {
     ResolvedLayer result;
     auto& transform = result.local_to_target;
     bool apply_delta = false;
@@ -54,13 +57,13 @@ struct SpatialResolver {
       if (std::ranges::find(ancestry, entity) != ancestry.end()) return std::nullopt;
       ancestry.push_back(entity);
       apply_delta |= entity == request.target;
-      if (entity.has_component<TransitionGroupRoot>()) {
+      if (entity.has_component<TransitionSideRoot>()) {
         result.group = entity;
         break;
       }
       if (const auto matrix = entity.component<Affine2D>()) {
         transform = Compose(*matrix, transform);
-      } else if (const auto fitted = entity.component<FittedVideoTransform>()) {
+      } else if (const auto fitted = entity.component<FittedTransform2D>()) {
         if (!(fitted->value.scale.width > 0 && fitted->value.scale.height > 0)) return std::nullopt;
         transform = Compose(LocalMatrix(fitted->value, canvas), transform);
       } else if (const auto local = entity.component<Transform2D>()) {
@@ -75,36 +78,52 @@ struct SpatialResolver {
   }
 };
 
-std::unique_ptr<const render::RenderNode> Drawable(entityx::Entity entity, const LayerStyle& style,
-    SpatialResolver& resolver, PixelSize canvas, const RenderPlanCompilation& request, ResolvedLayer& resolved) {
+std::unique_ptr<const render::RenderNode> Drawable(entityx::Entity root, entityx::Entity entity, const LayerCompositing& style,
+    SpatialResolver& resolver, PixelSize canvas, const RenderPlanRequest& request, ResolvedLayer& resolved) {
   const auto placement = [&] {
     const auto layout = resolver.Resolve(entity, canvas, request);
     if (!layout) throw std::invalid_argument("Visible instance has a cyclic or invalid spatial transform");
     resolved = *layout;
     return render::NodePlacement{style.blend, resolved.local_to_target, style.opacity};
   };
-  const auto make_drawable = [&](const auto& input) -> std::unique_ptr<const render::RenderNode> {
-    const auto sampling = entity.component<const render::SourceSampling>();
-    const auto uv = sampling ? std::optional{*sampling} : std::nullopt;
-    const auto coverage = entity.component<const render::BackgroundMask>();
+  const auto make_drawable = [&](const auto& input,
+      const std::optional<render::SourceSampling>& uv) -> std::unique_ptr<const render::RenderNode> {
     const auto layout = placement();
     std::unique_ptr<const render::RenderNode> node;
     if constexpr (std::is_same_v<std::decay_t<decltype(input)>, render::Texture>)
       node = std::make_unique<render::TextureNode>(input, layout, uv);
     else
       node = std::make_unique<render::ImageNode>(input, layout, uv);
-    if (coverage) return std::make_unique<render::BackgroundReplacementNode>(std::move(node), *coverage);
+    if (const auto coverage = entity.component<const render::BackgroundReplacementSample>())
+      return std::make_unique<render::BackgroundReplacementNode>(std::move(node), *coverage);
     return node;
   };
-  if (entity.has_component<LayerSampleTime>() || entity.has_component<ClipSampleTime>()) {
+  const bool clip_active = entity.has_component<ClipLocalTime>();
+  if (clip_active || entity.has_component<LayerLocalTime>()) {
+    const auto mapping = entity.component<const ClipSourceMapping>();
     const auto texture = entity.component<const render::Texture>();
     const auto image = entity.component<const render::ImagePixels>();
-    const auto video = entity.component<const SampledVideo>();
-    if (texture && (!image || !video || DrawableStorage(*texture) != video->owned_drawable))
-      return make_drawable(*texture);
-    if (image) return make_drawable(*image);
+    if (texture || image) {
+      const auto sampling = entity.component<const render::SourceSampling>();
+      const auto source_uv = mapping && mapping->picture_sampling
+          ? std::optional{render::SourceSampling{mapping->draw_to_source}} : std::nullopt;
+      const auto uv = sampling ? std::optional{*sampling} : source_uv;
+      return texture ? make_drawable(*texture, uv) : make_drawable(*image, uv);
+    }
+    const auto uv = mapping ? mapping->picture_sampling : std::nullopt;
+    if (const auto still = entity.component<const StillImageSource>()) {
+      CheckCancelled(request.stop);
+      auto& resources = *root.component<DecodedImageCache>();
+      return make_drawable(resources.LoadImage(SceneCatalog(root), still->resource), uv);
+    }
+    const auto source = entity.component<const MediaSource>();
+    if (const auto timeline = root.component<const TimelineServices>();
+        clip_active && source && source->video_track && timeline) {
+      const auto& video = timeline->video;
+      if (const auto* frame = video.FrameTexture(entity)) return make_drawable(*frame, uv);
+      if (const auto* frame = video.FramePixels(entity)) return make_drawable(*frame, uv);
+    }
   }
-  if (const auto still = entity.component<const SampledStillImage>()) return make_drawable(still->pixels);
   if (const auto pag = entity.component<PagLayerSample>())
     return std::make_unique<render::PagNode>(std::make_shared<const PagLayerSample>(*pag), placement());
   return {};
@@ -121,22 +140,22 @@ std::optional<EditTarget> FindEditTarget(entityx::Entity entity) {
 
 void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManager&, entityx::TimeDelta) {
   auto root = SceneRoot(entities);
-  auto request = root.component<RenderPlanCompilation>();
+  auto request = root.component<RenderPlanRequest>();
   if (!request) throw std::logic_error("Missing scene layout request");
-  const auto target = root.component<const VideoFrameContext>()->target;
+  const auto target = root.component<const SceneFrameContext>()->target;
   auto plan = std::make_shared<render::RenderPlan>();
   plan->target = target;
   SpatialResolver state{entities};
   std::vector<OrderedNode> ordered;
-  for (auto entity : entities.entities_with_components<LayerStyle>()) {
+  for (auto entity : entities.entities_with_components<LayerCompositing>()) {
     if (entity.has_component<HiddenLayer>()) continue;
-    const auto tracking = entity.component<TrackedSticker>();
+    const auto tracking = entity.component<LandmarkAttachment>();
     if (tracking && (!state.Owns(tracking->anchor) || !tracking->anchor.has_component<Affine2D>())) continue;
-    const auto depth = entity.component<SampledStickerDepth>();
-    if (!depth && entity.has_component<StickerDepth>()) continue;
-    const auto& style = *entity.component<LayerStyle>();
+    const auto depth = entity.component<DepthOcclusionSample>();
+    if (!depth && entity.has_component<OcclusionDepth>()) continue;
+    const auto& style = *entity.component<LayerCompositing>();
     ResolvedLayer resolved;
-    auto node = Drawable(entity, style, state, target.size, *request, resolved);
+    auto node = Drawable(root, entity, style, state, target.size, *request, resolved);
     if (!node) continue;
     const auto& matrix = resolved.local_to_target;
     if (depth) {
@@ -173,7 +192,7 @@ void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManag
     }
   }
 
-  for (auto entity : entities.entities_with_components<ActiveTransition, TransitionLink, LayerStyle>()) {
+  for (auto entity : entities.entities_with_components<TransitionLocalTime, TransitionLink, LayerCompositing>()) {
     const auto mask = entity.component<render::MaskTransitionSample>();
     const auto pag = entity.component<render::PagTransitionSample>();
     if (!mask && !pag) continue;
@@ -183,7 +202,7 @@ void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManag
     const auto resolved = state.Resolve(entity, target.size, *request);
     if (!resolved || resolved->group)
       throw std::invalid_argument("A transition requires valid top-level placement");
-    const auto& style = *entity.component<LayerStyle>();
+    const auto& style = *entity.component<LayerCompositing>();
     const render::NodePlacement placement{style.blend, resolved->local_to_target, style.opacity};
     std::array<render::CompositeNode, 2> sides;
     std::vector<TargetLayoutEntry> layouts;

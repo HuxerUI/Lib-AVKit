@@ -1,6 +1,6 @@
 #pragma once
 
-#include <huxerui/avkit/resource_catalog.h>
+#include <huxerui/avkit/resources.h>
 #include <huxerui/avkit/timeline.h>
 #include <huxerui/resource.h>
 
@@ -28,7 +28,7 @@ inline const std::array kWorkbenchStickers{
 
 /// @brief Registers the example's packaged assets and shares the catalog with media workers.
 /// @param resources SDK service used to obtain the packaged raw asset handles.
-std::shared_ptr<const huxerui::avkit::ResourceCatalog> LoadWorkbenchResources(const huxerui::Resources& resources);
+std::shared_ptr<const huxerui::avkit::ResourceInputs> LoadWorkbenchResources(const huxerui::Resources& resources);
 
 inline const huxerui::avkit::ResourceRef kPreviewPointTextResource{"point-text"};
 inline constexpr auto kPreviewPointTextSlot = "text";
@@ -40,6 +40,6 @@ inline huxerui::avkit::PagOverlay PreviewPointText(std::string text) {
           huxerui::avkit::AnimationPlayback::HoldLast};
 }
 
-huxerui::avkit::OverlayInstance CaptureSticker(huxerui::avkit::PixelSize canvas);
+huxerui::avkit::PagOverlayInstance CaptureSticker(huxerui::avkit::PixelSize canvas);
 
 } // namespace avkit_preview

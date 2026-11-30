@@ -3,9 +3,10 @@
 /// @file
 /// @brief Editable projects, immutable snapshots, source mapping, and persisted effect instances.
 ///
-/// Link AVKit::Core. Edit a project on one owning sequence. Consumers can retain a committed
+/// Link HuxerUI::AVKit. Edit a project on one owning sequence. Consumers can retain a committed
 /// snapshot for independent playback, asset sampling, or export.
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -15,13 +16,12 @@
 #include <vector>
 
 #include <huxerui/avkit/component.h>
+#include <huxerui/avkit/resources.h>
 #include <huxerui/avkit/tracking_anchor.h>
 #include <huxerui/file.h>
 #include <huxerui/media_container.h>
 
 namespace huxerui::avkit {
-
-class ResourceCatalog;
 
 /// @brief A track ID in an imported file with its available presentation interval.
 struct AssetTrack {
@@ -49,6 +49,45 @@ struct AssetSource {
   bool operator==(const AssetSource&) const = default;
 };
 
+/// @brief Trim and playback direction for a clip's selected source track.
+struct ClipSource {
+  /// Imported asset to resolve in the current project.
+  ResourceRef asset;
+  /// Track identifier in that asset's container.
+  std::uint32_t track;
+  /// Half-open trim on the source presentation clock.
+  TimeRange range;
+  /// Reads the trim in descending source time while project time advances.
+  bool reverse{};
+
+  bool operator==(const ClipSource&) const = default;
+};
+
+/// @brief Authored clip placement used by project edits and serialized projects.
+/// Scene projection assigns the project TimeRange, resource, track, and any SourceTiming separately.
+struct ClipTiming {
+  /// Source selection, trim, and direction.
+  ClipSource source;
+  /// Half-open placement interval on the project clock.
+  TimeRange timeline;
+
+  bool operator==(const ClipTiming&) const = default;
+};
+
+/// @brief Maps the endpoints of a project subrange into source time.
+/// @param clip Trim and project placement, including the source playback direction.
+/// @param project Interval contained in the clip's project placement.
+/// @return Ascending half-open source boundaries for either playback direction.
+/// @throws std::invalid_argument If the interval is invalid or outside the clip.
+TimeRange MapClipToSource(const ClipTiming& clip, TimeRange project);
+
+/// @brief Maps the endpoints of a source subrange into project time.
+/// @param clip Trim and project placement, including the source playback direction.
+/// @param source Interval contained in the clip's source trim.
+/// @return Ascending half-open project boundaries for either playback direction.
+/// @throws std::invalid_argument If the interval is invalid or outside the trim.
+TimeRange MapClipToProject(const ClipTiming& clip, TimeRange source);
+
 /// @brief Transition instance between two adjacent visual clips.
 struct TransitionInstance {
   /// Stable ID preserved when editing the overlap or its effect.
@@ -61,30 +100,116 @@ struct TransitionInstance {
   bool operator==(const TransitionInstance&) const = default;
 };
 
-/// @brief Editor role for a canvas overlay. Content determines its render path.
-enum class CanvasOverlayKind { Text, Subtitle, Sticker };
+/// @brief How the editor presents a PAG instance.
+enum class OverlayRole { Text, Subtitle, Sticker };
 
-/// @brief A visual instance on the canvas, in a clip, or in a capture scene.
-struct OverlayInstance {
-  /// Stable ID used by edits, hit testing, and PAG caches.
-  InstanceId id;
-  /// Editor role used to group and present overlay controls.
-  CanvasOverlayKind kind{CanvasOverlayKind::Sticker};
-  /// Half-open interval on the owning clock. Empty spans the owning clip or live scene.
+/// @brief Placement, timing, and optional clip attachment shared by drawable overlays.
+struct OverlayParams {
+  /// Half-open interval on the owning clock. Empty follows the full clip or capture.
   TimeRange range;
-  /// Placement rectangle in normalized canvas coordinates, before rotation.
-  Rect destination;
-  /// Still or PAG content. Text and subtitle overlays use PAG content.
-  OverlayContent content;
-  /// Opacity multiplier in [0, 1] applied during composition.
+  /// Placement in normalized canvas, clip, or landmark anchor coordinates.
+  Transform2D transform;
+  /// Opacity multiplier in [0, 1].
   float opacity{1.0F};
-  float rotation_degrees{}; ///< Clockwise about the center of the destination in canvas pixels.
-  /// Optional clip-local landmark anchor. When present, the destination is expressed in anchor space.
+  /// Optional tracked attachment on a clip. Placement is relative to the resolved anchor.
   std::optional<analysis::TrackingAnchor> anchor;
-  /// Optional clip-local comparison against its metric depth map.
-  std::optional<StickerDepth> depth;
+  /// Optional metric depth for a clip attachment.
+  std::optional<OcclusionDepth> depth;
 
-  bool operator==(const OverlayInstance&) const = default;
+  bool operator==(const OverlayParams&) const = default;
+};
+
+/// @brief One independently editable use of a still image.
+struct ImageOverlayInstance {
+  InstanceId id; ///< Stable instance ID once published.
+  OverlayParams params;
+  StillImageSource image; ///< Resource used to draw this instance.
+
+  bool operator==(const ImageOverlayInstance&) const = default;
+};
+
+/// @brief One independently editable use of a PAG composition.
+struct PagOverlayInstance {
+  InstanceId id; ///< Stable instance ID once published.
+  OverlayParams params;
+  PagOverlay pag; ///< Resource, replacement values, and playback for this instance.
+  OverlayRole role{OverlayRole::Sticker}; ///< Editor role shared by canvas and template instances.
+
+  bool operator==(const PagOverlayInstance&) const = default;
+};
+
+/// @brief Typed overlay values sharing one back-to-front order.
+/// Projects assign IDs on insertion. Capture requires unique nonzero IDs. Template inputs may omit them.
+class Overlays {
+public:
+  Overlays() = default;
+
+  Overlays(const Overlays&) = default;
+
+  Overlays(Overlays&&) noexcept = default;
+
+  Overlays& operator=(Overlays other) noexcept;
+
+  /// @brief Appends a still image above the current overlays.
+  /// @param overlay Instance value to retain.
+  void Add(ImageOverlayInstance overlay);
+
+  /// @brief Appends a PAG composition above the current overlays.
+  /// @param overlay Instance value to retain.
+  void Add(PagOverlayInstance overlay);
+
+  /// @brief Returns a still image instance by its stable ID, or null if absent.
+  /// @param id Published instance ID.
+  const ImageOverlayInstance* FindImage(InstanceId id) const;
+
+  /// @brief Returns a PAG instance by its stable ID, or null if absent.
+  /// @param id Published instance ID.
+  const PagOverlayInstance* FindPag(InstanceId id) const;
+
+  /// @brief Returns common parameters by instance ID, or null if absent.
+  /// @param id Published instance ID of either overlay type.
+  const OverlayParams* FindParams(InstanceId id) const;
+
+  /// @brief Visits the concrete instances in back-to-front order.
+  /// @param visit Callable accepting a const reference to either instance type.
+  template<class Visitor>
+  void ForEach(Visitor&& visit) const {
+    std::size_t image = 0, pag = 0;
+    for (const auto kind : order_) {
+      if (kind == Kind::Image) visit(images_[image++]);
+      else visit(pag_[pag++]);
+    }
+  }
+
+  /// @brief Returns the total number of instances in both groups.
+  std::size_t Size() const noexcept { return order_.size(); }
+
+  /// @brief Returns whether the collection has any instances.
+  bool Empty() const noexcept { return order_.empty(); }
+
+  bool operator==(const Overlays&) const = default;
+
+private:
+  friend class ProjectEdit;
+
+  enum class Kind : std::uint8_t { Image, Pag };
+
+  template<class T> void Append(std::vector<T>& group, Kind kind, T overlay);
+
+  template<class T> bool Erase(std::vector<T>& group, Kind kind, InstanceId id);
+
+  ImageOverlayInstance* EditImage(InstanceId id);
+
+  PagOverlayInstance* EditPag(InstanceId id);
+
+  OverlayParams* EditParams(InstanceId id);
+
+  bool Remove(InstanceId id);
+
+  std::vector<ImageOverlayInstance> images_;
+  std::vector<PagOverlayInstance> pag_;
+  /// Each occurrence selects the next value in the matching group.
+  std::vector<Kind> order_;
 };
 
 /// @brief Authored background fill and its selected coverage source.
@@ -92,7 +217,7 @@ struct BackgroundReplacementSpec {
   /// Straight RGBA fill behind the covered foreground.
   Color color;
   /// Exactly one mask source, projected as a separate component on the clip entity.
-  std::variant<PortraitMask, StaticMask, AnimatedMask> mask;
+  std::variant<PortraitSegmentation, StaticMask, AnimatedMask> mask;
 
   bool operator==(const BackgroundReplacementSpec&) const = default;
 };
@@ -106,7 +231,7 @@ struct TimelineClip {
   /// Normalized canvas rectangle for a video clip.
   Rect destination{0, 0, 1, 1};
   /// Clip-local layers in back-to-front order.
-  std::vector<OverlayInstance> stickers;
+  Overlays stickers;
   /// Color and coverage source applied to this video clip.
   std::optional<BackgroundReplacementSpec> background;
   /// Optional source-space crop and mirroring applied before placement.
@@ -141,14 +266,12 @@ struct ProjectSnapshot {
   PixelSize canvas_size;
   /// Published revision and the next unused project identifier.
   std::uint64_t revision{}, next_id{1};
-  /// Immutable catalog of media registered in this project.
-  std::shared_ptr<const ResourceCatalog> resources;
   /// Project tracks. Video tracks compose in stored order.
   std::vector<TimelineTrack> tracks;
   /// Transitions between adjacent video clips.
   std::vector<TransitionInstance> transitions;
   /// Canvas layers drawn over the video tracks in stored order.
-  std::vector<OverlayInstance> overlays;
+  Overlays overlays;
 
   /// @brief Returns the full project interval, including overlays beyond the last clip.
   /// @return [0, end), where end is the latest clip or overlay end. An empty project has zero duration.
@@ -156,6 +279,23 @@ struct ProjectSnapshot {
 
   /// @brief Returns keys of media whose source files are unavailable.
   std::vector<ResourceRef> MissingAssets() const;
+
+  /// @brief Returns imported media in registration order, including unavailable files.
+  std::vector<std::pair<ResourceRef, std::shared_ptr<const AssetSource>>> Assets() const;
+
+  /// @brief Returns retained media metadata, or empty if the key does not name imported media.
+  /// @param resource Stable resource key used by clips.
+  std::shared_ptr<const AssetSource> FindAsset(const ResourceRef& resource) const;
+
+  /// @brief Returns PAG metadata borrowed from this snapshot, or null if absent.
+  /// @param resource Key of the composition whose editable slots are needed.
+  const PagMetadata* FindPagMetadata(const ResourceRef& resource) const;
+
+private:
+  friend class Project;
+  friend class ProjectEdit;
+  friend struct detail::ResourceAccess;
+  std::shared_ptr<const detail::ResourceCatalog> resources_;
 };
 
 /// @brief Transaction-local draft operations. Use only during the Project::Edit callback.
@@ -171,6 +311,18 @@ public:
   /// @return Resource reference used by clips, templates, and asset sampling.
   /// @throws std::invalid_argument If the file is unavailable or the track metadata is invalid.
   ResourceRef Import(AssetSource source, ResourceRef resource = {});
+
+  /// @brief Inspects and registers a still image, video, or audio file in the same edit.
+  /// @param file Local media selected by the caller.
+  /// @param kind Visual input or independent audio input.
+  /// @param resource Explicit key. Empty allocates a project media key.
+  /// @param image_duration Default placement duration when the file is a still image.
+  ResourceRef Import(const File& file, media::TrackKind kind, ResourceRef resource = {},
+                     media::MediaTimestamp image_duration = {3, 1});
+
+  /// @brief Adds new resource entries to this draft. An existing key must refer to the same registered record.
+  /// @param resources Inputs to include in this revision and its undo history.
+  void RegisterResources(const ResourceInputs& resources);
 
   /// @brief Appends a video or audio track and returns its stable ID.
   /// @param kind Video for a composited track or audio for a mixed track.
@@ -243,11 +395,25 @@ public:
   /// @brief Appends a canvas overlay at the top of the overlay order.
   /// @param overlay Overlay content and placement. AVKit assigns its ID.
   /// @return Stable ID of the new instance.
-  InstanceId AddOverlay(OverlayInstance overlay);
+  InstanceId AddOverlay(ImageOverlayInstance overlay);
+
+  /// @brief Appends a PAG canvas overlay above the current overlays.
+  /// @param overlay Composition and placement. AVKit assigns its ID.
+  /// @return Stable ID of the new instance.
+  InstanceId AddOverlay(PagOverlayInstance overlay);
 
   /// @brief Replaces an existing canvas overlay in place.
   /// @param overlay Complete replacement value carrying the existing instance ID.
-  void SetOverlay(OverlayInstance overlay);
+  void SetOverlay(ImageOverlayInstance overlay);
+
+  /// @brief Replaces a PAG canvas overlay and keeps its stacking position.
+  /// @param overlay Replacement PAG value carrying the existing instance ID.
+  void SetOverlay(PagOverlayInstance overlay);
+
+  /// @brief Updates placement and timing on a canvas overlay of either type.
+  /// @param id Stable ID of the instance to edit.
+  /// @param params New common parameters. The instance keeps its content and stacking position.
+  void SetOverlayParams(InstanceId id, OverlayParams params);
 
   /// @brief Removes one canvas overlay from the draft.
   /// @param id Stable ID of the overlay to remove.
@@ -273,7 +439,13 @@ public:
   /// @param clip Owning video clip.
   /// @param spec Content, clip-local placement, and optional timing, tracking, and depth settings.
   /// @return Stable ID of the new sticker instance.
-  InstanceId AddSticker(ClipId clip, OverlayInstance spec);
+  InstanceId AddSticker(ClipId clip, ImageOverlayInstance spec);
+
+  /// @brief Attaches a PAG overlay to a visual clip.
+  /// @param clip Owning video clip.
+  /// @param spec Composition and clip-local placement, with optional tracking and depth.
+  /// @return Stable ID of the new sticker instance.
+  InstanceId AddSticker(ClipId clip, PagOverlayInstance spec);
 
   /// @brief Sets an instance's bounds in its clip or anchor coordinates.
   /// @param instance ID returned by AddSticker.
@@ -322,7 +494,9 @@ private:
 
   std::uint64_t AllocateId();
   TimelineClip& Clip(ClipId clip);
-  OverlayInstance& Sticker(InstanceId instance);
+  Overlays& Stickers(InstanceId instance);
+
+  template<class T> InstanceId AppendOverlay(Overlays& overlays, T overlay);
 
   ProjectSnapshot& draft_;
 };
@@ -336,7 +510,8 @@ class Project {
 public:
   /// @brief Creates an empty project with the given physical canvas size.
   /// @param canvas_size Positive authored width and height in pixels.
-  explicit Project(PixelSize canvas_size);
+  /// @param resources Initial resources such as bundled effects and model files.
+  explicit Project(PixelSize canvas_size, const ResourceInputs& resources = {});
 
   /// @brief Starts an editable project from a validated snapshot with empty undo and redo history.
   /// @param snapshot Initial project data with valid stable IDs and timeline layout.
@@ -374,15 +549,16 @@ public:
 
   /// @brief Saves the current revision and stable identifiers to a local project document.
   /// The writer publishes the completed document from a sibling temporary file.
-  /// @param destination Local .avkit document to publish. The path must differ from each imported asset path.
+  /// @param destination Local .avkit document to publish. The path must differ from every local resource path.
   /// @throws std::runtime_error On an I/O failure before publication.
   void Save(const File& destination) const;
 
   /// @brief Opens a supported project document. Unavailable source paths remain available for relinking.
   /// @param source Local document using the current v1 layout.
+  /// @param resources Supplies bundled resources and template recipes by their registered keys.
   /// @return An editable project with the stored revision and an empty undo history.
   /// @throws std::runtime_error If the document cannot be read or parsed.
-  static Project Open(const File& source);
+  static Project Open(const File& source, const ResourceInputs& resources = {});
 
 private:
   friend EditTemplatePlan PlanEditTemplate(const Project&, const EditTemplateRecipe&, const EditTemplateInputs&);

@@ -5,13 +5,17 @@
 
 namespace huxerui::avkit::detail {
 
-/// @brief Installs the authored components of one canvas overlay onto an ECS entity.
-/// @param layer Entity receiving the overlay components.
-/// @param overlay Resource, transform, opacity, and replacement settings to project.
-/// @param range Optional visibility interval in the owning timeline.
-/// @param order Draw order within the owning track or scene.
-void ProjectOverlay(entityx::Entity layer, const OverlayInstance& overlay, std::optional<TimeRange> range,
-                          std::int32_t order);
+/// @brief Installs the authored components of a still image overlay.
+/// @param layer New entity receiving the overlay components.
+/// @param overlay Image source, visibility interval, and placement to project.
+/// @param order Draw order within the scene.
+void ProjectOverlay(entityx::Entity layer, const ImageOverlayInstance& overlay, std::int32_t order);
+
+/// @brief Installs the authored components of a PAG overlay.
+/// @param layer New entity receiving the overlay components.
+/// @param overlay PAG source, replacements, visibility interval, and placement to project.
+/// @param order Draw order within the scene.
+void ProjectOverlay(entityx::Entity layer, const PagOverlayInstance& overlay, std::int32_t order);
 
 /// @brief Projects a validated snapshot into the scene used by the timeline systems.
 /// @param scene Destination ECS scene.

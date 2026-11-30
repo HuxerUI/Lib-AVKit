@@ -48,17 +48,17 @@ void TrackingSystem::update(entityx::EntityManager& entities, entityx::EventMana
   auto root = SceneRoot(entities);
   const auto& sources = *root.component<const TimelineServices>();
   const auto provider = SceneAnalysisProvider(root);
-  const auto canvas = root.component<const VideoFrameContext>()->target.size;
-  const auto stop = root.component<const TimelineEvaluation>()->stop;
+  const auto canvas = root.component<const SceneFrameContext>()->target.size;
+  const auto stop = root.component<const VideoEvaluationOptions>()->stop;
   std::map<entityx::Entity, std::vector<analysis::TrackedPart>> requirements;
-  for (auto entity : entities.entities_with_components<ClipAttachment, TrackedSticker>()) {
+  for (auto entity : entities.entities_with_components<ClipAttachment, LandmarkAttachment>()) {
     const auto clip = entity.component<ClipAttachment>()->clip;
-    if (clip && clip.has_component<ClipId>()) requirements[clip].push_back(entity.component<TrackedSticker>()->binding.part);
+    if (clip && clip.has_component<ClipId>()) requirements[clip].push_back(entity.component<LandmarkAttachment>()->binding.part);
   }
   std::erase_if(trackers_, [&](const auto& entry) { return !requirements.contains(entry.first); });
-  for (auto entity : entities.entities_with_components<SampledVideo>()) {
+  for (auto entity : entities.entities_with_components<VideoFrameRef>()) {
     const auto required = requirements.find(entity);
-    const auto sample = entity.component<SampledVideo>();
+    const auto sample = entity.component<VideoFrameRef>();
     if (required == requirements.end() || !sample->picture) continue;
     const auto& image = *sample->picture;
     const auto input = sources.video.TrackingInput(entity, image, stop);
@@ -74,11 +74,11 @@ void TrackingSystem::update(entityx::EntityManager& entities, entityx::EventMana
     const auto& tracking = tracker.source->Sample(image, input->read, input->reference, input->open_ordered, stop);
     if (!tracking.primary) continue;
     const auto person = std::ranges::find(tracking.people, *tracking.primary, &analysis::TrackedPersonSample::person);
-    if (person != tracking.people.end()) entity.assign<PrimarySubject>(&*person);
+    if (person != tracking.people.end()) entity.assign<PrimaryTrackedPerson>(&*person);
   }
-  entities.each<ClipAttachment, TrackedSticker>([&](entityx::Entity, ClipAttachment& attachment, TrackedSticker& tracking) {
+  entities.each<ClipAttachment, LandmarkAttachment>([&](entityx::Entity, ClipAttachment& attachment, LandmarkAttachment& tracking) {
     if (!tracking.anchor) return;
-    const auto subject = attachment.clip ? attachment.clip.component<PrimarySubject>() : entityx::ComponentHandle<PrimarySubject>{};
+    const auto subject = attachment.clip ? attachment.clip.component<PrimaryTrackedPerson>() : entityx::ComponentHandle<PrimaryTrackedPerson>{};
     const auto mapping = subject ? attachment.clip.component<ClipSourceMapping>() : entityx::ComponentHandle<ClipSourceMapping>{};
     const auto transform = mapping ? AnchorTransform(tracking.binding, *subject->person,
         mapping->source_to_clip, canvas) : std::nullopt;

@@ -4,18 +4,34 @@
 
 namespace huxerui::avkit::detail {
 
-struct TimelineSessionAccess {
-  /// @brief Opens a session bound to a device and installs the supplied scene configuration.
-  /// @param project Immutable revision to sample.
-  /// @param providers Candidate decoders for the session.
-  /// @param policy Decoder selection and fallback policy.
-  /// @param scene Resources, analysis provider, and scene extension.
-  /// @param fallback Optional codec fallback observer.
-  /// @param device Shared device used on its owning render sequence.
-  /// @param target Composition extent and attachment format of the device.
-  static std::unique_ptr<TimelineSession> Open(std::shared_ptr<const ProjectSnapshot> project,
-      CodecProviders providers, CodecPolicy policy, const SceneConfiguration& scene, OnCodecFallback fallback,
-      std::shared_ptr<render::RenderBackend> device, render::ImageInfo target);
+inline constexpr std::uint32_t kTimelinePreviewRate = 24;
+
+struct TimelinePlaybackStats {
+  std::size_t clocked_frames{};
+  std::size_t late_video_frames{};
+  double maximum_video_lag_ms{};
+  std::uint64_t audio_underruns{};
+};
+
+using TimelineSeek = std::function<std::optional<media::MediaTimestamp>()>;
+using DrawTimelinePicture = std::function<render::Texture(media::MediaTimestamp)>;
+using PublishTimelinePicture = std::function<void(const render::Texture&, media::MediaTimestamp)>;
+using TimelineIterationScope = bool (*)(const std::function<bool()>&);
+
+struct TimelineSamplerAccess {
+  /// Opens a sampler using the retained device on its owning render sequence.
+  static std::unique_ptr<TimelineSampler> Open(std::shared_ptr<const ProjectSnapshot> project,
+      TimelineSamplingOptions options, std::shared_ptr<render::RenderBackend> device,
+      render::ImageInfo target);
+
+  /// Samples an export frame with the step from the preceding frame on the export grid.
+  static TimelineFrame SampleVideo(TimelineSampler& sampler, media::MediaTimestamp at, std::stop_token stop,
+      std::optional<media::MediaTimestamp> continuous_step);
+
+  /// Drives preview pictures from consumed PCM and handles seek requests in the same playback loop.
+  static TimelinePlaybackStats PlayClocked(TimelineSampler& sampler, TimeRange range, media::MediaTimestamp at,
+      const TimelineSeek& seek, std::stop_token stop, const DrawTimelinePicture& draw,
+      const PublishTimelinePicture& publish, TimelineIterationScope iteration_scope);
 };
 
 using ComposeTimelineFrame = std::function<media::VideoFrame(
@@ -31,8 +47,19 @@ using ComposeTimelineFrame = std::function<media::VideoFrame(
 /// @param compose Composes a sampled frame into a negotiated encoder picture.
 /// @param options Scene setup, cancellation, and optional observers.
 void ExportTimeline(std::shared_ptr<const ProjectSnapshot> project, const File& destination,
-    const CodecProviders& providers, const FileExportSettings& settings,
+    const FileExportSettings& settings,
     const std::shared_ptr<render::RenderBackend>& device, render::ImageInfo target,
-    const ComposeTimelineFrame& compose, const render::TimelineExportOptions& options);
+    const ComposeTimelineFrame& compose, const TimelineExportOptions& options);
+
+/// @brief Internal rendering operations used by timeline sampling and presentation.
+struct CompositorAccess {
+  static const render::Compositor::Impl& GetImpl(const render::Compositor& compositor);
+
+  static render::Texture Draw(render::Compositor& compositor, const render::RenderPlan& plan,
+                              std::vector<TargetLayoutEntry>& layouts);
+
+  static Result<render::PreviewFrameCommit, render::RenderError> PreparePreview(
+      render::Compositor& compositor, render::PreviewTexture& preview, const render::Texture& output);
+};
 
 } // namespace huxerui::avkit::detail

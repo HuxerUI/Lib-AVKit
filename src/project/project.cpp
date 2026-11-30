@@ -1,6 +1,6 @@
 #include "project_internal.h"
 
-#include <huxerui/avkit/resource_catalog.h>
+#include "project/resource_catalog.h"
 
 #include <algorithm>
 #include <cmath>
@@ -77,20 +77,54 @@ void ValidatePagReplacements(const PagReplacements& replacements) {
   }
 }
 
-void ValidateOverlayContent(const OverlayContent& content) {
-  std::visit([](const auto& source) {
-    Check(HasResourceKey(source.resource), "An overlay needs a resource key");
-    if constexpr (std::is_same_v<std::decay_t<decltype(source)>, PagOverlay>) {
-      Check(source.playback == AnimationPlayback::Loop || source.playback == AnimationPlayback::HoldLast,
-            "Invalid PAG playback mode");
-      ValidatePagReplacements(source.replacements);
-    }
-  }, content);
+void ValidateOverlay(const ImageOverlayInstance& overlay) {
+  Check(HasResourceKey(overlay.image.resource), "An image overlay needs a resource key");
+}
+
+void ValidateOverlay(const PagOverlayInstance& overlay) {
+  const auto& pag = overlay.pag;
+  Check(HasResourceKey(pag.resource), "A PAG overlay needs a resource key");
+  Check(pag.playback == AnimationPlayback::Loop || pag.playback == AnimationPlayback::HoldLast,
+        "Invalid PAG playback mode");
+  ValidatePagReplacements(pag.replacements);
+  switch (overlay.role) {
+    case OverlayRole::Text:
+    case OverlayRole::Subtitle:
+    case OverlayRole::Sticker:
+      return;
+  }
+  throw std::invalid_argument("Unsupported overlay role");
+}
+
+void ValidateOverlayParams(const OverlayParams& params, bool attached) {
+  const auto& transform = params.transform;
+  ValidateRect({transform.translation.x, transform.translation.y, transform.scale.width, transform.scale.height});
+  Check(std::isfinite(transform.rotation_degrees) && std::isfinite(transform.pivot.x) &&
+            std::isfinite(transform.pivot.y), "Expected a finite overlay rotation and pivot");
+  Check(params.opacity >= 0 && params.opacity <= 1, "Invalid overlay opacity");
+  if (!attached || params.range != TimeRange{}) ValidateRange(params.range);
+  Check(attached || (!params.anchor && !params.depth), "Canvas overlays require clip attachment for tracking or depth");
+  if (const auto& depth = params.depth)
+    Check(std::isfinite(depth->meters) && depth->meters > 0, "Sticker depth must be positive and finite");
+  if (const auto& anchor = params.anchor) {
+    using enum analysis::TrackedPart;
+    Check(anchor->part == Face || anchor->part == LeftHand || anchor->part == RightHand,
+          "Sticker needs a supported tracked part");
+    Check(!anchor->point.empty() &&
+              (!anchor->axis_point || (!anchor->axis_point->empty() && *anchor->axis_point != anchor->point)),
+          "Sticker anchor needs distinct, nonempty landmark names");
+  }
+}
+
+template<class Group>
+auto FindOverlay(Group& values, InstanceId id) {
+  const auto it = std::ranges::find(values, id, &Group::value_type::id);
+  return it == values.end() ? nullptr : &*it;
 }
 
 void ValidateTransition(const TransitionSpec& spec) {
   ValidateRange(spec.range);
-  if (const auto* animation = std::get_if<PagTransitionSource>(&spec.effect)) {
+  if (const auto* animation = std::get_if<PagTransition>(&spec.effect)) {
     Check(HasResourceKey(animation->resource), "A PAG transition needs a resource key");
     return;
   }
@@ -176,7 +210,7 @@ TimeRange MapClipToProject(const ClipTiming& clip, TimeRange source) {
 namespace detail {
 
 const AssetSource& FindAsset(const ProjectSnapshot& snapshot, const ResourceRef& reference) {
-  if (const auto media = snapshot.resources->FindMedia(reference)) return *media;
+  if (const auto media = snapshot.FindAsset(reference)) return *media;
   throw std::invalid_argument("Unknown media resource: " + reference.key);
 }
 
@@ -186,30 +220,16 @@ const AssetTrack& FindSourceTrack(const AssetSource& asset, std::uint32_t id) {
 
 void ValidateProject(const ProjectSnapshot& snapshot) {
   Check(snapshot.canvas_size.width && snapshot.canvas_size.height && snapshot.next_id, "Invalid project canvas or identifier counter");
-  Check(bool(snapshot.resources), "A project snapshot needs a media catalog");
   std::unordered_set<std::uint64_t> ids;
   const auto unique_id = [&](auto id) {
     Check(id.value && id.value < snapshot.next_id && ids.insert(id.value).second, "Invalid or duplicate project identifier");
   };
-  for (const auto& [key, media] : snapshot.resources->Media()) ValidateAsset(*media);
-  for (const auto& overlay : snapshot.overlays) {
+  for (const auto& [key, media] : snapshot.Assets()) ValidateAsset(*media);
+  snapshot.overlays.ForEach([&](const auto& overlay) {
     unique_id(overlay.id);
-    ValidateRange(overlay.range);
-    Check(!overlay.anchor && !overlay.depth, "Canvas overlays require clip attachment for tracking or depth");
-    ValidateRect(overlay.destination);
-    Check(std::isfinite(overlay.rotation_degrees), "Expected finite overlay rotation");
-    Check(overlay.opacity >= 0 && overlay.opacity <= 1, "Invalid overlay opacity");
-    ValidateOverlayContent(overlay.content);
-    Check(overlay.kind == CanvasOverlayKind::Sticker || std::holds_alternative<PagOverlay>(overlay.content),
-          "A text overlay needs PAG content");
-    switch (overlay.kind) {
-      case CanvasOverlayKind::Text:
-      case CanvasOverlayKind::Subtitle:
-      case CanvasOverlayKind::Sticker:
-        break;
-      default: throw std::invalid_argument("Unsupported canvas overlay kind");
-    }
-  }
+    ValidateOverlayParams(overlay.params, false);
+    ValidateOverlay(overlay);
+  });
   std::unordered_map<std::uint64_t, const TimelineClip*> video_clips;
   for (const auto& track : snapshot.tracks)
     if (track.kind == TrackKind::Video)
@@ -276,7 +296,7 @@ void ValidateProject(const ProjectSnapshot& snapshot) {
         Check(picture.timeline == timeline && picture.source.asset == source.asset && picture.source.reverse == source.reverse,
               "Original sound must follow its video clip");
       }
-      Check(track.kind == TrackKind::Video || clip.stickers.empty(), "Stickers require a visual clip");
+      Check(track.kind == TrackKind::Video || clip.stickers.Empty(), "Stickers require a visual clip");
       if (clip.source_crop)
         Check(track.kind == TrackKind::Video && detail::IsUnitRect(clip.source_crop->area),
               "Source cropping requires a visual clip and a normalized crop");
@@ -294,24 +314,11 @@ void ValidateProject(const ProjectSnapshot& snapshot) {
                 "Animated mask needs a resource key and a valid playback mode");
         }
       }
-      for (const auto& sticker : clip.stickers) {
+      clip.stickers.ForEach([&](const auto& sticker) {
         unique_id(sticker.id);
-        ValidateOverlayContent(sticker.content);
-        ValidateRect(sticker.destination);
-        if (const auto& depth = sticker.depth)
-          Check(std::isfinite(depth->meters) && depth->meters > 0, "Sticker depth must be positive and finite");
-        if (sticker.range != TimeRange{}) ValidateRange(sticker.range);
-        Check(std::isfinite(sticker.rotation_degrees) && sticker.opacity >= 0 && sticker.opacity <= 1,
-              "Invalid attached overlay rotation or opacity");
-        if (const auto& anchor = sticker.anchor) {
-          using enum analysis::TrackedPart;
-          Check(anchor->part == Face || anchor->part == LeftHand || anchor->part == RightHand,
-                "Sticker needs a supported tracked part");
-          Check(!anchor->point.empty() &&
-                    (!anchor->axis_point || (!anchor->axis_point->empty() && *anchor->axis_point != anchor->point)),
-                "Sticker anchor needs distinct, nonempty landmark names");
-        }
-      }
+        ValidateOverlayParams(sticker.params, true);
+        ValidateOverlay(sticker);
+      });
     }
   }
   for (const auto& [id, clip] : video_clips)
@@ -327,17 +334,38 @@ TimeRange ProjectSnapshot::Range() const {
     if (!track.clips.empty() && Before(end, track.clips.back().placement.timeline.end))
       end = track.clips.back().placement.timeline.end;
   }
-  for (const auto& overlay : overlays)
-    if (Before(end, overlay.range.end)) end = overlay.range.end;
+  overlays.ForEach([&](const auto& overlay) {
+    if (Before(end, overlay.params.range.end)) end = overlay.params.range.end;
+  });
   return {{}, end};
 }
 
 std::vector<ResourceRef> ProjectSnapshot::MissingAssets() const {
   std::vector<ResourceRef> missing;
-  if (!resources) return missing;
-  for (const auto& [key, media] : resources->Media())
+  for (const auto& [key, media] : Assets())
     if (!media->file.IsFile()) missing.push_back(key);
   return missing;
+}
+
+std::vector<std::pair<ResourceRef, std::shared_ptr<const AssetSource>>> ProjectSnapshot::Assets() const {
+  if (!resources_) return {};
+  return resources_->Media();
+}
+
+std::shared_ptr<const AssetSource> ProjectSnapshot::FindAsset(const ResourceRef& resource) const {
+  return resources_ ? resources_->FindMedia(resource) : nullptr;
+}
+
+const PagMetadata* ProjectSnapshot::FindPagMetadata(const ResourceRef& resource) const {
+  return resources_ ? resources_->Find<PagMetadata>(resource) : nullptr;
+}
+
+void ProjectEdit::RegisterResources(const ResourceInputs& inputs) {
+  const auto& added = detail::ResourceAccess::Catalog(inputs);
+  if (!added || added == draft_.resources_) return;
+  auto catalog = std::make_shared<ResourceCatalog>(*draft_.resources_);
+  catalog->Add(*added);
+  draft_.resources_ = std::move(catalog);
 }
 
 std::uint64_t ProjectEdit::AllocateId() {
@@ -352,14 +380,14 @@ ResourceRef ProjectEdit::Import(AssetSource source, ResourceRef resource) {
   if (resource.key.empty()) {
     do {
       resource.key = "project/media/" + std::to_string(AllocateId());
-    } while (draft_.resources->FindMedia(resource));
-  } else if (const auto registered = draft_.resources->FindMedia(resource)) {
+    } while (draft_.resources_->Contains(resource));
+  } else if (const auto registered = draft_.resources_->FindMedia(resource)) {
     Check(*registered == source, "Media key already names a different source");
     return resource;
   }
-  auto resources = std::make_shared<ResourceCatalog>(*draft_.resources);
+  auto resources = std::make_shared<ResourceCatalog>(*draft_.resources_);
   resources->Register(resource, std::move(source));
-  draft_.resources = std::move(resources);
+  draft_.resources_ = std::move(resources);
   return resource;
 }
 
@@ -463,21 +491,101 @@ void ProjectEdit::SetVoiceEffect(ClipId clip, std::optional<VoiceEffect> effect)
   (item.audio_of ? Clip(*item.audio_of) : item).voice_effect = effect;
 }
 
-InstanceId ProjectEdit::AddOverlay(OverlayInstance overlay) {
-  overlay.id = {AllocateId()};
-  const auto id = overlay.id;
-  draft_.overlays.push_back(std::move(overlay));
+Overlays& Overlays::operator=(Overlays other) noexcept {
+  images_.swap(other.images_);
+  pag_.swap(other.pag_);
+  order_.swap(other.order_);
+  return *this;
+}
+
+template<class T>
+void Overlays::Append(std::vector<T>& group, Kind kind, T overlay) {
+  order_.push_back(kind);
+  try {
+    group.push_back(std::move(overlay));
+  } catch (...) {
+    order_.pop_back();
+    throw;
+  }
+}
+
+template<class T>
+bool Overlays::Erase(std::vector<T>& group, Kind kind, InstanceId id) {
+  const auto instance = std::ranges::find(group, id, &T::id);
+  if (instance == group.end()) return false;
+  auto index = instance - group.begin();
+  auto layer = order_.begin();
+  for (; layer != order_.end(); ++layer) {
+    if (*layer == kind && index-- == 0) break;
+  }
+  Check(layer != order_.end(), "Overlay group is missing its stacking position");
+  group.erase(instance);
+  order_.erase(layer);
+  return true;
+}
+
+void Overlays::Add(ImageOverlayInstance overlay) { Append(images_, Kind::Image, std::move(overlay)); }
+
+void Overlays::Add(PagOverlayInstance overlay) { Append(pag_, Kind::Pag, std::move(overlay)); }
+
+const ImageOverlayInstance* Overlays::FindImage(InstanceId id) const { return FindOverlay(images_, id); }
+
+const PagOverlayInstance* Overlays::FindPag(InstanceId id) const { return FindOverlay(pag_, id); }
+
+const OverlayParams* Overlays::FindParams(InstanceId id) const {
+  if (const auto* image = FindImage(id)) return &image->params;
+  if (const auto* pag = FindPag(id)) return &pag->params;
+  return nullptr;
+}
+
+ImageOverlayInstance* Overlays::EditImage(InstanceId id) { return FindOverlay(images_, id); }
+
+PagOverlayInstance* Overlays::EditPag(InstanceId id) { return FindOverlay(pag_, id); }
+
+OverlayParams* Overlays::EditParams(InstanceId id) {
+  if (auto* image = EditImage(id)) return &image->params;
+  if (auto* pag = EditPag(id)) return &pag->params;
+  return nullptr;
+}
+
+bool Overlays::Remove(InstanceId id) { return Erase(images_, Kind::Image, id) || Erase(pag_, Kind::Pag, id); }
+
+template<class T>
+InstanceId ProjectEdit::AppendOverlay(Overlays& overlays, T overlay) {
+  const InstanceId id{AllocateId()};
+  overlay.id = id;
+  overlays.Add(std::move(overlay));
   return id;
 }
 
-void ProjectEdit::SetOverlay(OverlayInstance overlay) {
-  Find(draft_.overlays, overlay.id, "Unknown canvas overlay identifier") = std::move(overlay);
+InstanceId ProjectEdit::AddOverlay(ImageOverlayInstance overlay) {
+  return AppendOverlay(draft_.overlays, std::move(overlay));
+}
+
+InstanceId ProjectEdit::AddOverlay(PagOverlayInstance overlay) {
+  return AppendOverlay(draft_.overlays, std::move(overlay));
+}
+
+void ProjectEdit::SetOverlay(ImageOverlayInstance overlay) {
+  auto* instance = draft_.overlays.EditImage(overlay.id);
+  Check(instance != nullptr, "Unknown image overlay identifier");
+  *instance = std::move(overlay);
+}
+
+void ProjectEdit::SetOverlay(PagOverlayInstance overlay) {
+  auto* instance = draft_.overlays.EditPag(overlay.id);
+  Check(instance != nullptr, "Unknown PAG overlay identifier");
+  *instance = std::move(overlay);
+}
+
+void ProjectEdit::SetOverlayParams(InstanceId id, OverlayParams params) {
+  auto* stored = draft_.overlays.EditParams(id);
+  Check(stored != nullptr, "Unknown canvas overlay identifier");
+  *stored = std::move(params);
 }
 
 void ProjectEdit::RemoveOverlay(InstanceId id) {
-  const auto found = std::ranges::find(draft_.overlays, id, &OverlayInstance::id);
-  Check(found != draft_.overlays.end(), "Unknown canvas overlay identifier");
-  draft_.overlays.erase(found);
+  Check(draft_.overlays.Remove(id), "Unknown canvas overlay identifier");
 }
 
 void ProjectEdit::SetBackground(ClipId clip, std::optional<BackgroundReplacementSpec> background) {
@@ -496,32 +604,33 @@ void ProjectEdit::SetBackgroundMaskResource(ClipId clip, ResourceRef resource) {
   else throw std::invalid_argument("The clip has no packaged mask binding");
 }
 
-InstanceId ProjectEdit::AddSticker(ClipId clip, OverlayInstance spec) {
-  auto& instances = Clip(clip).stickers;
-  const InstanceId id{AllocateId()};
-  spec.id = id;
-  instances.push_back(std::move(spec));
-  return id;
+InstanceId ProjectEdit::AddSticker(ClipId clip, ImageOverlayInstance spec) {
+  return AppendOverlay(Clip(clip).stickers, std::move(spec));
 }
 
-OverlayInstance& ProjectEdit::Sticker(InstanceId instance) {
+InstanceId ProjectEdit::AddSticker(ClipId clip, PagOverlayInstance spec) {
+  return AppendOverlay(Clip(clip).stickers, std::move(spec));
+}
+
+Overlays& ProjectEdit::Stickers(InstanceId instance) {
   for (auto& track : draft_.tracks) {
     for (auto& clip : track.clips) {
-      const auto found = std::ranges::find(clip.stickers, instance, &OverlayInstance::id);
-      if (found != clip.stickers.end()) return *found;
+      if (clip.stickers.FindParams(instance)) return clip.stickers;
     }
   }
   throw std::invalid_argument("Unknown sticker instance");
 }
 
 void ProjectEdit::SetStickerLayout(InstanceId instance, Rect destination) {
-  Sticker(instance).destination = destination;
+  auto& transform = Stickers(instance).EditParams(instance)->transform;
+  transform.translation = {destination.x, destination.y};
+  transform.scale = {destination.width, destination.height};
 }
 
 void ProjectEdit::SetStickerReplacements(InstanceId instance, PagReplacements replacements) {
-  auto* pag = std::get_if<PagOverlay>(&Sticker(instance).content);
+  auto* pag = Stickers(instance).EditPag(instance);
   Check(pag != nullptr, "Sticker replacements require PAG content");
-  pag->replacements = std::move(replacements);
+  pag->pag.replacements = std::move(replacements);
 }
 
 InstanceId ProjectEdit::SetTransition(ClipId from, ClipId to, TransitionSpec spec) {
@@ -567,17 +676,22 @@ void ProjectEdit::RemoveTransition(InstanceId instance) {
 void ProjectEdit::Relink(const ResourceRef& asset, File file) {
   Check(file.IsFile(), "The original media is unavailable at the selected location");
   if (detail::FindAsset(draft_, asset).file == file) return;
-  auto resources = std::make_shared<ResourceCatalog>(*draft_.resources);
+  auto resources = std::make_shared<ResourceCatalog>(*draft_.resources_);
   resources->Relink(asset, std::move(file));
-  draft_.resources = std::move(resources);
+  draft_.resources_ = std::move(resources);
 }
 
-Project::Project(PixelSize canvas_size) : Project(ProjectSnapshot{.canvas_size = canvas_size}) {}
+Project::Project(PixelSize canvas_size, const ResourceInputs& resources) : Project([&] {
+  ProjectSnapshot snapshot;
+  snapshot.canvas_size = canvas_size;
+  snapshot.resources_ = detail::ResourceAccess::Catalog(resources);
+  return snapshot;
+}()) {}
 
 Project Project::FromSnapshot(ProjectSnapshot snapshot) { return Project(std::move(snapshot)); }
 
 Project::Project(ProjectSnapshot snapshot) {
-  if (!snapshot.resources) snapshot.resources = std::make_shared<const ResourceCatalog>();
+  if (!snapshot.resources_) snapshot.resources_ = std::make_shared<const ResourceCatalog>();
   detail::ValidateProject(snapshot);
   current_ = std::make_shared<const ProjectSnapshot>(std::move(snapshot));
 }

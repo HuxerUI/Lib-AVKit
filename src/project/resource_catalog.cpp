@@ -1,4 +1,4 @@
-#include <huxerui/avkit/resource_catalog.h>
+#include "project/resource_catalog.h"
 
 #include "project/resource_internal.h"
 
@@ -44,9 +44,9 @@ File ResolvePackFile(const File& root, std::string_view path) {
   return File(resolved.generic_u8string());
 }
 
-void ValidatePag(const PagAsset& asset) {
-  if (asset.font && asset.font->key.empty()) throw std::invalid_argument("A PAG font needs a resource key");
-  if (asset.fit_text_to_canvas && asset.text_slots.size() != 1)
+void ValidatePagMetadata(const PagMetadata& metadata) {
+  if (metadata.font && metadata.font->key.empty()) throw std::invalid_argument("A PAG font needs a resource key");
+  if (metadata.fit_text_to_canvas && metadata.text_slots.size() != 1)
     throw std::invalid_argument("Canvas-fitted PAG text needs one editable text slot");
 }
 
@@ -58,12 +58,12 @@ int detail::PagEditableIndex(std::span<const PagEditableSlot> slots, std::string
   return slot->editable_index;
 }
 
-PagEditableIndices detail::ResolvePagIndices(const PagAsset& asset, const PagReplacements& replacements) {
+PagEditableIndices detail::ResolvePagIndices(const PagMetadata& metadata, const PagReplacements& replacements) {
   PagEditableIndices result;
   result.text.reserve(replacements.texts.size());
   result.image.reserve(replacements.images.size());
-  for (const auto& text : replacements.texts) result.text.push_back(PagEditableIndex(asset.text_slots, text.slot));
-  for (const auto& image : replacements.images) result.image.push_back(PagEditableIndex(asset.image_slots, image.slot));
+  for (const auto& text : replacements.texts) result.text.push_back(PagEditableIndex(metadata.text_slots, text.slot));
+  for (const auto& image : replacements.images) result.image.push_back(PagEditableIndex(metadata.image_slots, image.slot));
   return result;
 }
 
@@ -92,10 +92,10 @@ ResourceCatalog::MediaData::MediaData(AssetSource value) : source(std::move(valu
   if (source.file.Path().empty()) throw std::invalid_argument("Media needs a local file");
 }
 
-ResourceCatalog::PagData::PagData(File source, PagAsset value)
+ResourceCatalog::PagData::PagData(File source, PagMetadata value)
     : content(std::move(source)), metadata(std::move(value)) {}
 
-ResourceCatalog::PagData::PagData(RawAsset source, PagAsset value)
+ResourceCatalog::PagData::PagData(RawAsset source, PagMetadata value)
     : content(std::move(source)), metadata(std::move(value)) {}
 
 MaskSequenceData::MaskSequenceData(std::vector<MaskImage> images, media::MediaTimestamp interval)
@@ -108,6 +108,16 @@ void ResourceCatalog::Register(ResourceRef reference, File file) {
 }
 
 void ResourceCatalog::Register(ResourceRef reference, AssetSource source) {
+  const auto entry = entries_.find(reference);
+  if (entry != entries_.end()) {
+    const auto* file = dynamic_cast<const FileData*>(entry->second.get());
+    if (!file || !file->file || *file->file != source.file)
+      throw std::invalid_argument("Media key conflicts with a registered resource: " + reference.key);
+    auto record = std::make_shared<MediaData>(std::move(source));
+    media_.push_back(reference);
+    entry->second = std::move(record);
+    return;
+  }
   media_.push_back(reference);
   try {
     Insert(std::move(reference), std::make_shared<MediaData>(std::move(source)));
@@ -140,31 +150,53 @@ std::vector<std::pair<ResourceRef, std::shared_ptr<const AssetSource>>> Resource
   return result;
 }
 
-ResourceCatalog ResourceCatalog::WithMedia(const ResourceCatalog& project) const {
-  auto result = *this;
-  for (const auto& reference : project.media_) {
-    const auto entry = result.entries_.find(reference);
-    if (entry == result.entries_.end() || dynamic_cast<const FileData*>(entry->second.get())) {
-      result.media_.push_back(reference);
-    } else if (!dynamic_cast<const MediaData*>(entry->second.get())) {
-      throw std::invalid_argument("Project media key conflicts with a packaged resource: " + reference.key);
-    }
-    result.entries_.insert_or_assign(reference, project.entries_.at(reference));
+void ResourceCatalog::Add(const ResourceCatalog& inputs) {
+  for (const auto& [key, data] : inputs.entries_) {
+    const auto [entry, inserted] = entries_.try_emplace(key, data);
+    if (!inserted && entry->second != data)
+      throw std::invalid_argument("Resource is already registered: " + key.key);
   }
-  return result;
+}
+
+void ResourceCatalog::Restore(const ResourceCatalog& document) {
+  for (const auto& [key, data] : document.entries_) {
+    const auto* existing = Lookup(key);
+    const auto* restored = data.get();
+    if (existing && typeid(*existing) != typeid(*restored) &&
+        !(dynamic_cast<const FileData*>(existing) && dynamic_cast<const MediaData*>(restored)))
+      throw std::invalid_argument("Project resource conflicts with the supplied resource: " + key.key);
+    entries_.insert_or_assign(key, data);
+  }
+  media_ = document.media_;
+}
+
+void ResourceCatalog::Register(ResourceRef reference, NcnnModelResource model) {
+  if (model.kind < NcnnModelKind::YuNetFace || model.kind > NcnnModelKind::PPHumanSegV2Lite ||
+      model.parameters.key.empty() || model.weights.key.empty() || model.parameters == model.weights ||
+      model.parameters == reference || model.weights == reference)
+    throw std::invalid_argument("An ncnn model needs a supported graph contract and two distinct file keys");
+  Insert(std::move(reference), std::make_shared<NcnnModelResource>(std::move(model)));
+}
+
+const detail::NcnnModelResource* ResourceCatalog::FindModel(NcnnModelKind kind) const {
+  for (const auto& [key, data] : entries_) {
+    const auto* model = dynamic_cast<const NcnnModelResource*>(data.get());
+    if (model && model->kind == kind) return model;
+  }
+  return nullptr;
 }
 
 void ResourceCatalog::Register(ResourceRef reference, RawAsset asset) {
   Insert(std::move(reference), std::make_shared<FileData>(std::move(asset)));
 }
 
-void ResourceCatalog::Register(ResourceRef reference, File file, PagAsset metadata) {
-  ValidatePag(metadata);
+void ResourceCatalog::Register(ResourceRef reference, File file, PagMetadata metadata) {
+  ValidatePagMetadata(metadata);
   Insert(std::move(reference), std::make_shared<PagData>(std::move(file), std::move(metadata)));
 }
 
-void ResourceCatalog::Register(ResourceRef reference, RawAsset asset, PagAsset metadata) {
-  ValidatePag(metadata);
+void ResourceCatalog::Register(ResourceRef reference, RawAsset asset, PagMetadata metadata) {
+  ValidatePagMetadata(metadata);
   Insert(std::move(reference), std::make_shared<PagData>(std::move(asset), std::move(metadata)));
 }
 
@@ -184,15 +216,6 @@ void ResourceCatalog::Register(ResourceRef reference, MaskSequenceData sequence)
 void ResourceCatalog::Register(ResourceRef reference, EditTemplateRecipe recipe) {
   recipe.reference = reference;
   Insert(std::move(reference), std::make_shared<EditTemplateData>(std::move(recipe)));
-}
-
-void ResourceCatalog::Register(ResourceRef reference, const File& root, std::string_view relative_path) {
-  Register(std::move(reference), ResolvePackFile(root, relative_path));
-}
-
-void ResourceCatalog::Register(ResourceRef reference, const File& root, std::string_view relative_path,
-                               PagAsset metadata) {
-  Register(std::move(reference), ResolvePackFile(root, relative_path), std::move(metadata));
 }
 
 InputStream ResourceCatalog::OpenRead(const ResourceRef& reference) const {
@@ -227,6 +250,51 @@ const ResourceCatalog::FileData* ResourceCatalog::FindFileData(const ResourceRef
   if (const auto* file = dynamic_cast<const FileData*>(data)) return file;
   if (const auto* pag = dynamic_cast<const PagData*>(data)) return &pag->content;
   return nullptr;
+}
+
+template<class Update> void ResourceInputs::Add(const Update& update) {
+  if (!resources_) resources_ = std::make_shared<ResourceCatalog>();
+  else if (resources_.use_count() != 1) resources_ = std::make_shared<ResourceCatalog>(*resources_);
+  update(*resources_);
+}
+
+void ResourceInputs::RegisterResource(ResourceRef reference, File file) {
+  Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(file)); });
+}
+
+void ResourceInputs::RegisterResource(ResourceRef reference, RawAsset asset) {
+  Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(asset)); });
+}
+
+void ResourceInputs::RegisterResource(ResourceRef reference, File file, PagMetadata metadata) {
+  Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(file), std::move(metadata)); });
+}
+
+void ResourceInputs::RegisterResource(ResourceRef reference, RawAsset asset, PagMetadata metadata) {
+  Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(asset), std::move(metadata)); });
+}
+
+void ResourceInputs::RegisterResource(ResourceRef reference, const File& root, std::string_view relative_path) {
+  RegisterResource(std::move(reference), ResolvePackFile(root, relative_path));
+}
+
+void ResourceInputs::RegisterResource(ResourceRef reference, const File& root, std::string_view relative_path,
+                                      PagMetadata metadata) {
+  RegisterResource(std::move(reference), ResolvePackFile(root, relative_path), std::move(metadata));
+}
+
+void ResourceInputs::RegisterResource(ResourceRef reference, MaskSequenceData sequence) {
+  Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(sequence)); });
+}
+
+void ResourceInputs::RegisterResource(ResourceRef reference, EditTemplateRecipe recipe) {
+  Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(recipe)); });
+}
+
+void ResourceInputs::ConfigureModel(ResourceRef reference, NcnnModelKind kind, ResourceRef parameters, ResourceRef weights) {
+  Add([&](ResourceCatalog& catalog) {
+    catalog.Register(std::move(reference), detail::NcnnModelResource{kind, std::move(parameters), std::move(weights)});
+  });
 }
 
 } // namespace huxerui::avkit

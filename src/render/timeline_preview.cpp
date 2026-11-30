@@ -1,5 +1,6 @@
 #include <huxerui/avkit/timeline.h>
 
+#include "media/timeline_internal.h"
 #include "render/render_iteration.h"
 #include "render/target_layout.h"
 #include "support/geometry.h"
@@ -18,16 +19,26 @@
 #include <TargetConditionals.h>
 #endif
 
-namespace huxerui::avkit::render {
+namespace huxerui::avkit {
 
 #if !defined(__APPLE__) || !TARGET_OS_OSX
-bool detail::RunRenderIteration(const std::function<bool()>& work) { return work(); }
+bool render::detail::RunRenderIteration(const std::function<bool()>& work) { return work(); }
 #endif
 
 namespace {
 
 using media::MediaTimestamp;
 using namespace std::chrono_literals;
+using detail::CompositorAccess;
+using detail::kTimelinePreviewRate;
+
+std::optional<MediaTimestamp> LastPreviewTime(TimeRange range) {
+  auto last = range.end.Rescale(kTimelinePreviewRate);
+  if (!last) return {};
+  if (last->Compare(range.end) >= 0) --last->ticks;
+  if (last->ticks < 0) return {};
+  return last;
+}
 
 MediaTimestamp PreviewTime(MediaTimestamp at, MediaTimestamp last) {
   const auto ticks = at.Rescale(kTimelinePreviewRate);
@@ -35,13 +46,30 @@ MediaTimestamp PreviewTime(MediaTimestamp at, MediaTimestamp last) {
   return {std::clamp(ticks->ticks, std::int64_t{0}, last.ticks), kTimelinePreviewRate};
 }
 
-std::unique_ptr<PreviewTexture> OpenTexture(PixelSize size) {
-  auto result = OpenPreviewTexture(size);
+std::unique_ptr<render::PreviewTexture> OpenTexture(PixelSize size) {
+  auto result = render::OpenPreviewTexture(size);
   if (!result.Succeeded()) throw std::runtime_error(result.Error().message);
   return std::move(result).Value();
 }
 
 } // namespace
+
+struct PreviewFrame::Publication {
+  std::mutex mutex;
+  /// The latest frame owns a single output lease until it is committed or replaced.
+  std::uint64_t sequence{};
+  render::PreviewFrameCommit commit;
+};
+
+bool PreviewFrame::Commit() {
+  auto publication = std::exchange(publication_, {});
+  if (!publication) return false;
+  std::scoped_lock lock(publication->mutex);
+  if (sequence != publication->sequence || !publication->commit) return false;
+  publication->sequence = 0;
+  std::exchange(publication->commit, {})();
+  return true;
+}
 
 std::optional<EditTarget> PreviewFrame::HitTest(Point point, const std::function<bool(EditTarget)>& accepts) const {
   if (!layouts_ || !Rect{0, 0, 1, 1}.Contains(point)) return std::nullopt;
@@ -56,7 +84,7 @@ std::optional<EditTarget> PreviewFrame::HitTest(Point point, const std::function
 
 std::optional<TargetLayout> PreviewFrame::FindLayout(EditTarget target) const {
   if (!layouts_) return std::nullopt;
-  const auto entry = std::ranges::find(*layouts_, target, &avkit::detail::TargetLayoutEntry::target);
+  const auto entry = std::ranges::find(*layouts_, target, &detail::TargetLayoutEntry::target);
   if (entry == layouts_->end()) return std::nullopt;
   return entry->layout;
 }
@@ -70,12 +98,12 @@ struct TimelinePreviewSession::Impl {
     TransformMode mode;
     std::uint64_t id;
 
-    std::optional<Affine2D> ResolveDelta(const std::vector<avkit::detail::TargetLayoutEntry>& layouts) const {
+    std::optional<Affine2D> ResolveDelta(const std::vector<detail::TargetLayoutEntry>& layouts) const {
       if (mode == TransformMode::Delta) return transform;
-      const auto base = std::ranges::find(layouts, target, &avkit::detail::TargetLayoutEntry::target);
+      const auto base = std::ranges::find(layouts, target, &detail::TargetLayoutEntry::target);
       if (base == layouts.end()) return std::nullopt;
       if (transform == base->layout.transform) return Affine2D{};
-      return avkit::detail::Compose(transform, avkit::detail::InverseAffine(base->layout.transform));
+      return detail::Compose(transform, detail::InverseAffine(base->layout.transform));
     }
   };
 
@@ -87,9 +115,11 @@ struct TimelinePreviewSession::Impl {
     std::stop_source presentation;
   };
 
-  Impl(ImageInfo output, CodecProviders codecs, Present on_frame, SceneConfiguration setup, OnCodecFallback report)
-      : target(output), providers(std::move(codecs)), scene(std::move(setup)), fallback(std::move(report)),
-        present(std::move(on_frame)), preview(OpenTexture(output.size)), worker([this](std::stop_token stop) { Run(stop); }) {}
+  Impl(PixelSize size, Present on_frame, TimelinePreviewOptions options)
+      : target{size, render::PixelFormat::Rgba8Unorm},
+        policy(options.policy),
+        module(std::move(options.module)), fallback(std::move(options.on_fallback)),
+        present(std::move(on_frame)), preview(OpenTexture(size)), worker([this](std::stop_token stop) { Run(stop); }) {}
 
   ~Impl() { Close(); }
 
@@ -105,9 +135,16 @@ struct TimelinePreviewSession::Impl {
     worker.join();
   }
 
+  void InvalidatePresentation() {
+    std::scoped_lock lock(publication->mutex);
+    requested.presentation.request_stop();
+    publication->sequence = 0;
+    publication->commit = {};
+  }
+
   void Interrupt() {
     operation.request_stop();
-    requested.presentation.request_stop();
+    InvalidatePresentation();
   }
 
   void ApplyProject(std::shared_ptr<const ProjectSnapshot> project) {
@@ -129,6 +166,10 @@ struct TimelinePreviewSession::Impl {
   void Play() {
     std::scoped_lock lock(mutex);
     if (closed || requested.play) return;
+    if (requested.project) {
+      const auto last = LastPreviewTime(requested.project->Range());
+      if (last && PreviewTime(requested.at, *last) == *last) requested.at = {0, 1};
+    }
     requested.play = true;
     requested.transform.reset();
     Schedule();
@@ -142,7 +183,7 @@ struct TimelinePreviewSession::Impl {
   }
 
   std::uint64_t SetTransform(EditTarget target, Affine2D transform, TransformMode mode) {
-    if (!avkit::detail::IsInvertible(transform))
+    if (!detail::IsInvertible(transform))
       throw std::invalid_argument("Preview requires an invertible finite transform");
     std::scoped_lock lock(mutex);
     if (closed || !requested.project || requested.play) return 0;
@@ -168,7 +209,7 @@ struct TimelinePreviewSession::Impl {
       operation.request_stop();
       operation = std::stop_source{};
     }
-    requested.presentation.request_stop();
+    InvalidatePresentation();
     requested.presentation = std::stop_source{};
     pending = requested;
     status = {requested.at, requested.play, false, {}};
@@ -192,13 +233,13 @@ struct TimelinePreviewSession::Impl {
   }
 
   void Run(std::stop_token stop) {
-    detail::RunRenderIteration([&] {
-      std::unique_ptr<TimelineRenderer> renderer;
-      std::unique_ptr<TimelineSession> timeline;
+    render::detail::RunRenderIteration([&] {
+      std::unique_ptr<render::Compositor> renderer;
+      std::unique_ptr<TimelineSampler> timeline;
       std::shared_ptr<const ProjectSnapshot> installed;
       std::optional<TimelineFrame> retained;
-      std::vector<avkit::detail::TargetLayoutEntry> retained_layouts;
-      while (detail::RunRenderIteration([&] {
+      std::vector<detail::TargetLayoutEntry> retained_layouts;
+      while (render::detail::RunRenderIteration([&] {
         std::unique_lock lock(mutex);
         if (!changed.wait(lock, stop, [&] { return suspensions || pending; }) || stop.stop_requested()) return false;
         if (suspensions) {
@@ -222,16 +263,16 @@ struct TimelinePreviewSession::Impl {
 
         try {
           const auto range = request.project->Range();
-          auto last = range.end.Rescale(kTimelinePreviewRate).value();
-          if (last.Compare(range.end) >= 0) --last.ticks;
-          if (last.ticks < 0) throw std::invalid_argument("Preview needs a nonempty project interval");
-          avkit::detail::CheckCancelled(token);
-          const auto at = PreviewTime(request.at, last);
-          if (!renderer) renderer = TimelineRenderer::Open(target, token);
-          avkit::detail::CheckCancelled(token);
+          const auto last = LastPreviewTime(range);
+          if (!last) throw std::invalid_argument("Preview needs a nonempty project interval");
+          detail::CheckCancelled(token);
+          const auto at = PreviewTime(request.at, *last);
+          if (!renderer) renderer = render::Compositor::Open(target, token);
+          detail::CheckCancelled(token);
           if (!renderer) throw std::runtime_error("Cannot open the preview renderer");
           if (!timeline) {
-            timeline = renderer->OpenTimeline(request.project, providers, CodecPolicy::Auto, scene, fallback);
+            timeline = TimelineSampler::Open(request.project, *renderer,
+                {.module = module, .policy = policy, .on_fallback = fallback});
             installed = request.project;
           } else if (installed != request.project) {
             timeline->ApplyProject(request.project);
@@ -239,67 +280,66 @@ struct TimelinePreviewSession::Impl {
             retained.reset();
           }
 
-          const auto sample = [&](MediaTimestamp time, std::vector<avkit::detail::TargetLayoutEntry>& layouts,
+          const auto sample = [&](MediaTimestamp time, std::vector<detail::TargetLayoutEntry>& layouts,
                                   std::optional<MediaTimestamp> step = {}) {
-            return timeline->SampleVideo(time, {}, token, 12ms, step, {}, &layouts);
+            return timeline->SampleVideo(time, token, 12ms, step, &layouts);
           };
-          std::vector<avkit::detail::TargetLayoutEntry> layouts;
+          std::vector<detail::TargetLayoutEntry> layouts;
           std::optional<MediaTimestamp> previous;
-          const auto draw = [&](MediaTimestamp time, std::stop_token) {
+          const auto draw = [&](MediaTimestamp time) {
             const auto step = previous && previous->Compare(time) == -1 ?
-                std::optional{avkit::detail::Difference(time, *previous)} : std::nullopt;
+                std::optional{detail::Difference(time, *previous)} : std::nullopt;
             previous = time;
             const auto frame = sample(time, layouts, step);
-            return renderer->Draw(frame, layouts);
+            return CompositorAccess::Draw(*renderer, *frame.plan, layouts);
           };
-          const auto publish = [&](const Texture& image, MediaTimestamp time, bool playing) {
+          const auto publish = [&](const render::Texture& image, MediaTimestamp time, bool playing) {
             const auto present_stop = request.presentation.get_token();
             if (token.stop_requested() || present_stop.stop_requested()) return;
-            auto prepared = renderer->PreparePreview(*preview, image);
+            auto prepared = CompositorAccess::PreparePreview(*renderer, *preview, image);
             if (!prepared.Succeeded()) throw std::runtime_error(prepared.Error().message);
             auto commit = std::move(prepared).Value();
-            if (!commit) {
-              const auto result = renderer->PublishPreview(*preview, image);
-              if (!result.Succeeded()) throw std::runtime_error(result.Error().message);
-            }
+            if (!commit) throw std::runtime_error("Managed preview requires deferred texture publication");
+            PreviewFrame frame;
             {
               std::scoped_lock guard(mutex);
               if (token.stop_requested() || present_stop.stop_requested()) return;
+              std::scoped_lock gate(publication->mutex);
+              frame.sequence = ++sequence;
+              publication->sequence = frame.sequence;
+              publication->commit = std::move(commit);
               status = {time, playing, true, {}};
               requested.at = time;
               requested.play = playing;
             }
-            PreviewFrame frame;
             frame.texture = preview->Texture();
             frame.project = request.project;
             frame.pts = time;
-            frame.sequence = ++sequence;
             frame.playing = playing;
             frame.texture_size = target.size;
             if (request.transform) frame.transform_request = request.transform->id;
-            frame.stop = present_stop;
-            frame.commit = std::move(commit);
+            frame.publication_ = publication;
             if (!layouts.empty())
-              frame.layouts_ = std::make_shared<const std::vector<avkit::detail::TargetLayoutEntry>>(std::move(layouts));
+              frame.layouts_ = std::make_shared<const std::vector<detail::TargetLayoutEntry>>(std::move(layouts));
             present(std::move(frame));
           };
 
-          if (request.play && at.Compare(last) == -1) {
+          if (request.play && at.Compare(*last) == -1) {
             retained.reset();
             timeline->Seek(at);
-            const auto seek = [&](MediaTimestamp) -> std::optional<MediaTimestamp> {
+            const auto seek = [&]() -> std::optional<MediaTimestamp> {
               std::scoped_lock guard(mutex);
               if (token.stop_requested() || !pending || !pending->play ||
                   pending->project != request.project) return std::nullopt;
               request = std::move(*pending);
               pending.reset();
               previous.reset();
-              return PreviewTime(request.at, last);
+              return PreviewTime(request.at, *last);
             };
-            PlayClockedTimeline(*timeline, range, at, false, seek, token, draw,
-                [&](const Texture& image, MediaTimestamp time) { publish(image, time, true); },
-                detail::RunRenderIteration, kTimelinePreviewRate, false);
-            if (!token.stop_requested()) publish(draw(last, token), last, false);
+            detail::TimelineSamplerAccess::PlayClocked(*timeline, range, at, seek, token, draw,
+                [&](const render::Texture& image, MediaTimestamp time) { publish(image, time, true); },
+                render::detail::RunRenderIteration);
+            if (!token.stop_requested()) publish(draw(*last), *last, false);
           } else {
             if (!retained || retained->pts != at) {
               timeline->Seek(at);
@@ -313,7 +353,7 @@ struct TimelinePreviewSession::Impl {
               request.transform.reset();
               layouts = retained_layouts;
             }
-            if (!token.stop_requested()) publish(renderer->Draw(frame, layouts), at, false);
+            if (!token.stop_requested()) publish(CompositorAccess::Draw(*renderer, *frame.plan, layouts), at, false);
           }
         } catch (const std::exception& error) {
           retained.reset();
@@ -334,12 +374,12 @@ struct TimelinePreviewSession::Impl {
     });
   }
 
-  ImageInfo target;
-  CodecProviders providers;
-  SceneConfiguration scene;
+  render::ImageInfo target;
+  CodecPolicy policy;
+  SceneModule module;
   OnCodecFallback fallback;
   Present present;
-  std::unique_ptr<PreviewTexture> preview;
+  std::unique_ptr<render::PreviewTexture> preview;
   mutable std::mutex mutex;
   std::condition_variable_any changed;
   Request requested;
@@ -347,6 +387,7 @@ struct TimelinePreviewSession::Impl {
   std::shared_ptr<const ProjectSnapshot> active;
   std::stop_source operation;
   TimelinePreviewStatus status;
+  std::shared_ptr<PreviewFrame::Publication> publication = std::make_shared<PreviewFrame::Publication>();
   std::uint64_t sequence{};
   std::uint64_t next_transform_request{};
   unsigned suspensions{};
@@ -354,10 +395,14 @@ struct TimelinePreviewSession::Impl {
   std::jthread worker;
 };
 
-TimelinePreviewSession::TimelinePreviewSession(ImageInfo target, CodecProviders providers, Present present,
-                                               SceneConfiguration scene, OnCodecFallback fallback) {
-  if (!present) throw std::invalid_argument("Preview needs a frame observer");
-  impl_ = std::make_unique<Impl>(target, std::move(providers), std::move(present), std::move(scene), std::move(fallback));
+TimelinePreviewSession::TimelinePreviewSession(std::shared_ptr<const ProjectSnapshot> project, PixelSize texture_size,
+                                               Present present, TimelinePreviewOptions options) {
+  if (!project || !present) throw std::invalid_argument("Preview needs a project and a frame observer");
+  const auto start = options.start;
+  if (!start.timescale) throw std::invalid_argument("Invalid initial preview time");
+  impl_ = std::make_unique<Impl>(texture_size, std::move(present), std::move(options));
+  impl_->Seek(start);
+  impl_->ApplyProject(std::move(project));
 }
 
 TimelinePreviewSession::~TimelinePreviewSession() = default;
@@ -388,36 +433,15 @@ void TimelinePreviewSession::ClearTransform() { impl_->ClearTransform(); }
 
 TimelinePreviewStatus TimelinePreviewSession::Status() const {
   std::scoped_lock lock(impl_->mutex);
-  return impl_->status;
-}
-
-bool TimelinePreviewSession::Closed() const {
-  std::scoped_lock lock(impl_->mutex);
-  return impl_->closed;
+  auto status = impl_->status;
+  status.closed = impl_->closed;
+  return status;
 }
 
 void TimelinePreviewSession::Close() { impl_->Close(); }
 
-void ExportProject(std::shared_ptr<const ProjectSnapshot> project, const File& destination,
-                   const CodecProviders& providers, const FileExportSettings& settings,
-                   const TimelineExportOptions& options) {
-  if (!project) throw std::invalid_argument("Export needs a project snapshot");
-  auto* player = options.preview ? options.preview->impl_.get() : nullptr;
-  if (player) player->Suspend();
-  struct ResumePreview {
-    TimelinePreviewSession::Impl* player;
+void TimelinePreviewSession::Suspend() { impl_->Suspend(); }
 
-    ~ResumePreview() { if (player) player->Resume(); }
-  } resume{player};
-  detail::RunRenderIteration([&] {
-    const auto& visible = settings.video.input.visible;
-    auto renderer = TimelineRenderer::Open({{visible.width, visible.height}, PixelFormat::Rgba8Unorm}, options.stop);
-    if (!renderer) throw std::runtime_error("Export cancelled");
-    auto configured = options;
-    if (!configured.scope) configured.scope = detail::RunRenderIteration;
-    ExportRenderedTimeline(*renderer, std::move(project), destination, providers, settings, configured);
-    return false;
-  });
-}
+void TimelinePreviewSession::Resume() { impl_->Resume(); }
 
-} // namespace huxerui::avkit::render
+} // namespace huxerui::avkit

@@ -1,6 +1,6 @@
 #include "workbench_project.h"
 
-#include <huxerui/avkit/resource_catalog.h>
+#include <huxerui/avkit/resources.h>
 
 #include <huxerui/avkit/edit_template.h>
 
@@ -49,8 +49,8 @@ MediaTimestamp Available(const AssetSource& asset, double limit, std::optional<T
   return {ticks, 12};
 }
 
-WorkbenchDocument NewDocument(PixelSize canvas, std::string title) {
-  auto project = std::make_shared<Project>(canvas);
+WorkbenchDocument NewDocument(PixelSize canvas, std::string title, const ResourceInputs& resources) {
+  auto project = std::make_shared<Project>(canvas, resources);
   return {project, project->Snapshot(), {}, std::move(title)};
 }
 
@@ -108,19 +108,21 @@ std::vector<File> RecentWorkbenchProjects(const File& data) {
   return result;
 }
 
-WorkbenchDocument EmptyWorkbenchProject() { return NewDocument({640, 360}, "未命名项目"); }
+WorkbenchDocument EmptyWorkbenchProject(const ResourceInputs& resources) {
+  return NewDocument({640, 360}, "未命名项目", resources);
+}
 
-WorkbenchDocument CreateWorkbenchProject(std::vector<AssetSource> assets) {
+WorkbenchDocument CreateWorkbenchProject(std::vector<AssetSource> assets, const ResourceInputs& resources) {
   if (assets.empty()) throw std::invalid_argument("A new edit needs initial media");
-  auto document = EmptyWorkbenchProject();
+  auto document = EmptyWorkbenchProject(resources);
   for (auto& asset : assets) AppendWorkbenchMovie(document, std::move(asset));
   document.project = std::make_shared<Project>(Project::FromSnapshot(*document.revision));
   document.revision = document.project->Snapshot();
   return document;
 }
 
-WorkbenchDocument OpenWorkbenchProject(const File& file) {
-  auto project = std::make_shared<Project>(Project::Open(file));
+WorkbenchDocument OpenWorkbenchProject(const File& file, const ResourceInputs& resources) {
+  auto project = std::make_shared<Project>(Project::Open(file, resources));
   return {project, project->Snapshot(), file, file.Stem()};
 }
 
@@ -198,7 +200,7 @@ void AppendWorkbenchMovie(WorkbenchDocument& document, AssetSource asset) {
         insert(video_source, main);
     if (audio_source) edit.BindAudio(insert(*audio_source, audio), owner);
   });
-  if (before->resources->Empty()) document.title = name;
+  if (before->Assets().empty()) document.title = name;
   document.dirty = true;
 }
 
@@ -257,7 +259,7 @@ void InsertWorkbenchLayer(WorkbenchDocument& document, AssetSource asset, TrackK
 
 std::optional<PixelSize> WorkbenchVideoSize(const ProjectSnapshot& project, const TimelineClip& clip) {
   const auto source = clip.placement.source;
-  const auto asset = project.resources->FindMedia(source.asset);
+  const auto asset = project.FindAsset(source.asset);
   if (!asset) return {};
   const auto track = std::ranges::find(asset->tracks, source.track, &AssetTrack::id);
   return track == asset->tracks.end() ? std::nullopt : track->display_size;
@@ -267,7 +269,7 @@ Rect FitWorkbenchInset(Rect bounds, PixelSize canvas, std::optional<PixelSize> s
   return source ? FitCanvasAspect(bounds, canvas, {static_cast<float>(source->width), static_cast<float>(source->height)}) : bounds;
 }
 
-WorkbenchDocument MakeWorkbenchTemplate(const ResourceCatalog& resources, const ResourceRef& reference,
+WorkbenchDocument MakeWorkbenchTemplate(const ResourceInputs& resources, const ResourceRef& reference,
                                         std::string title, std::vector<AssetSource> assets) {
   auto project = std::make_shared<Project>(CreateTemplateProject(resources, reference, std::move(assets)));
   return {project, project->Snapshot(), {}, std::move(title), true};

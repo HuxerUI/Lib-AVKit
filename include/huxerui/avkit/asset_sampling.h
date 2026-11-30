@@ -3,7 +3,7 @@
 /// @file
 /// @brief Source-frame thumbnails and PCM peak buckets for timeline displays.
 ///
-/// Link AVKit::Media. Each AssetSampler owns bounded source caches and opens independent track
+/// Link HuxerUI::AVKit. Each AssetSampler owns bounded source caches and opens independent track
 /// cursors on its worker sequence.
 
 #include <cstdint>
@@ -16,7 +16,9 @@
 
 #include <huxerui/avkit/file_movie.h>
 #include <huxerui/avkit/types.h>
-#include <huxerui/resource.h>
+#include <huxerui/bitmap.h>
+
+namespace huxerui { class ExternalTexture; }
 
 namespace huxerui::avkit {
 
@@ -33,14 +35,14 @@ struct ThumbnailRequest {
   PixelSize size;
 };
 
-/// @brief Retained thumbnail image suitable for presentation on the UI sequence.
-using ThumbnailImage = std::variant<ImageAsset, Bitmap, std::shared_ptr<ExternalTexture>>;
+/// @brief Retained decoded bitmap or platform texture for presentation on the UI sequence.
+using ThumbnailImage = std::variant<Bitmap, std::shared_ptr<ExternalTexture>>;
 
 /// @brief Thumbnail image and the actual decoded source presentation time.
 struct Thumbnail {
   /// Actual source PTS of the retained picture.
   media::MediaTimestamp pts;
-  /// Encoded image, bitmap, or platform texture accepted by HuxerUI.
+  /// Decoded bitmap or platform texture accepted by HuxerUI.
   ThumbnailImage image;
   /// Physical extent of the produced thumbnail.
   PixelSize size;
@@ -53,7 +55,7 @@ using OnThumbnail = std::function<void(std::size_t, const std::optional<Thumbnai
 /// @brief Produces an oriented thumbnail at the requested physical size on the sampling sequence.
 using MakeThumbnail = std::function<ThumbnailImage(const media::VideoFrame&, PixelSize)>;
 
-/// @brief Opens a thumbnail adapter for images drawn in a HuxerUI Canvas. Link AVKit::Render.
+/// @brief Opens a thumbnail adapter for images drawn in a HuxerUI Canvas. Link HuxerUI::AVKit.
 /// Open from the application sequence after AVKit installation on Android. Call the returned adapter on
 /// the sampling sequence. A platform transfer failure can be retried through the software decoder at the same PTS.
 /// @return An adapter that supplies HuxerUI images at the requested extent.
@@ -92,11 +94,10 @@ struct Waveform {
 /// Source caches are scoped by the resolved media record, file metadata, track, and resolution.
 class AssetSampler {
 public:
-  /// @brief Creates a sampler using the supplied codec providers and thumbnail adapter.
-  /// @param providers Platform and software codec candidates for independent read cursors.
+  /// @brief Creates a sampler with independent decode cursors and a thumbnail adapter.
   /// @param make_thumbnail Adapter for materializing one sampled picture at the requested size.
-  /// @param policy Selects the allowed codec providers.
-  AssetSampler(CodecProviders providers, MakeThumbnail make_thumbnail, CodecPolicy policy = CodecPolicy::Auto);
+  /// @param policy Automatic selection or software decoding.
+  explicit AssetSampler(MakeThumbnail make_thumbnail, CodecPolicy policy = CodecPolicy::Auto);
 
   ~AssetSampler();
 

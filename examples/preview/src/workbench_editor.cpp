@@ -2,7 +2,8 @@
 #include "workbench_media.h"
 #include "workbench_overlay.h"
 
-#include <huxerui/avkit/resource_catalog.h>
+#include <huxerui/avkit/resources.h>
+#include <huxerui/data.h>
 
 #include <algorithm>
 #include <array>
@@ -12,8 +13,8 @@
 #include <limits>
 #include <numbers>
 #include <numeric>
+#include <type_traits>
 #include <utility>
-#include <variant>
 
 namespace avkit_preview {
 namespace {
@@ -40,58 +41,77 @@ enum class EditorTools { Main, Clip, Media, Audio, Captions, Stickers, PictureIn
 enum class OverlayPage { Font, Style, Background, Position };
 enum class EditorPanel { None, Overlay, Picture, Audio, Stickers };
 
+struct OverlayCue {
+  InstanceId id;
+  TimeRange range;
+  std::string title;
+};
+
 struct TimelineLane {
   const TimelineTrack* track{};
   media::TrackKind kind{media::TrackKind::Video};
   std::string label;
-  std::vector<const OverlayInstance*> overlays;
+  std::vector<OverlayCue> overlays;
 };
 
 bool VisibleClip(const TimelineClip& clip) { return !clip.audio_of; }
 
-const char* OverlayLabel(CanvasOverlayKind kind) {
+const char* OverlayLabel(OverlayRole kind) {
   switch (kind) {
-    case CanvasOverlayKind::Text: return "文字";
-    case CanvasOverlayKind::Subtitle: return "字幕";
-    case CanvasOverlayKind::Sticker: return "贴纸";
+    case OverlayRole::Text: return "文字";
+    case OverlayRole::Subtitle: return "字幕";
+    case OverlayRole::Sticker: return "贴纸";
   }
   return "叠加";
 }
 
-const PagAsset* OverlayPagAsset(const OverlayInstance& overlay, const ResourceCatalog* resources) {
-  const auto* pag = std::get_if<PagOverlay>(&overlay.content);
-  return pag && resources ? resources->Find<PagAsset>(pag->resource) : nullptr;
+bool IsPointText(const PagOverlay& overlay, const ProjectSnapshot* project) {
+  const auto* metadata = project ? project->FindPagMetadata(overlay.resource) : nullptr;
+  return metadata && metadata->fit_text_to_canvas;
 }
 
-bool IsPointText(const OverlayInstance& overlay, const ResourceCatalog* resources) {
-  const auto* asset = OverlayPagAsset(overlay, resources);
-  return asset && asset->fit_text_to_canvas;
-}
-
-std::string_view OverlayTextSlot(const OverlayInstance& overlay, const ResourceCatalog* resources) {
-  if (const auto* asset = OverlayPagAsset(overlay, resources); asset && !asset->text_slots.empty()) {
-    const auto& slots = asset->text_slots;
+std::string_view OverlayTextSlot(const PagOverlay& overlay, const ProjectSnapshot* project) {
+  const auto* metadata = project ? project->FindPagMetadata(overlay.resource) : nullptr;
+  if (metadata && !metadata->text_slots.empty()) {
+    const auto& slots = metadata->text_slots;
     const auto named_title = std::ranges::find(slots, "title", &PagEditableSlot::name);
     return (named_title == slots.end() ? slots.front() : *named_title).name;
   }
-  if (const auto* pag = std::get_if<PagOverlay>(&overlay.content); pag && !pag->replacements.texts.empty())
-    return pag->replacements.texts.front().slot;
+  if (!overlay.replacements.texts.empty()) return overlay.replacements.texts.front().slot;
   return "title";
 }
 
-const PagTextReplacement& OverlayText(const OverlayInstance& overlay, std::string_view slot) {
+const PagTextReplacement& OverlayText(const PagOverlay& overlay, std::string_view slot) {
   static const PagTextReplacement defaults{};
-  const auto* pag = std::get_if<PagOverlay>(&overlay.content);
-  if (!pag) return defaults;
-  const auto& texts = pag->replacements.texts;
+  const auto& texts = overlay.replacements.texts;
   const auto found = std::ranges::find(texts, slot, &PagTextReplacement::slot);
   return found == texts.end() ? defaults : *found;
 }
 
-PagTextReplacement& EditOverlayText(OverlayInstance& overlay, std::string_view slot) {
-  auto& texts = std::get<PagOverlay>(overlay.content).replacements.texts;
+PagTextReplacement& EditOverlayText(PagOverlay& overlay, std::string_view slot) {
+  auto& texts = overlay.replacements.texts;
   const auto found = std::ranges::find(texts, slot, &PagTextReplacement::slot);
   return found == texts.end() ? texts.emplace_back(PagTextReplacement{std::string(slot)}) : *found;
+}
+
+Rect OverlayRect(const OverlayParams& params) {
+  const auto& transform = params.transform;
+  return {transform.translation.x, transform.translation.y, transform.scale.width, transform.scale.height};
+}
+
+void SetOverlayRect(OverlayParams& params, Rect rect) {
+  params.transform.translation = {rect.x, rect.y};
+  params.transform.scale = {rect.width, rect.height};
+}
+
+void PlaceOverlayAtBounds(OverlayParams& params, Rect bounds, PixelSize canvas) {
+  const auto pivot = params.transform.pivot;
+  const Point offset{(pivot.x - 0.5F) * bounds.width, (pivot.y - 0.5F) * bounds.height};
+  const auto rotation = CanvasRotation({}, canvas, params.transform.rotation_degrees);
+  const auto rotated = rotation.Apply(offset);
+  bounds.x += rotated.x - offset.x;
+  bounds.y += rotated.y - offset.y;
+  SetOverlayRect(params, bounds);
 }
 
 std::vector<TimelineLane> TimelineLanes(const ProjectSnapshot* project) {
@@ -114,19 +134,30 @@ std::vector<TimelineLane> TimelineLanes(const ProjectSnapshot* project) {
     }
   }
   if (project) {
-    for (const auto kind : {CanvasOverlayKind::Text, CanvasOverlayKind::Subtitle, CanvasOverlayKind::Sticker}) {
+    for (const auto kind : {OverlayRole::Text, OverlayRole::Subtitle, OverlayRole::Sticker}) {
       const auto first_lane = rows.size();
-      std::vector<const OverlayInstance*> overlays;
-      for (const auto& overlay : project->overlays) if (overlay.kind == kind) overlays.push_back(&overlay);
-      std::ranges::stable_sort(overlays, [](const auto* a, const auto* b) {
-        return a->range.start.Compare(b->range.start) == -1;
+      std::vector<OverlayCue> overlays;
+      project->overlays.ForEach([&](const auto& overlay) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(overlay)>, PagOverlayInstance>) {
+          if (overlay.role != kind) return;
+          const auto& text = OverlayText(overlay.pag, OverlayTextSlot(overlay.pag, nullptr)).text;
+          overlays.push_back({overlay.id, overlay.params.range, text && !text->empty() ? *text : OverlayLabel(kind)});
+        } else if (kind == OverlayRole::Sticker) {
+          overlays.push_back({overlay.id, overlay.params.range, OverlayLabel(kind)});
+        }
       });
-      for (const auto* overlay : overlays) {
+      std::ranges::stable_sort(overlays, [](const auto& a, const auto& b) {
+        return a.range.start.Compare(b.range.start) == -1;
+      });
+      for (auto& overlay : overlays) {
         auto lane = std::ranges::find_if(rows.begin() + first_lane, rows.end(), [&](const TimelineLane& row) {
-          return row.overlays.back()->range.end.Compare(overlay->range.start) != 1;
+          return row.overlays.back().range.end.Compare(overlay.range.start) != 1;
         });
-        if (lane == rows.end()) rows.push_back({{}, media::TrackKind::Subtitle, OverlayLabel(kind), {overlay}});
-        else lane->overlays.push_back(overlay);
+        if (lane == rows.end()) {
+          rows.push_back({{}, media::TrackKind::Subtitle, OverlayLabel(kind)});
+          lane = rows.end() - 1;
+        }
+        lane->overlays.push_back(std::move(overlay));
       }
     }
   }
@@ -206,17 +237,17 @@ bool CanEditOnCanvas(const ProjectSnapshot& project, EditTarget target) {
     }
     return false;
   }
-  return std::ranges::find(project.overlays, *target.AsOverlay(), &OverlayInstance::id) != project.overlays.end();
+  const auto id = target.AsOverlay();
+  return id && project.overlays.FindParams(*id);
 }
 
-std::optional<CanvasItem> FindCanvasItem(const render::PreviewFrame& frame, EditTarget target) {
+std::optional<CanvasItem> FindCanvasItem(const PreviewFrame& frame, EditTarget target) {
   const auto layout = frame.FindLayout(target);
   if (!layout) return std::nullopt;
   bool text = false;
   if (const auto id = target.AsOverlay()) {
-    const auto& overlays = frame.project->overlays;
-    const auto overlay = std::ranges::find(overlays, *id, &OverlayInstance::id);
-    text = overlay != overlays.end() && overlay->kind != CanvasOverlayKind::Sticker;
+    const auto* overlay = frame.project->overlays.FindPag(*id);
+    text = overlay && overlay->role != OverlayRole::Sticker;
   }
   const auto& matrix = layout->transform;
   const auto center = matrix.Apply({0.5F, 0.5F});
@@ -304,7 +335,7 @@ std::optional<float> SnapCanvasAxis(float artwork_start, float artwork_end, floa
 struct CanvasPointer {
   class Extension;
   PixelSize project_canvas_size;
-  render::PreviewFrame frame;
+  PreviewFrame frame;
   std::optional<CanvasItem> active;
   State<std::optional<CanvasCorner>> pressed;
   std::function<void(std::optional<EditTarget>)> select;
@@ -760,7 +791,7 @@ struct TrimLimits {
 TrimLimits LimitTrim(const ProjectSnapshot& project, const TimelineClip& clip, TrimEdge edge, double minimum_length, bool ripple) {
   const auto source = clip.placement.source;
   const auto interval = clip.placement.timeline;
-  const auto& asset = project.resources->FindMedia(source.asset);
+  const auto& asset = project.FindAsset(source.asset);
   const auto& available = std::ranges::find(asset->tracks, source.track, &AssetTrack::id)->presentation;
   const auto length = Seconds(interval.end) - Seconds(interval.start);
   const auto remaining = asset->still_image && edge == TrimEdge::End && !source.reverse ?
@@ -1130,7 +1161,7 @@ void PaintEditorTimeline(PaintContext& paint, Size size, const ProjectSnapshot* 
             paint.DrawRect({first, start, std::max(0.65F, last - first - 0.6F), std::max(0.85F, end - start)}, marker);
           }
         }
-        const auto asset = project->resources->FindMedia(clip.placement.source.asset);
+        const auto asset = project->FindAsset(clip.placement.source.asset);
         const auto title_x = std::max(kLaneHeader, rect.x) + 5.0F;
         const auto title_width = std::min(size.width, right) - title_x - 4.0F;
         if (title_width > 19.0F) {
@@ -1148,20 +1179,18 @@ void PaintEditorTimeline(PaintContext& paint, Size size, const ProjectSnapshot* 
         else if (selected == clip.id) paint.DrawBorder(rect, colors.on_surface, StrokeStyle{.width = 1.5F}, corner);
       }
     }
-    for (const auto* cue : row.overlays) {
-      const auto range = trim && trim->overlay == cue->id ? trim->range : cue->range;
+    for (const auto& cue : row.overlays) {
+      const auto range = trim && trim->overlay == cue.id ? trim->range : cue.range;
       const auto left = x(Seconds(range.start)), right = x(Seconds(range.end));
       if (right <= std::max(kLaneHeader, left) || left >= size.width) continue;
       const Rect rect{left, y + 3.0F, right - left, height - 7.0F};
-      const auto corner = CornerRadii{selected_overlay == cue->id ? 0.0F : 4.0F};
+      const auto corner = CornerRadii{selected_overlay == cue.id ? 0.0F : 4.0F};
       paint.DrawRect(rect, Color::Rgb(63, 49, 81), corner);
       paint.PushClip(rect);
       const auto title = std::max(left, kLaneHeader) + 5.0F;
-      const auto& text = OverlayText(*cue, OverlayTextSlot(*cue, nullptr)).text;
-      label({title, y + 5.0F, std::max(0.0F, right - title), 15.0F},
-            text && !text->empty() ? *text : OverlayLabel(cue->kind), Color::Rgb(228, 213, 239));
+      label({title, y + 5.0F, std::max(0.0F, right - title), 15.0F}, cue.title, Color::Rgb(228, 213, 239));
       paint.PopClip();
-      if (selected_overlay == cue->id) selected_grips = rect;
+      if (selected_overlay == cue.id) selected_grips = rect;
     }
     if (selected_grips) grips(*selected_grips);
     paint.PopClip();
@@ -1241,7 +1270,8 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   const auto selected = UseState(std::optional<ClipId>{});
   const auto selected_overlay = UseState(std::optional<InstanceId>{});
   const auto text_draft = UseState(TextEditingValue::FromText(""));
-  const auto overlay_draft = UseState(OverlayInstance{});
+  const auto overlay_draft = UseState(OverlayParams{});
+  const auto pag_draft = UseState(PagOverlay{});
   const auto overlay_page = UseState(OverlayPage::Style);
   const auto text_focused = UseState(false);
   const auto text_input = UseViewHandle();
@@ -1300,12 +1330,6 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
 
   const auto missing = UseState(std::vector<ResourceRef>{});
   const auto tasks = UseTaskScope();
-  const auto resources = UseService<Resources>();
-  const auto assets = UseState(std::shared_ptr<const huxerui::avkit::ResourceCatalog>{});
-  Lifecycle([assets, resources, has_file_media] {
-    assets = has_file_media ? LoadWorkbenchResources(*resources) : nullptr;
-  }, has_file_media);
-  const auto resource_pack = assets.Get();
   Lifecycle([tasks, project, missing] {
     missing = std::vector<ResourceRef>{};
     TaskHandle request;
@@ -1321,31 +1345,33 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     const auto position = media::MediaTimestamp{std::llround(transport.position.Get() * 12.0), 12};
     const auto title = !layer ? "导入主轨" : *layer == media::TrackKind::Video ? "选择画中画" : "从视频提取音频";
     using Imported = std::pair<AssetSource, bool>;
+    using ImportResult = Result<Imported, std::string>;
     const auto select = layer == media::TrackKind::Audio ? SelectWorkbenchVideo : SelectWorkbenchVisual;
     select(context, title, layer ? 1 : 10, [context, layer, position](std::vector<File> files) -> Task<void> {
       auto assets = co_await RunWorker([files = std::move(files), layer] {
-        std::vector<std::variant<Imported, std::string>> items;
+        std::vector<ImportResult> items;
         for (const auto& file : files) {
           try {
             auto asset = ReadWorkbenchVisual(file);
             const bool linked = layer == media::TrackKind::Video &&
                 std::ranges::find(asset.tracks, media::TrackKind::Audio, &AssetTrack::kind) != asset.tracks.end();
-            items.emplace_back(Imported{std::move(asset), linked});
+            items.push_back(ImportResult::Success({std::move(asset), linked}));
+          } catch (const std::exception& error) {
+            items.push_back(ImportResult::Failure(file.Name() + "：" + error.what()));
           }
-          catch (const std::exception& error) { items.emplace_back(file.Name() + "：" + error.what()); }
         }
         return items;
       });
       auto next = context.document.Get();
-      if (!next) next = EmptyWorkbenchProject();
+      if (!next) next = EmptyWorkbenchProject(context.Inputs());
       std::size_t imported = 0;
       std::string first_failure;
       for (auto& item : assets) {
-        if (auto* failure = std::get_if<std::string>(&item)) {
-          if (first_failure.empty()) first_failure = std::move(*failure);
+        if (!item.Succeeded()) {
+          if (first_failure.empty()) first_failure = std::move(item).Error();
           continue;
         }
-        auto& [asset, linked] = std::get<Imported>(item);
+        auto& [asset, linked] = item.Value();
         const auto name = asset.file.Name();
         try {
           if (layer) InsertWorkbenchLayer(*next, std::move(asset), *layer, position, linked);
@@ -1398,7 +1424,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   if (project) {
     const auto missing_ids = missing.Get();
 
-    for (const auto& [key, asset] : project->resources->Media()) {
+    for (const auto& [key, asset] : project->Assets()) {
       const bool absent = std::ranges::find(missing_ids, key) != missing_ids.end();
       const bool video = std::ranges::any_of(asset->tracks, [](const AssetTrack& track) {
         return track.kind == media::TrackKind::Video;
@@ -1435,15 +1461,15 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       }
     }
   }
-  if (!project || project->resources->Empty()) sources.push_back(Text("导入视频后在此显示。").With(Foreground(theme.colors.on_surface_variant)));
+  if (!project || project->Assets().empty()) sources.push_back(Text("导入视频后在此显示。").With(Foreground(theme.colors.on_surface_variant)));
   View library = WorkbenchPanel(Column(std::move(sources)).With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)), theme);
 
   std::optional<TimelineClip> selection;
-  std::optional<OverlayInstance> overlay_selection;
-  if (project && selected_overlay.Get()) {
-    const auto it = std::ranges::find(project->overlays, *selected_overlay.Get(), &OverlayInstance::id);
-    if (it != project->overlays.end()) overlay_selection = *it;
-  }
+  const auto overlay_id = selected_overlay.Get();
+  const auto* params = project && overlay_id ? project->overlays.FindParams(*overlay_id) : nullptr;
+  const auto overlay_selection = params ? std::optional{*params} : std::nullopt;
+  const auto* selected_pag = project && overlay_id ? project->overlays.FindPag(*overlay_id) : nullptr;
+  const auto overlay_role = selected_pag ? selected_pag->role : OverlayRole::Sticker;
   auto selected_kind = media::TrackKind::Video;
   if (project && selected.Get()) {
     for (const auto& track : project->tracks) {
@@ -1456,7 +1482,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     }
   }
   const auto editing_text = !wide && panel.Get() == EditorPanel::Overlay && overlay_selection &&
-      overlay_selection->kind != CanvasOverlayKind::Sticker ? std::optional{overlay_selection->id} : std::nullopt;
+      overlay_role != OverlayRole::Sticker ? overlay_id : std::nullopt;
   Lifecycle([tasks, panel, selected_overlay, editing_text, text_input, window_handle] {
     if (!editing_text) return;
     tasks.Launch([=]() -> Task<void> {
@@ -1515,9 +1541,9 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       }
     }
     if (lane) {
-      for (const auto* overlay : lane->overlays) {
-        if (time >= Seconds(overlay->range.start) && time < Seconds(overlay->range.end)) {
-          select_target(EditTarget::ForOverlay(overlay->id));
+      for (const auto& overlay : lane->overlays) {
+        if (time >= Seconds(overlay.range.start) && time < Seconds(overlay.range.end)) {
+          select_target(EditTarget::ForOverlay(overlay.id));
           return;
         }
       }
@@ -1646,7 +1672,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     }
     return Rect{0, 0, 1, 1};
   };
-  const auto find_selected_canvas_item = [clip = selected.Get(), overlay = selected_overlay.Get()](const render::PreviewFrame& frame)
+  const auto find_selected_canvas_item = [clip = selected.Get(), overlay = selected_overlay.Get()](const PreviewFrame& frame)
       -> std::optional<CanvasItem> {
     const auto target = clip ? std::optional{EditTarget::ForClip(*clip)}
                              : overlay ? std::optional{EditTarget::ForOverlay(*overlay)} : std::nullopt;
@@ -1684,13 +1710,13 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
         });
       } else {
         const auto instance = *item.target.AsOverlay();
-        const auto original = std::ranges::find(project->overlays, instance, &OverlayInstance::id);
-        if (original == project->overlays.end() ||
-            (original->destination == item.bounds && original->rotation_degrees == item.degrees)) return false;
+        const auto* original = project->overlays.FindParams(instance);
+        if (!original) return false;
         auto changed = *original;
-        changed.destination = item.bounds;
-        changed.rotation_degrees = item.degrees;
-        value.Edit([&](ProjectEdit& draft) { draft.SetOverlay(std::move(changed)); });
+        changed.transform.rotation_degrees = item.degrees;
+        PlaceOverlayAtBounds(changed, item.bounds, project->canvas_size);
+        if (changed == *original) return false;
+        value.Edit([&](ProjectEdit& draft) { draft.SetOverlayParams(instance, std::move(changed)); });
       }
       return true;
     });
@@ -1784,7 +1810,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     auto top = pinned_height - scrolled;
     for (auto lane = lanes.begin() + 1; lane != lanes.end(); ++lane) {
       const auto height = LaneHeight(lane->kind);
-      if (std::ranges::any_of(lane->overlays, [&](const auto* overlay) { return overlay->id == overlay_selection->id; })) {
+      if (std::ranges::find(lane->overlays, *overlay_id, &OverlayCue::id) != lane->overlays.end()) {
         const auto shown_top = std::max(top, pinned_height);
         const auto shown_end = std::min(top + height, pinned_height + auxiliary_visible);
         const auto overlay = *overlay_selection;
@@ -1807,11 +1833,11 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
               if (edge != TrimEdge::End) changed.range.start = AddWorkbenchTime(changed.range.start, delta);
               if (edge != TrimEdge::Start) changed.range.end = AddWorkbenchTime(changed.range.end, delta);
               if (phase == TrimPhase::Move) {
-                trim_preview = TrimPreview{{}, {}, changed.range, overlay.id};
+                trim_preview = TrimPreview{{}, {}, changed.range, *overlay_id};
               } else {
                 trim_preview = std::nullopt;
                 if (delta.ticks) edit([&](Project& value) {
-                  value.Edit([&](ProjectEdit& draft) { draft.SetOverlay(changed); });
+                  value.Edit([&](ProjectEdit& draft) { draft.SetOverlayParams(*overlay_id, changed); });
                   return true;
                 });
               }
@@ -1856,7 +1882,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
 
   std::string clip_name;
   if (selection) {
-    const auto source = project->resources->FindMedia(selection->placement.source.asset);
+    const auto source = project->FindAsset(selection->placement.source.asset);
     if (source) clip_name = source->file.Name();
   }
   View inspector = WorkbenchPanel(Column{
@@ -1890,21 +1916,23 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
           const auto start = timestamp(cue.begin);
           const auto end = std::min(timestamp(cue.end), next->revision->Range().end, Before);
           if (!Before(start, end)) continue;
-          edit.AddOverlay({{}, CanvasOverlayKind::Subtitle, {start, end},
-                           {0.06F, 0.78F, 0.88F, 0.17F}, PreviewPointText(cue.text)});
+          edit.AddOverlay(PagOverlayInstance{
+              .params = {{start, end}, {{0.06F, 0.78F}, {0.88F, 0.17F}}},
+              .pag = PreviewPointText(cue.text), .role = OverlayRole::Subtitle});
         }
       });
       next->dirty = true;
       context.document = std::move(next);
     });
   };
-  const auto open_overlay = [=](const OverlayInstance& overlay, Rect artwork) {
-    overlay_draft = overlay;
-    const auto slot = OverlayTextSlot(overlay, resource_pack.get());
-    text_draft = TextEditingValue::FromText(OverlayText(overlay, slot).text.value_or(""));
-    overlay_page = IsPointText(overlay, resource_pack.get()) ? OverlayPage::Style : OverlayPage::Position;
+  const auto open_overlay = [=](const OverlayParams& params, const PagOverlay* pag, Rect artwork) {
+    overlay_draft = params;
+    pag_draft = pag ? *pag : PagOverlay{};
+    const auto text = pag ? OverlayText(*pag, OverlayTextSlot(*pag, project.get())).text.value_or("") : std::string{};
+    text_draft = TextEditingValue::FromText(text);
+    overlay_page = pag && IsPointText(*pag, project.get()) ? OverlayPage::Style : OverlayPage::Position;
     overlay_artwork_draft = artwork;
-    geometry = GeometryValues(ArtworkBounds(overlay.destination, artwork), project->canvas_size);
+    geometry = GeometryValues(ArtworkBounds(OverlayRect(params), artwork), project->canvas_size);
     panel = EditorPanel::Overlay;
   };
   const auto add_overlay = [=](const WorkbenchSticker* sticker) {
@@ -1917,9 +1945,10 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
                                                    project->canvas_size.width, 0.06F, 0.65F) : 0.0F;
     const Rect bounds = sticker ? Rect{0.92F - sticker_width, 0.08F, sticker_width, 0.24F}
                                 : Rect{0.08F, 0.73F, 0.84F, 0.19F};
-    const auto kind = sticker ? CanvasOverlayKind::Sticker : CanvasOverlayKind::Text;
+    const auto kind = sticker ? OverlayRole::Sticker : OverlayRole::Text;
     const auto pag = sticker ? PagOverlay{{sticker->key}} : PreviewPointText("标题");
-    OverlayInstance overlay{{}, kind, {start, stop}, bounds, pag};
+    PagOverlayInstance overlay{.params = {.range = {start, stop}}, .pag = pag, .role = kind};
+    SetOverlayRect(overlay.params, bounds);
     edit([&](Project& value) {
       value.Edit([&](ProjectEdit& draft) {
         overlay.id = draft.AddOverlay(overlay);
@@ -1929,35 +1958,44 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     if (!overlay.id.value) return;
     select_target(EditTarget::ForOverlay(overlay.id));
     move_to(Seconds(start));
-    if (!sticker && !wide) open_overlay(overlay, {0, 0, 1, 1});
+    if (!sticker && !wide) open_overlay(overlay.params, &overlay.pag, {0, 0, 1, 1});
   };
   const auto add_text = [add_overlay] { add_overlay(nullptr); };
   const auto sticker_catalog = [panel] { panel = EditorPanel::Stickers; };
   const auto adjust_overlay = [=] {
-    if (overlay_selection) open_overlay(*overlay_selection, overlay_artwork(overlay_selection->id));
+    if (!overlay_selection) return;
+    const auto* pag = project->overlays.FindPag(*overlay_id);
+    open_overlay(*overlay_selection, pag ? &pag->pag : nullptr, overlay_artwork(*overlay_id));
   };
   const auto overlay_editor = [&]() -> View {
     if (!overlay_selection) return {};
     const auto original = *overlay_selection;
-    const bool text = original.kind != CanvasOverlayKind::Sticker;
-    const bool styled_text = text && IsPointText(original, resource_pack.get());
+    const auto original_pag = selected_pag ? std::optional{selected_pag->pag} : std::nullopt;
+    const bool text = original_pag && overlay_role != OverlayRole::Sticker;
+    const bool styled_text = text && IsPointText(*original_pag, project.get());
     const auto overlay = overlay_draft.Get();
-    const std::string text_slot(OverlayTextSlot(overlay, resource_pack.get()));
-    const auto& replacement = OverlayText(overlay, text_slot);
+    const auto pag = pag_draft.Get();
+    const std::string text_slot(OverlayTextSlot(pag, project.get()));
+    const auto& replacement = OverlayText(pag, text_slot);
     const auto foreground = replacement.foreground.value_or(Color::White());
     const auto background_color = replacement.background.value_or(Color{0, 0, 0, 0});
     const auto artwork = overlay_artwork_draft.Get();
-    const auto basis = ArtworkBounds(overlay.destination, artwork);
+    const auto basis = ArtworkBounds(OverlayRect(overlay), artwork);
     const auto bounds = ReadGeometry(geometry.Get(), basis, project->canvas_size);
     const auto apply = [=] {
       if (!bounds) return;
       auto changed = overlay_draft.Get();
-      if (*bounds != basis) changed.destination = FrameFromArtwork(*bounds, artwork);
-      if (text && text_draft->text != OverlayText(original, text_slot).text.value_or(""))
-        EditOverlayText(changed, text_slot).text = text_draft->text;
+      if (*bounds != basis) SetOverlayRect(changed, FrameFromArtwork(*bounds, artwork));
+      auto changed_pag = pag_draft.Get();
+      if (text && text_draft->text != OverlayText(*original_pag, text_slot).text.value_or(""))
+        EditOverlayText(changed_pag, text_slot).text = text_draft->text;
+      const bool content_changed = original_pag && changed_pag != *original_pag;
       edit([&](Project& value) {
-        if (changed == original) return false;
-        value.Edit([&](ProjectEdit& draft) { draft.SetOverlay(changed); });
+        if (changed == original && !content_changed) return false;
+        value.Edit([&](ProjectEdit& draft) {
+          if (content_changed) draft.SetOverlay(PagOverlayInstance{*overlay_id, changed, std::move(changed_pag), overlay_role});
+          else draft.SetOverlayParams(*overlay_id, changed);
+        });
         return true;
       });
       close_panel();
@@ -1975,7 +2013,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     if (!text) {
       return EditorDock(theme, EditorRow(theme, GeometryFields(geometry, basis, project->canvas_size, theme), apply, bounds.has_value()),
           slider("透明度", overlay.opacity, 0, 1, [overlay_draft](float alpha) {
-            overlay_draft.Update([&](OverlayInstance& draft) { draft.opacity = alpha; });
+            overlay_draft.Update([&](OverlayParams& draft) { draft.opacity = alpha; });
           }));
     }
     const bool valid = bounds.has_value();
@@ -2000,8 +2038,8 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
         const bool selected = current.red == color.red && current.green == color.green && current.blue == color.blue;
         colors.push_back(View(Column{}.With(Frame{.width = 34.0F, .height = 34.0F}, Background(color),
             CornerRadius(17.0F), Border{selected ? theme.colors.primary : theme.colors.outline, selected ? 3.0F : 1.0F},
-            Semantics{.role = SemanticRole::Button, .label = name})).OnClick([overlay_draft, color, background, text_slot] {
-              overlay_draft.Update([&](OverlayInstance& draft) {
+            Semantics{.role = SemanticRole::Button, .label = name})).OnClick([pag_draft, color, background, text_slot] {
+              pag_draft.Update([&](PagOverlay& draft) {
                 auto& slot = EditOverlayText(draft, text_slot);
                 auto& paint = background ? slot.background : slot.foreground;
                 const auto current = paint.value_or(background ? Color{0, 0, 0, 0} : Color::White());
@@ -2016,11 +2054,11 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     switch (page) {
       case OverlayPage::Font:
         content = Row{
-          WorkbenchTab("系统字体", theme, [overlay_draft, text_slot] {
-            overlay_draft.Update([&](OverlayInstance& draft) { EditOverlayText(draft, text_slot).font.reset(); });
+          WorkbenchTab("系统字体", theme, [pag_draft, text_slot] {
+            pag_draft.Update([&](PagOverlay& draft) { EditOverlayText(draft, text_slot).font.reset(); });
           }, !replacement.font),
-          WorkbenchTab("Preview Sans", theme, [overlay_draft, text_slot] {
-            overlay_draft.Update([&](OverlayInstance& draft) {
+          WorkbenchTab("Preview Sans", theme, [pag_draft, text_slot] {
+            pag_draft.Update([&](PagOverlay& draft) {
               EditOverlayText(draft, text_slot).font = ResourceRef{"preview-sans"};
             });
           }, replacement.font.has_value()),
@@ -2029,11 +2067,11 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       case OverlayPage::Style:
         content = Column{
           palette(false),
-          slider("字号", replacement.size_scale.value_or(1.0F), 0.4F, 2.4F, [overlay_draft, text_slot](float size) {
-            overlay_draft.Update([&](OverlayInstance& draft) { EditOverlayText(draft, text_slot).size_scale = size; });
+          slider("字号", replacement.size_scale.value_or(1.0F), 0.4F, 2.4F, [pag_draft, text_slot](float size) {
+            pag_draft.Update([&](PagOverlay& draft) { EditOverlayText(draft, text_slot).size_scale = size; });
           }),
-          slider("透明度", foreground.alpha, 0, 1, [overlay_draft, foreground, text_slot](float alpha) {
-            overlay_draft.Update([&](OverlayInstance& draft) {
+          slider("透明度", foreground.alpha, 0, 1, [pag_draft, foreground, text_slot](float alpha) {
+            pag_draft.Update([&](PagOverlay& draft) {
               EditOverlayText(draft, text_slot).foreground = Color{foreground.red, foreground.green, foreground.blue, alpha};
             });
           }),
@@ -2042,8 +2080,8 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       case OverlayPage::Background:
         content = Column{
           palette(true),
-          slider("透明度", background_color.alpha, 0, 1, [overlay_draft, background_color, text_slot](float alpha) {
-            overlay_draft.Update([&](OverlayInstance& draft) {
+          slider("透明度", background_color.alpha, 0, 1, [pag_draft, background_color, text_slot](float alpha) {
+            pag_draft.Update([&](PagOverlay& draft) {
               EditOverlayText(draft, text_slot).background = Color{background_color.red, background_color.green, background_color.blue, alpha};
             });
           }),
@@ -2064,7 +2102,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   const auto remove_overlay = [=] {
     if (!overlay_selection) return;
     edit([&](Project& value) {
-      value.Edit([&](ProjectEdit& draft) { draft.RemoveOverlay(overlay_selection->id); });
+      value.Edit([&](ProjectEdit& draft) { draft.RemoveOverlay(*overlay_id); });
       return true;
     });
     select_target({});
@@ -2093,7 +2131,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     RunWorkbenchAction(context, [=]() -> Task<void> {
       const auto file = co_await PickWorkbenchFile(context, WorkbenchProjectFilter(), "Projects", "project.avkit");
       if (!file) co_return;
-      auto opened = co_await RunWorker([file = *file] { return OpenWorkbenchProject(file); });
+      auto opened = co_await RunWorker([file = *file, resources = context.Inputs()] { return OpenWorkbenchProject(file, resources); });
       if (const auto current = context.document.Get(); current && current->dirty)
         co_await SaveWorkbenchDocument(context);
       context.document = std::move(opened);
@@ -2122,7 +2160,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   const auto canvas_options = [&]() -> View {
     if (!project) return {};
     auto original = project->canvas_size;
-    for (const auto& [key, asset] : project->resources->Media()) {
+    for (const auto& [key, asset] : project->Assets()) {
       const auto track = std::ranges::find_if(asset->tracks, [](const AssetTrack& item) { return item.display_size.has_value(); });
       if (track != asset->tracks.end()) { original = *track->display_size; break; }
     }
@@ -2183,9 +2221,13 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     edit([&](Project& value) {
       value.Edit([&](ProjectEdit& draft) {
         if (overlay_selection) {
-          auto copied = *overlay_selection;
-          copied.destination = bounds;
-          duplicate = EditTarget::ForOverlay(draft.AddOverlay(std::move(copied)));
+          auto params = *overlay_selection;
+          PlaceOverlayAtBounds(params, bounds, project->canvas_size);
+          if (const auto* pag = project->overlays.FindPag(*overlay_id)) {
+            duplicate = EditTarget::ForOverlay(draft.AddOverlay(PagOverlayInstance{{}, params, pag->pag, pag->role}));
+          } else if (const auto* image = project->overlays.FindImage(*overlay_id)) {
+            duplicate = EditTarget::ForOverlay(draft.AddOverlay(ImageOverlayInstance{{}, params, image->image}));
+          }
         } else if (selection) {
           const auto lane = draft.AddTrack(media::TrackKind::Video);
           const auto id = draft.InsertClip(lane, selection->placement);
@@ -2194,7 +2236,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
           draft.SetClipRotation(id, selection->rotation_degrees);
           if (selection->background) draft.SetBackground(id, selection->background);
           if (selection->source_crop) draft.SetSourceCrop(id, selection->source_crop);
-          for (const auto& sticker : selection->stickers) draft.AddSticker(id, sticker);
+          selection->stickers.ForEach([&](const auto& sticker) { draft.AddSticker(id, sticker); });
           duplicate = EditTarget::ForClip(id);
         }
       });
@@ -2246,11 +2288,11 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
               Enabled(allowed && !dock_open), Semantics{.label = "画布对象编辑区"});
     };
   }
-  EditorMonitorViews monitor_views{std::move(canvas_controls), {}, {}, resource_pack};
+  EditorMonitorViews monitor_views{std::move(canvas_controls), {}, {}};
   if (wide) {
     if (overlay_selection) {
       inspector = WorkbenchPanel(Column {
-        Text(OverlayLabel(overlay_selection->kind), TextRole::Title),
+        Text(OverlayLabel(overlay_role), TextRole::Title),
         WorkbenchControl(Button("编辑属性").OnClick(adjust_overlay), theme),
         WorkbenchControl(Button("删除").OnClick(remove_overlay), theme),
       }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)), theme);
@@ -2300,7 +2342,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       break;
     case EditorTools::Media:
       actions.push_back(utility(app::images::icons_add, "导入主轨", add_movie, can_pick));
-      if (project && !project->resources->Empty())
+      if (project && !project->Assets().empty())
         actions.push_back(utility(app::images::icons_video, "素材库", show_library, true));
       break;
     case EditorTools::Audio:

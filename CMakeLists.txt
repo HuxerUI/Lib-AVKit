@@ -32,34 +32,43 @@ add_library(HuxerUI::AVKit ALIAS huxerui_avkit)
 
 set(AVKIT_LIB_MEDIA_SOURCE_DIR "" CACHE PATH "Optional Lib-Media source checkout")
 if (TARGET HuxerUI::Media)
-    huxerui_use_library(huxerui_avkit TARGET HuxerUI::Media)
+    huxerui_use_library(huxerui_avkit PUBLIC TARGET HuxerUI::Media)
 elseif (AVKIT_LIB_MEDIA_SOURCE_DIR)
-    huxerui_use_library(huxerui_avkit TARGET HuxerUI::Media PATH "${AVKIT_LIB_MEDIA_SOURCE_DIR}")
+    huxerui_use_library(huxerui_avkit PUBLIC TARGET HuxerUI::Media PATH "${AVKIT_LIB_MEDIA_SOURCE_DIR}")
 else ()
-    huxerui_use_library(huxerui_avkit
+    huxerui_use_library(huxerui_avkit PUBLIC
             TARGET HuxerUI::Media
             URL "https://github.com/HuxerUI/Lib-Media.git"
             COMMIT "0cf9f33125bed200563e07626cbe7ae0eb978f38"
     )
 endif ()
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR ANDROID OR HUXERUI_LIBRARY_GRAPH_ONLY)
+    set(AVKIT_LIB_CAMERA_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Lib-Camera"
+            CACHE PATH "Lib-Camera source checkout")
+    if (TARGET HuxerUI::Camera)
+        huxerui_use_library(huxerui_avkit PUBLIC TARGET HuxerUI::Camera)
+    else ()
+        huxerui_use_library(huxerui_avkit PUBLIC TARGET HuxerUI::Camera PATH "${AVKIT_LIB_CAMERA_SOURCE_DIR}")
+    endif ()
+endif ()
+
 if (HUXERUI_LIBRARY_GRAPH_ONLY)
     return()
 endif ()
 
-target_include_directories(huxerui_avkit PUBLIC
-        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-        "$<INSTALL_INTERFACE:include>"
+target_compile_features(huxerui_avkit PUBLIC cxx_std_20)
+target_include_directories(huxerui_avkit
+        PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
-include(cmake/AVKitEntityX.cmake)
-
-add_library(avkit_core STATIC
+target_sources(huxerui_avkit PRIVATE
         src/analysis/tracking.cpp
+        src/ecs/decoded_image_cache.cpp
         src/ecs/scene.cpp
         src/ecs/system/layer_timing_system.cpp
         src/ecs/system/pag_system.cpp
-        src/ecs/system/resource_system.cpp
         src/ecs/system/spatial_system.cpp
         src/project/edit_template.cpp
         src/project/project.cpp
@@ -67,42 +76,60 @@ add_library(avkit_core STATIC
         src/project/resource_catalog.cpp
         src/media/image_decode.cpp
         src/render/image_pixels.cpp
+        src/render/thumbnail_source.cpp
+        src/render/timeline_renderer.cpp
+        src/render/timeline_preview.cpp
 )
-add_library(AVKit::Core ALIAS avkit_core)
-target_compile_features(avkit_core PUBLIC cxx_std_20)
-target_include_directories(avkit_core
-        PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>"
-        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
-)
-target_link_libraries(avkit_core PUBLIC AVKit::EntityX HuxerUI::Media)
-set_target_properties(avkit_core PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
-if (TARGET HuxerUI::huxerui)
-    set(avkit_sdk_target HuxerUI::huxerui)
-else ()
+
+if (TARGET HuxerUI::huxerui_static)
     set(avkit_sdk_target HuxerUI::huxerui_static)
+else ()
+    set(avkit_sdk_target HuxerUI::huxerui)
 endif ()
-target_include_directories(avkit_core SYSTEM PUBLIC
+target_include_directories(huxerui_avkit SYSTEM PUBLIC
         "$<TARGET_PROPERTY:${avkit_sdk_target},INTERFACE_INCLUDE_DIRECTORIES>"
 )
 
+if (NOT EMSCRIPTEN)
+    find_package(Threads REQUIRED)
+    target_link_libraries(huxerui_avkit PRIVATE Threads::Threads)
+endif ()
+
+include(cmake/AVKitEntityX.cmake)
 include(cmake/AVKitBgfx.cmake)
-target_link_libraries(avkit_core PRIVATE bimg_decode bimg)
 include(cmake/AVKitMedia.cmake)
 include(cmake/AVKitNCNN.cmake)
-
-add_library(avkit_render STATIC src/render/thumbnail_source.cpp
-        src/render/timeline_renderer.cpp src/render/timeline_preview.cpp)
-add_library(AVKit::Render ALIAS avkit_render)
-if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    target_sources(avkit_render PRIVATE platform/macos/src/render_iteration.mm)
-    set_target_properties(avkit_render PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
-endif ()
-target_include_directories(avkit_render PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-if (ANDROID)
-    target_include_directories(avkit_render PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/platform/android/src")
-endif ()
-target_link_libraries(avkit_render PUBLIC AVKit::Bgfx AVKit::Media)
-set_target_properties(avkit_render PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 include(cmake/AVKitPAG.cmake)
 
-target_link_libraries(huxerui_avkit PUBLIC AVKit::Render AVKit::FFmpeg AVKit::NCNN)
+if (IOS)
+    # The HuxerUI iOS archive force-loads AVKit. Xcode links its third-party archives normally.
+    file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/huxerui-ios/avkit-link-$<CONFIG>.rsp" CONTENT [=[
+"$<TARGET_FILE:avkit_entityx>"
+"$<TARGET_FILE:bgfx>"
+"$<TARGET_FILE:bimg_decode>"
+"$<TARGET_FILE:bimg>"
+"$<TARGET_FILE:bx>"
+"$<TARGET_FILE:ncnn>"
+"$<TARGET_FILE:HuxerPAG::pag>"
+"$<TARGET_FILE:HuxerFFmpeg::avcodec>"
+"$<TARGET_FILE:HuxerFFmpeg::swresample>"
+"$<TARGET_FILE:HuxerFFmpeg::avutil>"
+"$<TARGET_FILE:HuxerFFmpeg::x264>"
+"$<TARGET_FILE:HuxerFFmpeg::dav1d>"
+-liconv
+-lm
+-framework OpenGLES
+-framework IOKit
+-framework Accelerate
+-framework CoreMedia
+-framework VideoToolbox
+]=])
+endif ()
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    target_sources(huxerui_avkit PRIVATE platform/macos/src/render_iteration.mm)
+endif ()
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR ANDROID)
+    target_sources(huxerui_avkit PRIVATE src/capture/capture_effects.cpp)
+endif ()

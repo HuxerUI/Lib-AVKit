@@ -19,20 +19,23 @@ bool Contains(TimeRange range, MediaTimestamp at) {
 
 } // namespace
 
-void ClipPresentationRangeSystem::update(entityx::EntityManager& entities, entityx::EventManager&, entityx::TimeDelta) {
-  for (auto clip : entities.entities_with_components<ClipPresentationRange>())
-    if (!clip.has_component<ClipTiming>() || (!clip.has_component<FileVideoClip>() && !clip.has_component<ProjectImageSource>())) clip.remove<ClipPresentationRange>();
-  entities.each<ClipTiming, FileVideoClip>([](entityx::Entity clip, const ClipTiming& timing, const FileVideoClip&) {
-    clip.replace<ClipPresentationRange>(timing.timeline);
-  });
-  entities.each<ClipTiming, ProjectImageSource>([](entityx::Entity clip, const ClipTiming& timing, const ProjectImageSource&) {
-    clip.replace<ClipPresentationRange>(timing.timeline);
+void EffectiveClipRangeSystem::update(entityx::EntityManager& entities, entityx::EventManager&, entityx::TimeDelta) {
+  const auto has_picture_source = [](entityx::Entity clip) {
+    const auto media = clip.component<const MediaSource>();
+    return clip.has_component<StillImageSource>() || (media && media->video_track && clip.has_component<SourceTiming>());
+  };
+  for (auto clip : entities.entities_with_components<EffectiveClipRange>()) {
+    if (!clip.has_component<ClipId>() || !clip.has_component<TimeRange>() ||
+        !has_picture_source(clip)) clip.remove<EffectiveClipRange>();
+  }
+  entities.each<ClipId, TimeRange>([&](entityx::Entity clip, const ClipId&, const TimeRange& range) {
+    if (has_picture_source(clip)) clip.replace<EffectiveClipRange>(range);
   });
   entities.each<TransitionLink, TimeRange>([](entityx::Entity, const TransitionLink& link, const TimeRange& range) {
     auto from = link.from, to = link.to;
     if (!from || !to || !link.from_root || !link.to_root) return;
-    auto outgoing = from.component<ClipPresentationRange>();
-    auto incoming = to.component<ClipPresentationRange>();
+    auto outgoing = from.component<EffectiveClipRange>();
+    auto incoming = to.component<EffectiveClipRange>();
     if (!outgoing || !incoming) return;
     outgoing->range.end = std::min(outgoing->range.end, range.end, Before);
     incoming->range.start = range.start;
@@ -42,23 +45,22 @@ void ClipPresentationRangeSystem::update(entityx::EntityManager& entities, entit
 
 void TimelineSystem::update(entityx::EntityManager& entities, entityx::EventManager&, entityx::TimeDelta) {
   auto root = SceneRoot(entities);
-  const auto at = root.component<VideoFrameContext>()->time;
-  ClearComponents<ClipSampleTime, ActiveTransition, TransitionGroupRoot>(entities);
-  entities.each<ClipTiming, ClipPresentationRange>(
-      [&](entityx::Entity clip, const ClipTiming& timing, const ClipPresentationRange& visibility) {
-        if (Contains(visibility.range, at))
-          clip.assign<ClipSampleTime>(SourceTime(timing, at), Difference(at, timing.timeline.start));
+  const auto at = root.component<SceneFrameContext>()->time;
+  ClearComponents<ClipLocalTime, TransitionLocalTime, TransitionSideRoot>(entities);
+  entities.each<TimeRange, EffectiveClipRange>(
+      [&](entityx::Entity clip, const TimeRange& range, const EffectiveClipRange& visibility) {
+        if (Contains(visibility.range, at)) clip.assign<ClipLocalTime>(Difference(at, range.start));
       });
   for (auto entity : entities.entities_with_components<TransitionLink, TimeRange>()) {
     auto& link = *entity.component<TransitionLink>();
     if (!link.from || !link.to || !link.from_root || !link.to_root ||
-        !link.from.has_component<ClipPresentationRange>() || !link.to.has_component<ClipPresentationRange>()) continue;
+        !link.from.has_component<EffectiveClipRange>() || !link.to.has_component<EffectiveClipRange>()) continue;
     const auto& range = *entity.component<TimeRange>();
     if (!Contains(range, at)) continue;
-    entity.assign<ActiveTransition>(Difference(at, range.start),
+    entity.assign<TransitionLocalTime>(Difference(at, range.start),
                                       Difference(range.end, range.start));
-    link.from_root.assign<TransitionGroupRoot>();
-    link.to_root.assign<TransitionGroupRoot>();
+    link.from_root.assign<TransitionSideRoot>();
+    link.to_root.assign<TransitionSideRoot>();
   }
 }
 

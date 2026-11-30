@@ -12,7 +12,7 @@
 namespace huxerui::avkit::detail {
 void InstallTimelineSystems(RenderScene& scene) {
   using enum SceneSystemPhase;
-  scene.RegisterSystemAt<ClipPresentationRangeSystem>(ResolveTiming);
+  scene.RegisterSystemAt<EffectiveClipRangeSystem>(ResolveTiming);
   scene.RegisterSystemAt<TimelineSystem>(SampleSources);
   scene.RegisterSystemAt<VideoPrerollSystem>(Preroll);
   scene.RegisterSystemAt<VideoSourceSystem>(SampleSources);

@@ -4,7 +4,7 @@
 
 namespace huxerui::avkit::detail {
 
-class ClipPresentationRangeSystem final : public entityx::System<ClipPresentationRangeSystem> {
+class EffectiveClipRangeSystem final : public entityx::System<EffectiveClipRangeSystem> {
 public:
   void update(entityx::EntityManager& entities, entityx::EventManager&, entityx::TimeDelta) override;
 };

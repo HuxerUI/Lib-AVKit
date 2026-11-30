@@ -10,7 +10,7 @@
 namespace huxerui::avkit::detail {
 
 void CameraLayoutSystem::update(entityx::EntityManager& entities, entityx::EventManager&, entityx::TimeDelta) {
-  const auto target = SceneRoot(entities).component<VideoFrameContext>()->target.size;
+  const auto target = SceneRoot(entities).component<SceneFrameContext>()->target.size;
   entities.each<CameraFrameGeometry, render::Texture>([&](entityx::Entity layer, const CameraFrameGeometry& input,
                                                              const render::Texture& image) {
     const auto source = image.Info().size;

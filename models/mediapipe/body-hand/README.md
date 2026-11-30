@@ -7,4 +7,4 @@ python3 models/mediapipe/body-hand/prepare.py /path/to/pnnx build/body-hand-mode
 (cd build/body-hand-models && shasum -a 256 -c SHA256SUMS)
 ```
 
-Use PNNX 20261020. The recipe verifies the original ONNX files, translates the required padding and pixel shuffle operators, and verifies the converted graph and weight hashes. The weight files are generated separately. Pass the resulting detector and landmark pairs to `CreateNcnnAnalysisProvider` as `RawAsset` values. The macOS preview can load the model directory directly. [PNNX 20261020](https://pypi.org/project/pnnx/20261020/)
+Use PNNX 20261020. The recipe verifies the original ONNX files, translates the required padding and pixel shuffle operators, and verifies the converted graph and weight hashes. The weight files are generated separately. Register the resulting graph and weight files with `ResourceInputs` and configure the four model roles `PersonDetector`, `BodyLandmarks`, `PalmDetector`, and `HandLandmarks`. [PNNX 20261020](https://pypi.org/project/pnnx/20261020/)

@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file
-/// @brief Backend-independent render plans, image leases, and submission.
+/// @brief Render plans, image leases, and GPU composition.
 ///
 /// Render plans own the inputs and normalized layout for one output. The renderer lowers the tree to GPU passes.
 
@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <utility>
 #include <variant>
@@ -21,16 +22,20 @@
 #include <huxerui/color.h>
 #include <huxerui/file.h>
 #include <huxerui/geometry.h>
+#include <huxerui/media_codec.h>
 
 namespace huxerui { class ExternalTexture; }
 
 namespace huxerui::avkit {
 
-class ResourceCatalog;
+class RenderScene;
+class ResourceInputs;
 struct MaskImage;
 struct PagLayerSample;
 
 namespace detail {
+class ResourceCatalog;
+struct CompositorAccess;
 class TextureBacking;
 struct TextureAccess;
 }
@@ -133,7 +138,7 @@ struct MaskTransitionSample {
 };
 
 /// @brief Frame-local foreground coverage and the background compositing settings.
-struct BackgroundMask {
+struct BackgroundReplacementSample {
   PixelInput mask; ///< R8Unorm coverage in either storage type.
   /// Maps draw-local coordinates to logical mask UVs.
   Affine2D draw_to_mask_uv;
@@ -243,13 +248,13 @@ struct CompositeNode final : RenderNode {
 struct BackgroundReplacementNode final : RenderNode {
   /// @param image ImageNode or TextureNode containing the foreground and its placement.
   /// @param mask Coverage in the foreground's draw coordinates and replacement color.
-  BackgroundReplacementNode(std::unique_ptr<const RenderNode> image, BackgroundMask mask)
+  BackgroundReplacementNode(std::unique_ptr<const RenderNode> image, BackgroundReplacementSample mask)
       : foreground(std::move(image)), coverage(std::move(mask)) {}
 
   RenderNodeKind Kind() const noexcept override { return RenderNodeKind::BackgroundReplacement; }
 
   std::unique_ptr<const RenderNode> foreground;
-  BackgroundMask coverage;
+  BackgroundReplacementSample coverage;
 };
 
 /// @brief Tests an image result against scene depth registered to the parent target.
@@ -310,8 +315,14 @@ struct RenderPlan {
   ImageInfo target;
   /// Full-canvas composite. Children can cover any portion of it.
   CompositeNode root;
-  /// Exact resource catalog snapshot used by the scene and retained through rendering.
-  std::shared_ptr<const ResourceCatalog> resources;
+  /// @brief Retains input resources for a directly authored plan that references PAG or masks.
+  /// @param resources Registered inputs needed by nodes in this plan.
+  void SetResources(const ResourceInputs& resources);
+
+private:
+  friend class avkit::RenderScene;
+  friend class Compositor;
+  std::shared_ptr<const avkit::detail::ResourceCatalog> resources_;
 };
 
 /// @brief Categories of render validation, resource, and submission failures.
@@ -353,7 +364,8 @@ public:
   virtual void Finish() noexcept = 0;
 
 private:
-  friend class TimelineRenderer;
+  friend class Compositor;
+  friend struct avkit::detail::CompositorAccess;
 
   Result<PreviewFrameCommit, RenderError> Prepare(RenderBackend& backend, const render::Texture& surface);
 
@@ -369,6 +381,64 @@ private:
 /// @param size Fixed physical dimensions of the composites to publish.
 /// @return Preview publisher, or a diagnostic when the platform or extent is unsupported.
 Result<std::unique_ptr<PreviewTexture>, RenderError> OpenPreviewTexture(PixelSize size);
+
+/// @brief Composites render plans on the retained bgfx backend. Link HuxerUI::AVKit.
+/// The backend and returned images belong to the owning render sequence.
+/// Keep the renderer alive while its output leases are used.
+class Compositor {
+public:
+  /// @brief Opens a compositor on the calling render sequence.
+  /// On native render workers, supply a stoppable token to wait for the active renderer to close.
+  /// Calls without a stoppable token and calls on Web report an occupied renderer immediately.
+  /// @param target Fixed output extent and attachment format.
+  /// @param stop Optional cancellation token for waiting on the active bgfx renderer.
+  /// @param platform Optional platform context handles.
+  /// @return The compositor, or an empty pointer if cancelled.
+  /// @throws std::logic_error If the renderer is occupied and the call cannot wait.
+  static std::unique_ptr<Compositor> Open(ImageInfo target, std::stop_token stop = {}, RenderPlatformHandles platform = {});
+
+  ~Compositor();
+
+  /// @brief Imports the current image of a platform texture on the GPU.
+  /// @param texture SDK texture with a completed publication.
+  /// @return Retained image in this renderer's graphics context.
+  /// @throws std::runtime_error If the published image cannot be imported.
+  Texture ImportTexture(const ExternalTexture& texture);
+
+  /// @brief Uploads retained CPU pixels on this renderer's sequence.
+  /// @param pixels Valid packed pixels and their row layout.
+  Texture UploadTexture(const ImagePixels& pixels);
+
+  /// @brief Uploads CPU inputs and composites the tree's images, textures, and evaluated PAG samples.
+  /// @param plan Evaluated render tree and its retained image sources. The target must match the renderer.
+  /// @return Composite leased after GPU completion.
+  /// @throws std::runtime_error If a required resource or a render result is unavailable.
+  Texture Draw(const RenderPlan& plan);
+
+  /// @brief Publishes this renderer's completed output immediately on the render sequence.
+  /// @param preview Open preview publisher matching the composite's extent.
+  /// @param output Completed RGB(A) image from this renderer.
+  /// @return Success after updating the preview texture or a render diagnostic.
+  Result<void, RenderError> PublishPreview(PreviewTexture& preview, const Texture& output);
+
+  /// @brief Packs an output lease for the negotiated encoder while preserving its timing.
+  /// Throws PlatformEncoderInputError when the encoder cannot import the platform output.
+  /// @param output Completed composite from this renderer.
+  /// @param config The open encoder's negotiated format and storage.
+  /// @param pts Exact presentation time on the output clock.
+  /// @param duration Optional positive display duration.
+  /// @return Retained picture ready for submission to the encoder.
+  media::VideoFrame EncoderFrame(const Texture& output, const media::VideoEncoderConfig& config,
+      media::MediaTimestamp pts, std::optional<media::MediaTimestamp> duration = {});
+
+private:
+  friend struct avkit::detail::CompositorAccess;
+
+  struct Impl;
+
+  explicit Compositor(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
 
 } // namespace render
 

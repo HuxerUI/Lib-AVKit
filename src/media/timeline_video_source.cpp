@@ -9,7 +9,6 @@
 #include <mutex>
 #include <thread>
 
-#include "ecs/scene_evaluation.h"
 #include "ecs/scene_events.h"
 #include "media/video_texture.h"
 #include "support/cancellation.h"
@@ -141,8 +140,16 @@ struct VideoPrerollJob {
 #endif
 
 struct VideoPlayback {
+  void ClearFrame() {
+    texture = {};
+    pixels.reset();
+  }
+
   VideoClipSource source;
   VideoCursor cursor;
+  render::Texture texture;
+  std::optional<render::ImagePixels> pixels;
+  Affine2D source_to_texture_uv;
   bool software_video{};
   bool current{};
 };
@@ -157,9 +164,8 @@ struct VideoPrerollSlot {
 } // namespace
 
 struct TimelineVideoSource::Impl {
-  Impl(const CodecProviders& codecs, CodecPolicy selection, const OnCodecFallback& fallback,
-       render::RenderBackend* backend)
-      : providers(codecs), policy(backend ? selection : CodecPolicy::SoftwareOnly), report(fallback), device(backend) {}
+  Impl(CodecPolicy selection, const OnCodecFallback& fallback, render::RenderBackend* backend)
+      : policy(backend ? selection : CodecPolicy::SoftwareOnly), report(fallback), device(backend) {}
 
   ~Impl() {
 #if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
@@ -168,7 +174,7 @@ struct TimelineVideoSource::Impl {
   }
 
   std::unique_ptr<MovieReader> Open(const MovieAsset& movie, MediaTimestamp at, bool software_video) {
-    return std::make_unique<MovieReader>(movie, providers, TrackKind::Video, at,
+    return std::make_unique<MovieReader>(movie, TrackKind::Video, at,
                                          software_video ? CodecPolicy::SoftwareOnly : policy, report);
   }
 
@@ -178,13 +184,15 @@ struct TimelineVideoSource::Impl {
       auto& clip = entry->second;
       if (!inserted) {
         const auto& previous = clip.source;
-        const bool changed = previous.movie != source.movie || previous.placement.source != source.placement.source;
-        const bool entry_changed = changed || previous.placement.timeline != source.placement.timeline ||
+        const bool changed = previous.movie != source.movie || previous.track != source.track ||
+                             previous.timing != source.timing;
+        const bool entry_changed = changed || previous.project_range != source.project_range ||
                                    previous.visibility.range.start != source.visibility.range.start;
         if (entry_changed) {
           if (auto slot = FindPreroll(&clip); slot != prerolls.end()) CancelPreroll(*slot);
         }
         if (changed) {
+          clip.ClearFrame();
           clip.cursor = {};
           clip.software_video = false;
           events.emit(VideoSourceInvalidatedEvent{source.clip, true});
@@ -208,6 +216,7 @@ struct TimelineVideoSource::Impl {
       if (slot.clip && !Before(at, PictureStart(*slot.clip))) CancelPreroll(slot);
     }
     for (auto& [entity, clip] : pictures) {
+      clip.ClearFrame();
       if (!NeedsPicture(clip, at) && (clip.cursor.reader || clip.cursor.reverse_window) &&
           FindPreroll(&clip) == prerolls.end()) {
         clip.cursor = {};
@@ -217,16 +226,15 @@ struct TimelineVideoSource::Impl {
   }
 
   const VideoFrame* Sample(entityx::Entity entity, MediaTimestamp source, PixelSize target, std::stop_token stop) {
-    const auto clip = pictures.find(entity);
-    if (clip == pictures.end()) return nullptr;
-    auto* picture = Picture(clip->second, source, stop);
+    const auto entry = pictures.find(entity);
+    if (entry == pictures.end()) return nullptr;
+    auto& clip = entry->second;
+    auto* picture = Picture(clip, source, stop);
     if (!picture) return nullptr;
     const VideoTextureOptions options{target.width, target.height};
-    const auto publish = [&](auto drawable, Affine2D uv) {
+    const auto set_uv = [&](Affine2D uv) {
       if (!IsFinite(uv)) throw std::invalid_argument("Invalid prepared video UV mapping");
-      const bool owns_drawable = !entity.has_component<render::Texture>() && !entity.has_component<render::ImagePixels>();
-      entity.assign<SampledVideo>(picture, uv, owns_drawable ? DrawableStorage(drawable) : nullptr);
-      if (owns_drawable) entity.assign<std::decay_t<decltype(drawable)>>(std::move(drawable));
+      clip.source_to_texture_uv = uv;
     };
     if (picture->Storage() == VideoStorage::Platform) {
       if (!device) throw std::runtime_error("The software decoder must deliver CPU-accessible video frames");
@@ -235,28 +243,30 @@ struct TimelineVideoSource::Impl {
         auto prepared = std::move(imported).Value();
         if (!prepared.texture || !prepared.texture.Info().size.width || !prepared.texture.Info().size.height)
           throw std::runtime_error("The imported video texture is empty");
-        publish(std::move(prepared.texture), prepared.source_to_texture_uv);
+        set_uv(prepared.source_to_texture_uv);
+        clip.texture = std::move(prepared.texture);
         return picture;
       }
       if (imported.Error().code != render::RenderErrorCode::Unsupported)
         throw std::runtime_error(imported.Error().message);
-      picture = RetryPicture(clip->second, *picture, PlatformVideoImportError(imported.Error().message), stop);
+      picture = RetryPicture(clip, *picture, PlatformVideoImportError(imported.Error().message), stop);
     }
     auto pixels = FitCpuVideoFrame(*picture, options);
     if (!pixels.Succeeded()) throw std::runtime_error(pixels.Error().message);
-    publish(std::move(pixels).Value(), FitVideoTexture(picture->format, options).SourceToTextureUv(options));
+    set_uv(FitVideoTexture(picture->format, options).SourceToTextureUv(options));
+    clip.pixels = std::move(pixels).Value();
     return picture;
   }
 
   MediaTimestamp PictureStart(const VideoPlayback& clip) const { return clip.source.visibility.range.start; }
 
   MediaTimestamp EntrySource(const VideoPlayback& clip) const {
-    return SourceTime(clip.source.placement, PictureStart(clip));
+    return SourceTime(clip.source.project_range, clip.source.timing, PictureStart(clip));
   }
 
   VideoFrame* CachedEntry(VideoPlayback& clip) const {
     const auto source = EntrySource(clip);
-    return clip.source.placement.source.reverse ? clip.cursor.CachedReverse(source) : clip.cursor.CachedForward(source);
+    return clip.source.timing.reverse ? clip.cursor.CachedReverse(source) : clip.cursor.CachedForward(source);
   }
 
   bool NeedsPicture(const VideoPlayback& clip, MediaTimestamp at) const {
@@ -264,7 +274,7 @@ struct TimelineVideoSource::Impl {
   }
 
   VideoFrame* Picture(VideoPlayback& clip, MediaTimestamp source, std::stop_token stop) {
-    if (clip.source.placement.source.reverse) return ReversePicture(clip, source, stop);
+    if (clip.source.timing.reverse) return ReversePicture(clip, source, stop);
     auto& cursor = clip.cursor;
     if (auto* cached = cursor.CachedForward(source)) return cached;
     if (!cursor.reader || (cursor.last && Before(source, *cursor.last))) {
@@ -283,7 +293,7 @@ struct TimelineVideoSource::Impl {
     VideoCursor cursor;
     const auto earliest = Difference(source, {1, 4});
     auto begin = std::max(trim, earliest, Before);
-    cursor.reader = std::make_unique<MovieReader>(movie, providers, TrackKind::Video, begin, video_policy, on_fallback);
+    cursor.reader = std::make_unique<MovieReader>(movie, TrackKind::Video, begin, video_policy, on_fallback);
     bool evicted = false;
     while (auto picture = cursor.reader->ReadVideoInternal(stop, trim)) {
       if (!Before(picture->pts, source)) break;
@@ -303,7 +313,7 @@ struct TimelineVideoSource::Impl {
     auto& cursor = clip.cursor;
     if (!cursor.CoversReverse(source)) {
       cursor = {};
-      cursor = ReadReverseWindow(*clip.source.movie, clip.source.placement.source.range.start, source,
+      cursor = ReadReverseWindow(*clip.source.movie, clip.source.timing.trim.start, source,
                                  clip.software_video ? CodecPolicy::SoftwareOnly : policy, report, stop);
     }
     return cursor.CachedReverse(source);
@@ -356,7 +366,7 @@ struct TimelineVideoSource::Impl {
         cursor.reader.reset();
         if (!cursor.CachedReverse(job.source)) return;
       } else {
-        cursor.reader = std::make_unique<MovieReader>(*job.movie, providers, TrackKind::Video, job.source,
+        cursor.reader = std::make_unique<MovieReader>(*job.movie, TrackKind::Video, job.source,
                                                        job.policy, collect_fallback);
         if (!cursor.reader->AllowsVideoSequenceHandoff()) return;
         cursor.forward.emplace();
@@ -392,7 +402,6 @@ struct TimelineVideoSource::Impl {
     auto& clip = *slot.clip;
 #if defined(__EMSCRIPTEN__)
     // Browser video frame handles belong to the JavaScript worker that produced them.
-    if (!providers.software) return;
     const auto video_policy = CodecPolicy::SoftwareOnly;
 #else
     const auto video_policy = clip.software_video ? CodecPolicy::SoftwareOnly : policy;
@@ -401,8 +410,8 @@ struct TimelineVideoSource::Impl {
     slot.clip = &clip;
     auto& worker = preroll_workers[&slot - prerolls.data()];
     if (!worker.joinable()) worker = std::jthread([this](auto token) { RunPreroll(token); });
-    slot.job = std::make_shared<VideoPrerollJob>(VideoPrerollJob{clip.source.movie, clip.source.placement.source.range.start,
-        EntrySource(clip), PictureStart(clip), video_policy, clip.source.placement.source.reverse, stop});
+    slot.job = std::make_shared<VideoPrerollJob>(VideoPrerollJob{clip.source.movie, clip.source.timing.trim.start,
+        EntrySource(clip), PictureStart(clip), video_policy, clip.source.timing.reverse, stop});
     {
       std::lock_guard lock(preroll_mutex);
       const auto position = std::ranges::upper_bound(queued_preroll, slot.job->entry, Before,
@@ -436,9 +445,9 @@ struct TimelineVideoSource::Impl {
                            std::stop_token stop) {
     auto& cursor = clip.cursor;
     auto replacement = cursor.reader ? cursor.reader->RetryVideoFrame(rejected, error, stop)
-        : MovieReader::RetryDetachedVideoFrame(*clip.source.movie, providers, rejected, error, report, stop);
+        : MovieReader::RetryDetachedVideoFrame(*clip.source.movie, rejected, error, report, stop);
     clip.software_video = true;
-    if (clip.source.placement.source.reverse) {
+    if (clip.source.timing.reverse) {
       cursor.reverse = {};
       cursor.reverse_window = TimeRange{replacement.pts, Add(replacement.pts, *replacement.duration)};
       cursor.reverse.Append(std::move(replacement));
@@ -489,12 +498,12 @@ struct TimelineVideoSource::Impl {
     return SourceTracking::Input{
       [this, &clip, stop](const auto& target, const auto& window) { return AnalysisImages(clip, target, window, stop); },
       [this, &clip, &image, stop]() -> std::optional<VideoFrame> {
-        const auto first = clip.source.placement.source.range.start;
+        const auto first = clip.source.timing.trim.start;
         if (Contains({image.pts, Add(image.pts, *image.duration)}, first)) return std::nullopt;
         return Open(*clip.source.movie, first, clip.software_video)->ReadVideo(stop);
       },
       [this, &clip] {
-        const auto trim = clip.source.placement.source.range;
+        const auto trim = clip.source.timing.trim;
         auto reader = std::shared_ptr<MovieReader>(Open(*clip.source.movie, trim.start, clip.software_video));
         return [reader = std::move(reader), end = trim.end](std::stop_token token) mutable -> std::optional<VideoFrame> {
           if (!reader) return std::nullopt;
@@ -510,11 +519,12 @@ struct TimelineVideoSource::Impl {
     for (auto& slot : prerolls) CancelPreroll(slot);
     for (std::size_t i = 0; i < entries.size(); ++i) prerolls[i].clip = &pictures.at(entries[i]);
     for (auto& [entity, clip] : pictures) {
+      clip.ClearFrame();
       if (FindPreroll(&clip) != prerolls.end()) {
         if (clip.cursor.HasReverseCpuFrame(EntrySource(clip))) clip.cursor.reader.reset();
       } else if (seek && NeedsPicture(clip, *seek)) {
-        const auto source = SourceTime(clip.source.placement, *seek);
-        const auto reuse = clip.source.placement.source.reverse ? clip.cursor.HasReverseCpuFrame(source)
+        const auto source = SourceTime(clip.source.project_range, clip.source.timing, *seek);
+        const auto reuse = clip.source.timing.reverse ? clip.cursor.HasReverseCpuFrame(source)
                                                                : clip.cursor.CanSeekForward(source);
         if (!reuse) clip.cursor = {};
       } else {
@@ -524,7 +534,6 @@ struct TimelineVideoSource::Impl {
     }
   }
 
-  const CodecProviders& providers;
   CodecPolicy policy;
   const OnCodecFallback& report;
   render::RenderBackend* device;
@@ -538,9 +547,9 @@ struct TimelineVideoSource::Impl {
 #endif
 };
 
-TimelineVideoSource::TimelineVideoSource(const CodecProviders& providers, CodecPolicy policy,
+TimelineVideoSource::TimelineVideoSource(CodecPolicy policy,
                                          const OnCodecFallback& report, render::RenderBackend* device)
-    : impl_(std::make_unique<Impl>(providers, policy, report, device)) {}
+    : impl_(std::make_unique<Impl>(policy, report, device)) {}
 
 TimelineVideoSource::~TimelineVideoSource() = default;
 
@@ -560,6 +569,22 @@ void TimelineVideoSource::PrepareFrame(MediaTimestamp at, entityx::EventManager&
 const VideoFrame* TimelineVideoSource::Sample(entityx::Entity clip, MediaTimestamp source,
                                               PixelSize target, std::stop_token stop) {
   return impl_->Sample(clip, source, target, stop);
+}
+
+Affine2D TimelineVideoSource::SourceToTextureUv(entityx::Entity clip) const {
+  return impl_->pictures.at(clip).source_to_texture_uv;
+}
+
+const render::Texture* TimelineVideoSource::FrameTexture(entityx::Entity clip) const {
+  const auto entry = impl_->pictures.find(clip);
+  if (entry == impl_->pictures.end() || !entry->second.texture) return nullptr;
+  return &entry->second.texture;
+}
+
+const render::ImagePixels* TimelineVideoSource::FramePixels(entityx::Entity clip) const {
+  const auto entry = impl_->pictures.find(clip);
+  if (entry == impl_->pictures.end() || !entry->second.pixels) return nullptr;
+  return &*entry->second.pixels;
 }
 
 std::optional<SourceTracking::Input> TimelineVideoSource::TrackingInput(entityx::Entity clip, const VideoFrame& image,

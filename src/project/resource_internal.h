@@ -1,6 +1,6 @@
 #pragma once
 
-#include <huxerui/avkit/resource_catalog.h>
+#include "project/resource_catalog.h"
 
 #include <span>
 #include <string_view>
@@ -15,6 +15,6 @@ Bytes ReadResourceBytes(const ResourceCatalog& catalog, const ResourceRef& refer
 
 int PagEditableIndex(std::span<const PagEditableSlot> slots, std::string_view name);
 
-PagEditableIndices ResolvePagIndices(const PagAsset& asset, const PagReplacements& replacements);
+PagEditableIndices ResolvePagIndices(const PagMetadata& metadata, const PagReplacements& replacements);
 
 } // namespace huxerui::avkit::detail

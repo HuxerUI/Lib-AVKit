@@ -1,7 +1,7 @@
 #include "transition_system.h"
 
 #include "ecs/scene_evaluation.h"
-#include "ecs/system/resource_system.h"
+#include "ecs/decoded_image_cache.h"
 
 #include <huxerui/avkit/component.h>
 
@@ -33,27 +33,27 @@ float FeatherAt(const MaskTransition& spec, MediaTimestamp offset) {
 
 void TransitionSystem::update(entityx::EntityManager& entities, entityx::EventManager&, entityx::TimeDelta) {
   auto root = SceneRoot(entities);
-  auto& resources = *root.component<ImageResources>();
+  auto& resources = *root.component<DecodedImageCache>();
   const auto& catalog = SceneCatalog(root);
   ClearComponents<render::MaskTransitionSample, render::PagTransitionSample>(entities);
   const auto has_picture = [](entityx::Entity clip) {
-    return clip.has_component<SampledVideo>() ||
-           (clip.has_component<ClipSampleTime>() && clip.has_component<ProjectImageSource>());
+    return clip.has_component<VideoFrameRef>() ||
+           (clip.has_component<ClipLocalTime>() && clip.has_component<StillImageSource>());
   };
-  for (auto entity : entities.entities_with_components<ActiveTransition, TransitionLink, InstanceId>()) {
-    const auto& active = *entity.component<ActiveTransition>();
+  for (auto entity : entities.entities_with_components<TransitionLocalTime, TransitionLink, InstanceId>()) {
+    const auto& active = *entity.component<TransitionLocalTime>();
     auto& link = *entity.component<TransitionLink>();
     if (!link.from || !link.to || !link.from_root || !link.to_root) {
-      if (link.from_root && link.from_root.has_component<TransitionGroupRoot>()) link.from_root.remove<TransitionGroupRoot>();
-      if (link.to_root && link.to_root.has_component<TransitionGroupRoot>()) link.to_root.remove<TransitionGroupRoot>();
+      if (link.from_root && link.from_root.has_component<TransitionSideRoot>()) link.from_root.remove<TransitionSideRoot>();
+      if (link.to_root && link.to_root.has_component<TransitionSideRoot>()) link.to_root.remove<TransitionSideRoot>();
       continue;
     }
-    entity.component<LayerStyle>()->order = link.from.component<const LayerStyle>()->order;
+    entity.component<LayerCompositing>()->order = link.from.component<const LayerCompositing>()->order;
     if (!has_picture(link.from) || !has_picture(link.to))
       throw std::runtime_error("Transition requires both source pictures");
-    if (const auto pag = entity.component<PagTransitionSource>()) {
-      const auto& asset = catalog.Get<PagAsset>(pag->resource);
-      if (!asset.transition_slots) throw std::invalid_argument("A PAG transition needs two named image slots");
+    if (const auto pag = entity.component<PagTransition>()) {
+      const auto& metadata = catalog.Get<PagMetadata>(pag->resource);
+      if (!metadata.transition_slots) throw std::invalid_argument("A PAG transition needs two named image slots");
       entity.assign<render::PagTransitionSample>(pag->resource, *entity.component<InstanceId>(),
                                                  active.elapsed, active.duration);
       continue;

@@ -41,11 +41,12 @@ huxerui::File WorkbenchOutput(const huxerui::File& base, std::string_view direct
 
 std::vector<huxerui::File> RecentWorkbenchProjects(const huxerui::File& data);
 
-WorkbenchDocument EmptyWorkbenchProject();
+WorkbenchDocument EmptyWorkbenchProject(const huxerui::avkit::ResourceInputs& resources);
 
-WorkbenchDocument CreateWorkbenchProject(std::vector<huxerui::avkit::AssetSource> assets);
+WorkbenchDocument CreateWorkbenchProject(std::vector<huxerui::avkit::AssetSource> assets,
+                                         const huxerui::avkit::ResourceInputs& resources);
 
-WorkbenchDocument OpenWorkbenchProject(const huxerui::File& file);
+WorkbenchDocument OpenWorkbenchProject(const huxerui::File& file, const huxerui::avkit::ResourceInputs& resources);
 
 std::vector<WorkbenchCaption> ReadWorkbenchCaptions(const huxerui::File& file);
 
@@ -62,7 +63,7 @@ huxerui::Rect FitWorkbenchInset(huxerui::Rect bounds, huxerui::avkit::PixelSize 
                                 std::optional<huxerui::avkit::PixelSize> source);
 
 
-WorkbenchDocument MakeWorkbenchTemplate(const huxerui::avkit::ResourceCatalog& resources,
+WorkbenchDocument MakeWorkbenchTemplate(const huxerui::avkit::ResourceInputs& resources,
                                         const huxerui::avkit::ResourceRef& reference, std::string title,
                                         std::vector<huxerui::avkit::AssetSource> assets);
 

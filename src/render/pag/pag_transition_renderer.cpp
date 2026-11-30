@@ -1,4 +1,4 @@
-#include "pag_transition.h"
+#include "pag_transition_renderer.h"
 
 #include "pag_asset.h"
 #include "pag_frame_renderer.h"
@@ -26,7 +26,7 @@ void ValidateInput(const Texture& texture, PixelSize size) {
 
 } // namespace
 
-struct PagTransition::Impl {
+struct PagTransitionRenderer::Impl {
   Impl(const ResourceCatalog& catalog, const ResourceRef& resource, PixelSize size,
        int outgoing, int incoming, RenderBackend& backend)
       : backend(backend), size(size), outgoing_index(outgoing), incoming_index(incoming) {
@@ -75,19 +75,19 @@ struct PagTransition::Impl {
   pag::PAGPlayer player;
 };
 
-PagTransition::PagTransition(const ResourceRef& source, const ResourceCatalog& resources, PixelSize size,
-                             RenderBackend& backend) {
-  const auto& asset = resources.Get<PagAsset>(source);
-  if (!asset.transition_slots) throw std::invalid_argument("A PAG transition needs two named image slots");
-  const auto& [outgoing, incoming] = *asset.transition_slots;
-  impl_ = std::make_unique<Impl>(resources, source, size, detail::PagEditableIndex(asset.image_slots, outgoing),
-                                detail::PagEditableIndex(asset.image_slots, incoming), backend);
+PagTransitionRenderer::PagTransitionRenderer(const ResourceRef& source, const ResourceCatalog& resources, PixelSize size,
+                                             RenderBackend& backend) {
+  const auto& metadata = resources.Get<PagMetadata>(source);
+  if (!metadata.transition_slots) throw std::invalid_argument("A PAG transition needs two named image slots");
+  const auto& [outgoing, incoming] = *metadata.transition_slots;
+  impl_ = std::make_unique<Impl>(resources, source, size, detail::PagEditableIndex(metadata.image_slots, outgoing),
+                                detail::PagEditableIndex(metadata.image_slots, incoming), backend);
 }
 
-PagTransition::~PagTransition() = default;
+PagTransitionRenderer::~PagTransitionRenderer() = default;
 
-Texture PagTransition::Sample(media::MediaTimestamp offset, media::MediaTimestamp duration,
-                              const Texture& outgoing, const Texture& incoming) {
+Texture PagTransitionRenderer::Sample(media::MediaTimestamp offset, media::MediaTimestamp duration,
+                                      const Texture& outgoing, const Texture& incoming) {
   auto& state = *impl_;
   const auto index = detail::UniformFrameIndex(offset, duration, state.frames);
   ValidateInput(outgoing, state.size);

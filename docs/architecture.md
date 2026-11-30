@@ -8,26 +8,26 @@ The Lib-AVKit design separates a headless C++ production engine, embeddable Huxe
 
 The workbench applies live visual effects through Lib-Camera's frame processor and live voice effects through Lib-AudioCapture's PCM processor. Camera synchronizes those outputs and records them to MP4. The current composed preview can also be saved as a JPEG.
 
-`TimelinePreviewSession` owns playback, seek, frame sampling and renderer lifetime. Register the presentation callback when creating the session. Use `ApplyProject` to install a revision, `Seek` to move the playhead without changing the requested play state, and `Play` and `Pause` to control transport. `SetTransform` and `SetTransformDelta` change the layout of a paused frame using its retained media sample. The session combines pending commands and cancels superseded presentations. Each presentation carries the project revision, frame sequence, PTS, and the request ID of any applied temporary transform. Use `PreviewFrame::FindLayout` to query a target or `PreviewFrame::HitTest` to find the topmost editable target at a canvas position. Where the platform supports deferred publication, the host commits the prepared texture and uses its matching layout on the UI sequence. An in-playback seek resets the PCM epoch and reuses valid prepared decode windows.
+`TimelinePreviewSession` owns playback, seek, frame sampling and renderer lifetime. Supply the initial project, physical preview size, and frame callback when creating the session. Use `ApplyProject` to install a later revision, `Seek` to move the playhead without changing the requested play state, and `Play` and `Pause` to control transport. `SetTransform` and `SetTransformDelta` change the layout of a paused frame using its retained media sample. The session combines pending commands and cancels superseded presentations. Each presentation carries the project revision, frame sequence, PTS, and the request ID of any applied temporary transform. Use `PreviewFrame::FindLayout` to query a target or `PreviewFrame::HitTest` to find the topmost editable target at a canvas position. Call `PreviewFrame::Commit()` on the presentation sequence. A successful commit publishes the frame and lets the host present its matching layout in the same UI update. A stale or previously committed frame returns false. An in-playback seek resets the PCM epoch and reuses valid prepared decode windows.
 
-`ExportProject` uses the selected project revision, resource catalog and scene module throughout sampling and encoder retry. It can suspend the supplied preview session while it owns the renderer and resume that session afterward. `ProbeVideoExport` checks the same platform and software encoder candidates that the MP4 writer negotiates. The low-level `RenderScene`, `TimelineSession` and `TimelineRenderer` are independently callable.
+`ExportProject` uses the selected project revision, resource catalog and scene module throughout sampling and encoder retry. AVKit selects Lib-Media and FFmpeg for managed preview and export according to `CodecPolicy`. Export can suspend the supplied preview session while it owns the renderer and resume that session afterward. `ProbeVideoExport` checks the same platform and software encoder candidates that the MP4 writer negotiates. The low-level `RenderScene`, `TimelineSampler` and `Compositor` are independently callable.
 
 A still-image asset retains its file and oriented dimensions. The clip owns its presentation interval. Insertion defaults to three seconds, accepts a per-clip duration, and supports later trims. The v1 project document stores the still-image flag and the same clip interval used by playback and export.
 
-A template recipe can be registered in `ResourceCatalog`. `OpenEditTemplate` exposes its user input slots. `CreateTemplateProject` imports bound user assets and local pack media, resolves a named clip's transitions and effect references, and returns an editable project. Templates preview and export through the same entry points as manually authored projects.
+A template recipe can be registered through `ResourceInputs`. `OpenEditTemplate` exposes its user input slots. `CreateTemplateProject` imports bound user assets and local pack media, resolves a named clip's transitions and effect references, and returns an editable project. Templates preview and export through the same entry points as manually authored projects.
 
 
 ## Modules and dependencies
 
-| Target | Responsibilities |
+Link `HuxerUI::AVKit` for the full library. Its APIs can be called independently, and a project or scene evaluation can run without opening a decoder or creating a GPU device.
+
+| Module | Responsibilities |
 | --- | --- |
-| `AVKit::Core` | Assets and resource packs, edit transactions, project snapshots, template assembly, ECS evaluation, media scheduling, audio processing, and production jobs. Standalone hosts can submit frames, sample at specific times, and export. |
-| `AVKit::Bgfx` | Executes Core render plans and owns GPU programs, textures, attachments, synchronization, and submission queues. |
-| `AVKit::Media` | C++ file media module. Defines the codec provider API, adapts Lib-Media, and coordinates import, decoded reads, seek, and MP4 export. |
-| `AVKit::FFmpeg` | Software codec adapter. Each distribution platform declares the full configurations for which it supports fallback. |
-| `AVKit::NCNN` | CPU tracking and portrait segmentation using versioned model resources. |
-| `AVKit::Render` | Composites sampled timeline frames and bound live render plans using bgfx and PAG. |
-| `HuxerUI::AVKit` | HuxerUI application hook and the combined library targets. The preview application adds capture, media playback, the editor, and template selection. |
+| Project and ECS | Resource packs, edit transactions, project snapshots, template assembly, scene evaluation, and render tree compilation. |
+| Timeline and codecs | File import, time mapping, decode cursors, audio processing, MP4 output, and codec negotiation through Lib-Media and FFmpeg. |
+| Rendering | Executes render plans with bgfx and PAG and owns GPU programs, textures, attachments, and synchronization. |
+| Analysis | CPU tracking and portrait segmentation with the ncnn provider and versioned model resources. |
+| Capture | Adapts camera frames and microphone PCM to scene evaluation and voice effects. The preview application supplies permissions and the workbench UI. |
 
 Core reuses the HuxerUI SDK's `File`, `FileReference`, `RawAsset`, `ImageAsset`, `Result`, and stream types. Media interfaces use Lib-Media's `MediaTimestamp`, `VideoFrame`, `AudioFrame`, `EncodedPacket`, and container types. The UI uses `Task` for device integration and asynchronous I/O, and `ExternalTexture` to publish composited frames. `Rect` describes layout, and `PixelSize` represents dimensions in whole physical pixels. The main application headers are separate from EntityX extensions and the PAG and bgfx implementations. [Lib-Media shared formats](../../Lib-Media/include/huxerui/media_format.h) · [Camera API](../../Lib-Camera/include/huxerui/camera.h) · [AudioCapture API](../../Lib-AudioCapture/include/huxerui/audiocapture.h)
 
@@ -36,7 +36,7 @@ Core reuses the HuxerUI SDK's `File`, `FileReference`, `RawAsset`, `ImageAsset`,
 ### Capture, voice effects, and recording
 
 1. **Start capture.** Use `camera::UseCamera` and `audio::UseAudioCapture` in a HuxerUI composition. The host requests device permissions and registers the visual and PCM processors in the respective options.
-2. **Apply effects.** Register scene assets in a `ResourceCatalog` and evaluate the AVKit scene for each incoming camera frame. Process the microphone block in the PCM callback. The workbench keeps the current sticker and voice settings in the processor instances.
+2. **Apply effects.** Register scene assets with `ResourceInputs` and pass the inputs to `CaptureEffects`. Its processors evaluate each camera frame and process each microphone block. Update the sticker and voice settings through the same capture handle.
 3. **Record.** Call `CameraSession::RecordVideoAsync` with the destination and microphone session once the PCM format is available. The Camera session uses the processed frames for preview and recording.
 4. **Stop and import.** Use `PauseRecording`, `ResumeRecording`, and `StopRecording` on the Camera session. Await the original recording task before importing the MP4 into an edit.
 
@@ -53,9 +53,11 @@ The workbench saves a snapshot of the latest composed preview as a JPEG. Camera 
 
 `ResourceRef{key}` identifies one resource in the active catalog. Give pack entries unique keys at registration. Project imports allocate keys under `project/media/` or retain a registered pack-media key. The immutable media record stores the local path and source track metadata. Every clip that uses the media stores the same resource key and its own clip ID, source track, trim, and placement. `InstanceId` identifies an editable overlay or effect instance.
 
-Register a local `File` or bundled `RawAsset` in `ResourceCatalog` under a unique key. Inspected project media stores its source file and track metadata together. A PAG registration stores the readable payload and editable `PagAsset` metadata under the same key. The catalog retains `MaskSequenceData` and `EditTemplateRecipe` records. `OpenRead` opens an independent stream, and `FindLocalFile` supplies paths to native loaders. For extracted packs, registration validates that the relative file path stays inside the pack and rejects duplicate keys across resource types. [Resource catalog API](../include/huxerui/avkit/resource_catalog.h)
+Use `ResourceInputs::RegisterResource` to register a local `File`, bundled `RawAsset`, PAG composition and its editable slots, mask sequence, or template recipe. Extracted pack paths must resolve inside the supplied directory. Keys are unique across resource types. Use `ProjectEdit::Import(file, kind)` for user media or supply already inspected metadata when the editor needs it before the transaction. [Resource input API](../include/huxerui/avkit/resources.h) · [Project API](../include/huxerui/avkit/project.h)
 
-A project snapshot owns its immutable media catalog. Opening a timeline merges that catalog with the supplied packaged resources once for the snapshot. The scene root owns a `ResourceCatalog` value with the same immutable resource records. Built-in and application systems use `SceneCatalog(root)` to resolve media, still images, PAG, and masks. Render plans retain the corresponding catalog snapshot through drawing. Relinking locates the original local media at a new path and publishes a new record under the existing key. Undo and redo restore the corresponding catalog snapshots. Media caches retain the exact immutable record and the relevant track and sampling options. Camera, decode, analysis, and compositor outputs remain frame data with their own texture leases. [Resource catalog API](../include/huxerui/avkit/resource_catalog.h)
+Supply the input set when creating or opening a project, assembling a template, or creating a standalone scene or capture processor. A project edit can add new resource registrations in the same transaction as the clip or effect that uses them. AVKit shares the immutable catalog snapshot between the scene root and its render plans. Preview and export use the selected project revision. A directly authored render plan can retain its inputs through `SetResources`.
+
+Project v1 stores imported media and local resource paths, including local model files, along with PAG slot metadata, mask sequences, and model declarations. Supply bundled assets and template recipes by their original keys on reopen. Media relinking changes the stored path under the existing key and invalidates caches keyed by the old media record. Undo and redo restore the corresponding snapshots. Camera, decode, analysis, and compositor outputs remain frame data with their own texture leases.
 
 ### Shared declarations
 
@@ -160,20 +162,12 @@ struct TrackingAnchor {
     std::string point;
     std::optional<std::string> axis_point;
 };
-struct OverlaySpec {
-    ResourceRef resource;
-    std::optional<TimeRange> range;
-    LayerLayout layout;
-    std::vector<Keyframe<LayerLayout>> layout_keys;
-    std::optional<TrackingAnchor> anchor;
-};
-struct OverlayInstance { InstanceId id; OverlaySpec value; std::optional<std::string> template_node; };
 struct VisualState {
     std::optional<ResourceRef> scene_template;
     LayerLayout layout;
     std::vector<Keyframe<LayerLayout>> layout_keys;
     std::vector<EffectInstance> effects;
-    std::vector<OverlayInstance> overlays;
+    Overlays overlays;
 };
 struct AudioState {
     double gain_db{};
@@ -204,8 +198,9 @@ public:
     void SetTemplate(std::optional<ResourceRef> scene);
     void SetLayout(LayerLayout layout, std::vector<Keyframe<LayerLayout>> keys = {});
     EffectChainEdit& Effects();
-    InstanceId AddOverlay(OverlaySpec overlay);
-    void SetOverlay(InstanceId id, OverlaySpec overlay);
+    InstanceId AddOverlay(ImageOverlayInstance overlay);
+    InstanceId AddOverlay(PagOverlayInstance overlay);
+    void SetOverlayParams(InstanceId id, OverlayParams params);
     void RemoveOverlay(InstanceId id);
 };
 class AudioEdit {
@@ -275,7 +270,6 @@ public:
     std::uint64_t Revision() const;
     PixelSize canvas_size;
     TimeRange Range() const;
-    std::shared_ptr<const ResourceCatalog> resources;
     std::span<const TimelineTrack> Tracks() const;
     std::span<const TransitionInstance> Transitions() const;
     std::span<const TrackDucking> DuckingRules() const;
@@ -385,7 +379,7 @@ Pack both static and animated masks as `ResourceKind::Mask`. Effects and transit
 
 Applying a template validates mask versions, resource kinds, channels, and timing. The timeline binds the sampled pack mask by resource reference and frame index. The renderer caches the retained data image using that identity. A template can also declare a portrait segmentation dependency. Core retrieves that analysis mask by source frame. A circular window effect can multiply a circular mask resource by portrait coverage. Both inputs use the same sampler binding mechanism. [Data textures](#data-textures)
 
-`TemplateClip::background` and `TimelineClip::background` store a `BackgroundReplacementSpec`. Project projection attaches a `BackgroundReplacement` component containing the fill color and exactly one source component to the same clip entity. Use `PortraitMask`, `StaticMask`, or `AnimatedMask` to select the source in the spec. The coverage system validates that each background effect has one source and publishes a frame-local `BackgroundMask` with its sampling and blend mode. A static mask's `MaskImage` selects grayscale or alpha coverage from the referenced PNG. Color and coverage use the same oriented source coordinates under `SourceCrop` and mirroring. Static and animated replacements use source-over blending. The portrait path uses the clip's blend mode. `ProjectEdit::SetBackgroundMaskResource` changes a packaged source reference while preserving the other mask settings. [Project API](../include/huxerui/avkit/project.h)
+`TemplateClip::background` and `TimelineClip::background` store a `BackgroundReplacementSpec`. Project projection attaches a `BackgroundReplacement` component containing the fill color and exactly one source component to the same clip entity. Use `PortraitSegmentation`, `StaticMask`, or `AnimatedMask` to select the source in the spec. The coverage system validates that each background effect has one source and publishes a frame-local `BackgroundReplacementSample` with its sampling and blend mode. A static mask's `MaskImage` selects grayscale or alpha coverage from the referenced PNG. Color and coverage use the same oriented source coordinates under `SourceCrop` and mirroring. Static and animated replacements use source-over blending. The portrait path uses the clip's blend mode. `ProjectEdit::SetBackgroundMaskResource` changes a packaged source reference while preserving the other mask settings. [Project API](../include/huxerui/avkit/project.h)
 
 `TimelineFrame::data_inputs` includes unique static resource references for the requested frame. The compositor supplies analysis masks, depth maps, static masks, clip animations, and transition masks in slot order. The example registers 8-bit grayscale PNGs for its masks. Each renderer validates the mask format and caches the decoded R8Unorm image by catalog key. Preview and export use matching references and UV mappings. [Timeline API](../include/huxerui/avkit/timeline.h)
 
@@ -393,20 +387,22 @@ Assign an `AnimatedMask` to `BackgroundReplacementSpec::mask` to select a mask s
 
 ## Thumbnails and waveforms
 
-Core resolves assets and tracks from the project snapshot and samples in source-track presentation time. The timeline maps visible intervals to source time using each clip's trim, speed, and direction, then draws the results over the corresponding project intervals. Playback has its own `TimelineSession`. Asset jobs use separate cursors and share codec resources through a bounded background queue. Playback has priority over background sampling.
+Core resolves assets and tracks from the project snapshot and samples in source-track presentation time. The timeline maps visible intervals to source time using each clip's trim, speed, and direction, then draws the results over the corresponding project intervals. Playback has its own `TimelineSampler`. Asset jobs use separate cursors and share codec resources through a bounded background queue. Playback has priority over background sampling.
 
 ```cpp
 namespace huxerui::avkit {
 
 struct ThumbnailRequest {
     ResourceRef asset;
-    std::optional<std::uint32_t> track;
+    std::uint32_t track;
     std::vector<media::MediaTimestamp> source_times;
     PixelSize size;
 };
+using ThumbnailImage = std::variant<Bitmap, std::shared_ptr<ExternalTexture>>;
 struct Thumbnail {
     media::MediaTimestamp pts;
-    ImageAsset image;
+    ThumbnailImage image;
+    PixelSize size;
 };
 using ThumbnailStrip = std::vector<std::optional<Thumbnail>>;
 
@@ -426,7 +422,7 @@ struct Waveform {
 }
 ```
 
-Specify a source track for video and sampleable animations. The decoder can group nearby requests and return an orientation-normalized `ImageAsset` and its actual presentation PTS for each item. Results follow request order. Empty presentation intervals in the container yield empty entries. Validate requests outside the presentation range before scheduling. For a still image, omit the track and request one thumbnail at time zero.
+Specify the imported visual track. The sampler can group nearby video requests and return an oriented `Bitmap` or `ExternalTexture` with the frame's actual presentation PTS. Results follow request order. Empty presentation intervals in the container yield empty entries. A still image uses the same resized bitmap for each requested position. [Asset sampling API](../include/huxerui/avkit/asset_sampling.h)
 
 Waveform buckets align to the start of the source track's presentation interval. Return complete buckets covering the requested range and clip the drawing to the clip interval. Take the minimum and maximum PCM value per channel in each bucket. `peaks` interleaves channels within each bucket. Empty presentation intervals count as silence. When zooming out, merge adjacent buckets at compatible resolutions to preserve peaks.
 
@@ -490,10 +486,7 @@ public:
     virtual WorkProgress Progress() const = 0;
 };
 
-class TimelineSession;
-class CodecProvider;
 namespace render { class RenderBackend; }
-namespace analysis { class AnalysisProvider; }
 
 class Engine {
 public:
@@ -503,8 +496,6 @@ public:
     AvKitResult<std::shared_ptr<Project>> OpenProject(ProjectSource source);
     AvKitResult<void> SaveProject(std::shared_ptr<const ProjectSnapshot> project, ProjectSource target);
     AvKitResult<ResourceRef> Import(Project& project, ImportSource source, ImportMode mode);
-    AvKitResult<std::shared_ptr<TimelineSession>> OpenTimeline(
-        std::shared_ptr<const ProjectSnapshot> project, std::function<void()> wakeup = {});
     AvKitResult<std::shared_ptr<ResultJob<ThumbnailStrip>>> StartThumbnails(
         std::shared_ptr<const ProjectSnapshot> project, ThumbnailRequest request,
         std::function<void()> wakeup = {});
@@ -516,8 +507,7 @@ public:
                                                      std::function<void()> wakeup = {});
 };
 AvKitResult<std::shared_ptr<Engine>> CreateEngine(
-    std::shared_ptr<render::RenderBackend> renderer, std::vector<std::shared_ptr<CodecProvider>> codecs = {},
-    std::vector<std::shared_ptr<analysis::AnalysisProvider>> analysis_providers = {});
+    std::shared_ptr<render::RenderBackend> renderer);
 
 }
 ```
@@ -587,25 +577,33 @@ The muxer gets track descriptions and parameter sets from encoder format events.
 
 The project snapshot owns its media catalog, `TimelineTrack` entries, and `TimelineClip` entries. Clips carry stable IDs, authored ranges, resource keys, and edit parameters. The timeline projects each new revision into an EntityX scene. The workbench frame processor uses the same overlay projection as the editor. Components can be ordinary C++ structs, including types defined by an application. The entity manager and its entities belong to one execution sequence. ECS entities are session-local and project I/O continues to use stable project identifiers. [Scene API](../include/huxerui/avkit/scene.h) · [Scene components](../include/huxerui/avkit/component.h) · [EntityX 1.3.0](https://github.com/alecthomas/entityx/tree/1.3.0)
 
-`avkit/component.h` groups AVKit's ECS-specific declarations by who supplies them and how long they live. Applications can attach authored inputs to their own entities. Source adapters publish the current picture or PCM block. The scene owns its relationships, root context, and evaluated layer state. Extensions can read the current state on the owning sequence. The internal root records retain borrowed services and per-evaluation requests for the durations documented in the header.
+`avkit/component.h` groups AVKit's ECS declarations by ownership. Applications can attach public layer and source inputs to their entities. Extension systems can read public scene state and layer results on the owning sequence. These include `SceneFrameContext`, `SpatialParent`, and the evaluated clip and overlay clocks. Use `RenderScene::SetSpatialParent` to edit the parent relationship. Implementation components such as transition links, prepared depth, and evaluation requests live in `huxerui::avkit::detail`. Rendering values such as `PagLayerSample` remain public for callers that build render nodes directly.
 
-Project, timeline, and PAG headers share the component declarations. A drawable layer attaches its content as `StillImageSource` or `PagOverlay`. An optional `TimeRange` gates it on the scene clock, or on the owning clip's local project clock when the layer has `ClipAttachment`. A layer without a range follows its selected clock from zero. Spatial parenting, tracking, and depth are independent components. `avkit/types.h` supplies the stable IDs, intervals, and affine mapping shared with the render API.
+Project, timeline, and PAG headers share the component declarations. A drawable overlay attaches its content as `StillImageSource` or `PagOverlay`. Static clips use the same `StillImageSource` and take their display dimensions from the catalog's imported media metadata. An optional `TimeRange` gates it on the scene clock, or on the owning clip's local project clock when the layer has `ClipAttachment`. A layer without a range follows its selected clock from zero. Spatial parenting, tracking, and depth are independent components. `avkit/types.h` supplies the stable IDs, intervals, and affine mapping shared with the render API.
 
 `Transform2D` places a unit layer in its parent's coordinates using position, scale, rotation, and pivot. The tracking system writes the computed local `Affine2D` on its anchor entities. The spatial system resolves the same parent chain for the picture and its depth registration. When preview requests editor geometry, it measures the instance layout separately in output canvas pixels. A paused gesture supplies a stable project ID. The timeline resolves it to an entity and runs spatial compilation with a temporary entity transform against retained inputs. `Transform3D` describes a parent-relative placement using an XYZW unit quaternion.
 
-The timing stage derives `ClipPresentationRange` from the authored `ClipTiming` and current transition links. The sampling stage uses that visibility to publish each active clip's source time in `ClipSampleTime`. The preroll stage uses the same ranges to choose the next two useful entries. The video source system resolves the selected asset and track from the clip components before sampling and invalidates the cursor and analysis state when its source changes. The decoder service owns the bounded workers, cursor handoff, and per-clip fallback. Visible clips publish `SampledVideo` for both main-track and picture-in-picture video. It borrows the decoded picture during evaluation and carries the source-to-texture UV mapping. The same entity retains the current `ImagePixels` or `Texture` through paused spatial recompilation until the next sample or seek. The picture's PTS can precede the requested source time when it covers that time. The clip sampling system derives source geometry from the crop and fit components and writes `render::SourceSampling`. Applications can opt into source-aspect fitting for their picture-in-picture policy. This uses the current frame geometry and applies the same policy in preview and export. The tracking system resolves sticker anchors. The coverage system writes sampled mask and depth components after submitting all visible jobs on their respective sessions. The bound device validates GPU analysis results before they enter the render tree. Preview omits an incompatible result on the affected clip, while offline export reports a diagnostic.
+Project projection attaches `TimeRange` to each clip on the project clock. A static clip uses `StillImageSource` and its project interval. A timed file clip attaches `SourceTiming` for the source trim and playback direction, and `MediaSource` for the resource and selected tracks. The timing stage derives `EffectiveClipRange` from the project interval and current transition links. It publishes the active clip's local time in `ClipLocalTime`. The video source system maps the project timestamp to a source boundary through `SourceTiming`, resolves the selected asset and track, and invalidates the cursor and analysis state when its source changes. The preroll stage uses the same ranges to choose the next two useful entries.
 
-The camera adapter attaches the current imported `render::Texture` to one camera entity. `CameraFrameGeometry` carries crop, orientation, and mirroring, and the camera layout system fits the frame to the target. Each timeline video or still image clip has its own entity and uses `ClipSampleTime` to determine participation. Capture and editing share the overlay timing, image resource, and PAG systems. The timing system writes `LayerSampleTime` on active overlays, and the PAG system retains an evaluated `PagLayerSample` with the authored extent for canvas-fitted text. A timed `render::Texture` can also supply a clip's draw while `SampledVideo` provides its source geometry and analysis. Attached artwork is skipped if its owning clip or required tracking anchor has retired.
+The decoder service owns the bounded workers, cursor handoff, and per-clip fallback. Main-track and picture-in-picture clips borrow their decoded `VideoFrame` through the internal `VideoFrameRef` component during evaluation. The picture's PTS can precede the requested source time when it covers that time. If the render device cannot share the hardware picture, the decoder retries through the software provider at the rejected picture's PTS. The decoder service retains the prepared texture or fitted pixels for paused spatial recompilation until the next sample or seek. It removes the borrowed frame component when evaluation ends. Spatial compilation resolves static pictures directly from the scene's decoded resource cache, and each published node retains the storage it draws.
+
+The clip sampling system derives the read-only `ClipSourceMapping` from crop, fit, and the prepared picture's UV mapping. Extensions can attach `SourceGeometryRequired` to request that mapping on an active video clip without a crop or mask. Applications can opt into source-aspect fitting for picture-in-picture, which uses the same frame geometry in preview and export. The tracking system resolves sticker anchors. The coverage system writes sampled mask and depth components after submitting all visible jobs on their respective sessions. The bound device validates GPU analysis results before they enter the render tree. Preview omits an incompatible result on the affected clip, while offline export reports a diagnostic.
+
+The camera adapter attaches the current imported `render::Texture` to one camera entity. `CameraFrameGeometry` carries crop, orientation, and mirroring, and the camera layout system fits the frame to the target. Each timeline video or still image clip has its own entity and uses `ClipLocalTime` to determine participation. Capture and editing share overlay timing, the decoded image cache, and PAG sampling. The timing system writes `LayerLocalTime` on active overlays, and the PAG system retains an evaluated `PagLayerSample` with the authored extent for canvas-fitted text. Attached artwork is skipped if its owning clip or required tracking anchor has retired.
+
+An external producer can attach `render::Texture` or `render::ImagePixels` to supply the visible picture at the layer's resolved time and placement. Texture takes precedence when both components are present. An explicit `render::SourceSampling` maps the supplied input. By default a clip's crop and mirror operate in its oriented source coordinates. Audio and analysis continue to use the clip's media source. Built-in timeline sampling leaves external picture components in place across evaluation and seek. Removing both overrides restores the authored video or still picture on the next spatial compilation.
 
 `RenderScene` schedules built-in and application systems together. The built-in registration functions live in `src/ecs/system`. Timeline and capture sessions supply frame inputs and evaluate their scenes through the same entry point. The timeline video source owns decode cursors and preroll workers. Seeking or retiring a cursor publishes a clip-scoped `VideoSourceInvalidatedEvent`, which the tracking and coverage systems use to retire analysis state. Those systems derive their requirements from the clip's background and sticker components. AVKit event types use the `Event` suffix. [Scene events](../src/ecs/scene_events.h) · [Timeline video source](../src/media/timeline_video_source.cpp) · [Built-in system registration](../src/ecs/system/scene_systems.cpp)
 
 Source sampling runs before the default extension stage. Layer geometry, analysis, and overlay sampling then consume changes such as crop and PAG replacements on that same frame. Use `RegisterSystemAt` with `BeforeSampling` to change clip timing before sources are selected, or with `BeforeCompile` to consume or adjust resolved layer data. Each stage runs in registration order. [RenderScene API](../include/huxerui/avkit/scene.h)
 
-Each EntityX world has one scene-owned root entity. Its `VideoFrameContext` supplies the exact media timestamp and target geometry. `SceneCatalog(root)` borrows its read-only catalog on the scene sequence. A configured analysis provider is a separate root component. The timeline adapter attaches its decode and analysis options for the duration of the update. The capture adapter supplies its camera frame directly on the camera entity. Timeline services share the root for the lifetime of that scene. Audio publishes a separate `AudioBlockEvaluation` with a sample count and format and runs the audio stages at that PCM clock. The live audio scene receives the microphone block on its own worker sequence with `LivePcmInput` and the active `VoiceEffect` component. Built-in systems query these components in their updates and own only their persistent state. [Scene evaluation](../src/ecs/scene_evaluation.h)
+Each EntityX world has one scene-owned root entity. Its `SceneFrameContext` supplies the exact media timestamp and target geometry. Built-in systems borrow the scene’s read-only catalog on its owning sequence. AVKit installs a private provider component when the inputs contain model declarations. The timeline adapter attaches its decode and analysis options for the duration of the update. The capture adapter supplies its camera frame directly on the camera entity. Timeline services share the root for the lifetime of that scene. Built-in systems query these components in their updates and own only their persistent state. [Scene evaluation](../src/ecs/scene_evaluation.h)
 
-The spatial system reads drawable components and `LayerStyle` to build a full-canvas `CompositeNode` in `RenderPlan`. Camera and shared decoder textures use `TextureNode`. Decoded still images and fitted software video frames use `ImageNode` with retained `ImagePixels`. PAG compositions use `PagNode`. Background replacement and depth occlusion are separate operations on their corresponding inputs. `TransitionLink` supplies the scene relationships for the two sides. Each transition node owns two canvas-sized composites, including their attached artwork, and its evaluated mask or PAG sample. The renderer lowers the typed tree to GPU passes, uploads retained CPU inputs, and batches compatible adjacent PAG nodes at the target size in compositing order. [Render API](../include/huxerui/avkit/render.h) · [Timeline API](../include/huxerui/avkit/timeline.h)
+Timeline audio publishes an `AudioBlockEvaluation` on the root. A third-party system can read it in `BeforeAudio` and attach a `LivePcmInput` to its own entity for mixing. Match the current block's timestamp, sample count, and format. Replace the input for each block or remove it when the producer has no PCM to contribute. The recording adapter processes microphone PCM through AudioCapture's `PcmProcessor` and preserves capture timing. [Audio system](../src/ecs/system/audio_system.cpp)
 
-Call `TimelineSession::InstallSceneModule` once per session to configure extensions on its entity manager and on subsequent project revisions. Register one EntityX system per concrete type. Query `VideoFrameContext` for exact media time during an update. An explicitly supplied positive `continuous_step` is passed to video systems in seconds as EntityX `TimeDelta`. Random-access evaluations, spatial recompilation, and separate audio or preroll stages receive zero delta. `RenderScene::Root()` exposes the root for scene-wide extension components, and `RenderScene::Frame()` reads its frame context. Components share EntityX's pool of 64 registered types across scenes in a process. Each scene owns its data on one execution sequence. AVKit makes upstream family ID allocation atomic so preview, capture, and export can register types on different sequences. [EntityX build integration](../cmake/AVKitEntityX.cmake)
+The spatial system borrows the current picture from the timeline video source and resolves still pixels from the scene resource cache. It combines those inputs and external pictures with `LayerCompositing` to build a full-canvas `CompositeNode` in `RenderPlan`. Camera and shared decoder textures use `TextureNode`. Decoded still images and fitted software video frames use `ImageNode` with retained `ImagePixels`. PAG compositions use `PagNode`. Background replacement and depth occlusion are separate operations on their corresponding inputs. `TransitionLink` supplies the scene relationships for the two sides. Each transition node owns two canvas-sized composites, including their attached artwork, and its evaluated mask or PAG sample. The renderer lowers the typed tree to GPU passes, uploads retained CPU inputs, and batches compatible adjacent PAG nodes at the target size in compositing order. [Render API](../include/huxerui/avkit/render.h) · [Timeline API](../include/huxerui/avkit/timeline.h)
+
+Pass a `SceneModule` in the `module` field of the timeline sampling, preview, or export options. AVKit calls it for each new projected scene before evaluation. Register one EntityX system per concrete type. Query `SceneFrameContext` for exact media time during an update. An explicitly supplied positive `continuous_step` is passed to video systems in seconds as EntityX `TimeDelta`. Random-access evaluations, spatial recompilation, and separate audio or preroll stages receive zero delta. `RenderScene::Root()` exposes the root for scene-wide extension components, and `RenderScene::Frame()` reads its frame context. Components share EntityX's pool of 64 registered types across scenes in a process. Each scene owns its data on one execution sequence. AVKit makes upstream family ID allocation atomic so preview, capture, and export can register types on different sequences. [EntityX build integration](../cmake/AVKitEntityX.cmake)
 
 ```cpp
 #include <huxerui/avkit/component.h>
@@ -618,7 +616,7 @@ struct Drift { float units_per_second; };
 class DriftSystem final : public entityx::System<DriftSystem> {
 public:
     void update(entityx::EntityManager& entities, entityx::EventManager&, entityx::TimeDelta) override {
-        entities.each<VideoFrameContext>([&](entityx::Entity, const VideoFrameContext& frame) {
+        entities.each<SceneFrameContext>([&](entityx::Entity, const SceneFrameContext& frame) {
             const auto seconds = double(frame.time.ticks) / frame.time.timescale;
             entities.each<Drift, Transform2D>([&](entityx::Entity, const Drift& drift, Transform2D& local) {
                 local.translation.x = static_cast<float>(drift.units_per_second * seconds);
@@ -639,7 +637,7 @@ void InstallMotion(RenderScene& scene) {
 
 ### Linked audio and voice processing
 
-When a video clip owns linked original audio, the timeline projects `AudioSource`, `AudioMix`, and any `VoiceEffect` onto that clip's entity. `AudioSource` records the selected track and its offset relative to the video's source trim. `ClipTiming` supplies the shared project interval, trim, and playback direction. The audio system reads those components for each PCM block. Extensions can adjust parameters in `BeforeAudio` and read the completed block in `Audio`. Capture, preview and export use that system. Decoder cursors and reverse audio windows belong to the media source service and are keyed by entity. Reverse windows start on a grid anchored to the trim so playback and seek decode the same source interval.
+When a video clip owns linked original audio, the timeline selects both tracks in the same `MediaSource` on that clip's entity. The audio selection records the track and its offset relative to the video's source trim. `TimeRange` and `SourceTiming` supply the shared project interval, trim, and playback direction. Independent audio uses `MediaSource` with just an audio selection and zero offset. The audio system reads `AudioMix` and any `VoiceEffect` for each PCM block during preview and export. Extensions can adjust parameters in `BeforeAudio` and read the completed block in `Audio`. Decoder cursors and reverse audio windows belong to the media source service and are keyed by entity. Reverse windows start on a grid anchored to the trim so playback and seek decode the same source interval.
 
 `ProjectEdit::SetVoiceEffect` accepts the owner of linked audio or an independent audio clip. The project stores the optional effect on the owner. The editable audio record keeps its existing identifier and remains hidden while linked. Detaching it transfers the effect to the independent audio clip. Preview and offline export sample the same mixer. The robot effect uses the clip-local output sample index and preserves the exact sample count. [Project API](../include/huxerui/avkit/project.h) · [Audio system](../src/ecs/system/audio_system.cpp)
 
@@ -757,7 +755,7 @@ The manifest maps asset slot IDs to layers in the pinned PAG version. Bind layer
 
 General transitions use bgfx two-input compositing. Transitions that mask or displace both video inputs inside PAG use a GPU adapter for the target platform. Validate two-stream decoding, texture sharing, synchronization, and output cost on each supported target. Project planning and hardware and software codecs use the existing AVKit paths.
 
-A PAG transition uses `PagTransitionSource` to select a resource for two clips on the same track. The timeline supplies separate ordered subtrees for the outgoing and incoming clips and a `PagTransitionSample` with the local overlap time. The renderer composes both sides and binds the completed images to the authored slots on every sample. The private PAG adapter flushes at the requested progress and returns a premultiplied image for bgfx to sample in the transition's layer order. [Render API](../include/huxerui/avkit/render.h) · [PAG resource descriptor](../include/huxerui/avkit/resource_catalog.h)
+A PAG transition uses `PagTransition` to select a resource for two clips on the same track. The timeline supplies separate ordered subtrees for the outgoing and incoming clips and a `PagTransitionSample` with the local overlap time. The renderer composes both sides and binds the completed images to the authored slots on every sample. The private PAG adapter flushes at the requested progress and returns a premultiplied image for bgfx to sample in the transition's layer order. [Render API](../include/huxerui/avkit/render.h) · [PAG resource descriptor](../include/huxerui/avkit/resources.h)
 
 The macOS and iOS Metal adapters import completed compositor textures with `PAGImage::FromTexture` and render into textures allocated on the compositor's Metal device. They wait for PAG's GPU work before handing the lease back to bgfx. Android uses a shared EGL context, and Web uses the compositor's current WebGL context. Windows and Linux read the two completed sides, render with PAG, and upload the resulting premultiplied image. Leased outputs retain their storage and remain immutable. [macOS adapter](../platform/macos/src/pag_metal.mm) · [iOS adapter](../platform/ios/src/pag_metal.mm)
 
@@ -769,9 +767,9 @@ PAG overlays use the same platform texture adapters as transitions. Android fenc
 
 A sticker's authored content is a `StillImageSource` or `PagOverlay`. PAG content binds a versioned `ResourceRef`, named replacements, and an `AnimationPlayback` mode. A `TimelineFrame` carries a `PagLayerSample` with the visible instance ID, replacement values, and elapsed time on its owning clip's project clock. Reversing the video source leaves that clock unchanged. The compositor resolves the sample to a leased color surface and uses the existing EntityX layer and source-over draw. [Project API](../include/huxerui/avkit/project.h) · [Timeline API](../include/huxerui/avkit/timeline.h)
 
-`PagReplacements` stores named text overrides and versioned image references per instance. A `PagTextReplacement` may carry content, a packaged font, a font size multiplier, and foreground and background RGBA. Omitted fields preserve the asset defaults, and an explicit empty text value clears the slot. Templates can supply initial values through `TemplateClip::stickers` or `OverlayInstance::content`. `ProjectEdit::SetStickerReplacements` replaces the instance's values in an undoable edit. The project checks slot uniqueness and resource versions. The registered `PagAsset` maps the names to editable indices. [Project API](../include/huxerui/avkit/project.h)
+`PagReplacements` stores named text overrides and versioned image references per instance. A `PagTextReplacement` may carry content, a packaged font, a font size multiplier, and foreground and background RGBA. Omitted fields preserve the asset defaults, and an explicit empty text value clears the slot. Templates can supply initial PAG replacement values through `PagOverlayInstance::pag` in the canvas or clip overlay collection. `ProjectEdit::SetStickerReplacements` replaces the instance's values in an undoable edit. The project checks slot uniqueness and resource versions. The registered `PagMetadata` maps the names to editable indices. [Project API](../include/huxerui/avkit/project.h)
 
-`PagAsset` associates logical names with the editable text and image indices of a specific PAG revision. The catalog holds the metadata and readable PAG payload under the same key. The adapter uses local paths from `FindLocalFile` for compositions, fonts, and image replacements, and opens a stream for bundled resources. The timeline renderer prepares a fresh PAG instance when its resource or replacement values change. It owns font registration, animation sampling, and transition execution. [PAG resource descriptor](../include/huxerui/avkit/resource_catalog.h) · [libpag C++ API](https://github.com/Tencent/libpag/blob/v4.5.102/include/pag/pag.h)
+`PagMetadata` associates logical names with the editable text and image indices of a specific PAG revision. The catalog holds the metadata and readable PAG payload under the same key. The adapter uses local paths from `FindLocalFile` for compositions, fonts, and image replacements, and opens a stream for bundled resources. The timeline renderer prepares a fresh PAG instance when its resource or replacement values change. It owns font registration, animation sampling, and transition execution. [PAG resource descriptor](../include/huxerui/avkit/resources.h) · [libpag C++ API](https://github.com/Tencent/libpag/blob/v4.5.102/include/pag/pag.h)
 
 PAG evaluation resolves replacement slots by their authored names. The retained sample carries the editable indices to the renderer. The renderer loads the font and image resources, applies replacements when the instance changes, and samples native animation timing with hold or loop behavior. Compatible consecutive overlays share an output-sized PAG composition. Rendering uses the current eight-bit compositor's sRGB code values.
 
@@ -783,7 +781,7 @@ Sample sticker sequences and vector animations at the given time using the resou
 
 The public rendering contract is defined in `avkit/render.h`. `ImagePixels` retains CPU rows with their stride. `Texture` retains a sampleable GPU resource through completion. Both carry physical extent, format, row origin, and alpha information. Video preparation returns the drawable input and its source-to-texture UV mapping. Analysis reports that mapping and its valid region in `AnalysisImageCompletion`. [Render API](../include/huxerui/avkit/render.h)
 
-ECS builds one immutable `RenderPlan` per frame. A `RenderNode` exposes the kind of operation, and each final derived type owns the fields and children that operation consumes. The root `CompositeNode` draws its children back to front at `RenderPlan::target`, which specifies the physical dimensions and format. `TimelineFrame` carries the PTS and the plan. The plan retains CPU pixels, GPU textures, and the exact resource catalog for PAG. `TimelineRenderer::Draw` lowers the tree to GPU passes, uploads CPU inputs on its render sequence, and batches eligible PAG layers before submission. [Render API](../include/huxerui/avkit/render.h) · [Timeline renderer](../include/huxerui/avkit/timeline.h)
+ECS builds one immutable `RenderPlan` per frame. A `RenderNode` exposes the kind of operation, and each final derived type owns the fields and children that operation consumes. The root `CompositeNode` draws its children back to front at `RenderPlan::target`, which specifies the physical dimensions and format. `TimelineFrame` carries the PTS and the plan. The plan retains CPU pixels, GPU textures, and the exact resource catalog for PAG. `Compositor::Draw` lowers the tree to GPU passes, uploads CPU inputs on its render sequence, and batches eligible PAG layers before submission. [Render API](../include/huxerui/avkit/render.h) · [Timeline API](../include/huxerui/avkit/timeline.h)
 
 Once `TrySubmit` issues a ticket, the backend retains the plan, inputs, and resources. Success with an empty ticket signals backpressure. The caller retains the request for retry. `Pump` advances submission and completion and reclaims resources. Success with an empty `TryTake` result means work is pending. A terminal result is delivered once. `Discard` drops delivery while GPU work holds its leases through completion. Rebuilding the device retires old tickets. Destroy resources on their owning execution sequence. Production sessions associate the request's media time with its ticket, and the backend executes the planned pixel operations.
 
@@ -791,7 +789,7 @@ Once `TrySubmit` issues a ticket, the backend retains the plan, inputs, and reso
 
 Mask and depth operations retain R8Unorm or R32Float inputs as CPU pixels or GPU textures. Pass preparation uses the same upload path for color, coverage, and depth. File and resource caches retain decoded pixels by identity and revision, so an unchanged `BufferReference` can reuse its uploaded texture while cached. Submitted passes use GPU texture handles. Numeric sampling preserves the mask or depth values through upload and sampling. [Render API](../include/huxerui/avkit/render.h)
 
-`AnalysisImageCompletion` pairs a CPU or GPU result with the exact request and source frame. `source_to_texture_uv` maps orientation-corrected, pre-mirror source coordinates to logical texture UVs. Coverage and depth sampling use the same clip crop, mirror, and picture-in-picture mapping as the color input, along with the analysis result's `valid_uv`. Samples outside that region are unavailable. Row origin is handled by the renderer. [Analysis API](../include/huxerui/avkit/analysis.h)
+`AnalysisImageCompletion` pairs a CPU or GPU result with the exact request and source frame. `source_to_texture_uv` maps orientation-corrected, pre-mirror source coordinates to logical texture UVs. Coverage and depth sampling use the same clip crop, mirror, and picture-in-picture mapping as the color input, along with the analysis result's `valid_uv`. Samples outside that region are unavailable. Row origin is handled by the renderer. [Internal analysis contract](../src/analysis/analysis.h)
 
 The first release stores foreground mask coverage in `R8Unorm`. For classification output, the adapter extracts foreground coverage. Matting output uses the matte. When detection finds no foreground, return zero coverage. The depth occlusion milestone uses `R32Float` to store optical-axis `Z` in meters, registered to the video camera. Zero, negative, and nonfinite values denote invalid samples. The sensor adapter handles synchronization and calibration. Virtual object projection and depth comparison use the same camera coordinates. Depth uses nearest-neighbor sampling. The planned 3D rasterizer uses `Depth32Float` for depth attachments.
 
@@ -801,9 +799,9 @@ The timeline background replacement milestone enables an optional solid backgrou
 
 The video source prepares a shared hardware texture or fitted CPU pixels and records the source-to-texture UV mapping. The transform maps normalized, oriented source coordinates before clip mirroring into the prepared input. Use the identity for an image containing the entire oriented source and describe the visible placement for an image containing padding or a crop. [Timeline API](../include/huxerui/avkit/timeline.h)
 
-The portrait mask capability currently accepts stateless single-frame providers. Each clip owns its analysis session. For an inferred mask, the coverage system passes `PortraitMask::model_id` to the provider when opening the session. An empty selection uses the provider default. Installing a new project revision retires the previous selection and its results. An explicit skipped completion keeps the cropped and mirrored source for this optional effect in preview and export. A valid all-zero texture displays the replacement color. The timeline submits every visible clip's mask request before collecting results. Clocked preview starts a 12 ms deadline at each submission and restores the original for the affected clip on timeout. A completion received within its deadline stays available until collection. Export waits for each current result and reports provider errors. A completion must match the job ID, clip, generation, and source PTS.
+The portrait mask capability currently accepts stateless single-frame providers. Each clip owns its analysis session. For an inferred mask, the coverage system passes `PortraitSegmentation::model_id` to the provider when opening the session. An empty selection uses the provider default. Installing a new project revision retires the previous selection and its results. An explicit skipped completion keeps the cropped and mirrored source for this optional effect in preview and export. A valid all-zero texture displays the replacement color. The timeline submits every visible clip's mask request before collecting results. Clocked preview starts a 12 ms deadline at each submission and restores the original for the affected clip on timeout. A completion received within its deadline stays available until collection. Export waits for each current result and reports provider errors. A completion must match the job ID, clip, generation, and source PTS.
 
-`StickerDepth` gives a flat sticker a positive, constant camera-space Z. `AnalysisCapability::DepthMap` and `AnalysisSession::SubmitDepth` return an `AnalysisImageCompletion` with the same identity and cancellation rules as portrait masks. The timeline uses one stateless depth session per affected clip and shares its depth map across that clip's stickers. A matching skipped result hides the depth-bound stickers in preview and export. Preview also hides them on timeout, and export waits for a matching result. A missing capability or provider error is reported to the caller. [Analysis API](../include/huxerui/avkit/analysis.h) · [Project API](../include/huxerui/avkit/project.h)
+`OcclusionDepth` gives a flat sticker a positive, constant camera-space Z. `AnalysisCapability::DepthMap` and `AnalysisSession::SubmitDepth` return an `AnalysisImageCompletion` with the same identity and cancellation rules as portrait masks. The timeline uses one stateless depth session per affected clip and shares its depth map across that clip's stickers. A matching skipped result hides the depth-bound stickers in preview and export. Preview also hides them on timeout, and export waits for a matching result. A missing capability or provider error is reported to the caller. [Internal analysis contract](../src/analysis/analysis.h) · [Project API](../include/huxerui/avkit/project.h)
 
 EntityX includes `render::DepthOcclusion` on each visible depth-bound sticker in the compiled plan. Its target-to-depth UV map follows the owning video's crop, mirror, and canvas placement. A sticker pixel is visible when its depth is at or in front of a valid scene sample inside the clip and depth regions. Invalid samples suppress that sticker pixel. Preview and export use the same image and depth slots. bgfx validates the data slot format and rejects `R32Float` inputs on devices without sampleable 2D float textures. [Render API](../include/huxerui/avkit/render.h)
 
@@ -855,138 +853,38 @@ File preview prepares each video picture before admitting it to playback. File e
 
 The existing Lib-Media `MakeExternalTexture` and `MakeVideoFrame` APIs can establish the first path. The public Windows and Android bridges create GPU snapshots and may convert color. Apple's `MetalTexture::Publish` also creates a GPU snapshot. Use the actual SDK contracts to determine capabilities and cost. If measurements call for a shorter handoff, negotiate a public platform frame API with retained leases in Lib-Media. The media adapter layer consumes that API.
 
-## External inference providers
+## Inference configuration
 
-`CreateEngine` accepts in-process `AnalysisProvider` instances. Effect modules declare required capabilities and output versions, and templates pin the model's `ResourceRef`. Core resolves the model to a retained `RawAsset` and calls `Probe` for a candidate input format, storage mode, ROI, and output types to obtain its `AnalysisWindow`. During resource preparation, Core opens the selected session and checks the actual GPU import or CPU handoff path. A missing required capability returns a preparation diagnostic. Templates with declared alternatives can assemble according to their fallback rules.
+Register the matching ncnn graph and weights as local files or bundled assets. `ConfigureModel` associates their keys with a supported preprocessing and output contract. AVKit creates the provider for the scene and opens the model when an effect requests it. A model load error reports the missing resource or incompatible graph. Use trusted model files that match one of the documented pack recipes. [Model input API](../include/huxerui/avkit/resources.h)
 
 ```cpp
-#include <typeindex>
-#include <utility>
+using namespace huxerui;
+using namespace huxerui::avkit;
 
-namespace huxerui::avkit::analysis {
+ResourceInputs resources;
+resources.RegisterResource({"models/selfie/param"}, File(parameter_path));
+resources.RegisterResource({"models/selfie/bin"}, File(weights_path));
+resources.ConfigureModel({"models/selfie"}, NcnnModelKind::MediaPipeSelfie,
+                         {"models/selfie/param"}, {"models/selfie/bin"});
 
-struct AnalysisPort {
-    std::string capability;
-    std::uint32_t schema_version;
-    std::type_index type;
-    bool operator==(const AnalysisPort&) const = default;
-};
-class AnalysisValue {
-public:
-    template<class T>
-    static AnalysisValue Make(std::string capability, std::uint32_t schema_version, T value) {
-        return AnalysisValue({std::move(capability), schema_version, typeid(T)},
-                             std::make_shared<const T>(std::move(value)));
-    }
-
-    const AnalysisPort& Port() const noexcept { return port_; }
-
-    template<class T> std::shared_ptr<const T> Get() const {
-        if (port_.type != typeid(T)) return {};
-        return std::static_pointer_cast<const T>(value_);
-    }
-
-private:
-    AnalysisValue(AnalysisPort port, std::shared_ptr<const void> value)
-        : port_(std::move(port)), value_(std::move(value)) {}
-
-    AnalysisPort port_;
-    std::shared_ptr<const void> value_;
-};
-
-struct AnalysisConfig {
-    ResourceRef model;
-    RawAsset model_data;
-    std::vector<AnalysisPort> outputs;
-    std::variant<media::VideoFormat, render::ImageInfo> input_format;
-    media::VideoStorage storage;
-    bool uses_roi{};
-};
-struct AnalysisFrame {
-    FrameKey key;
-    render::RenderInput image;
-    std::optional<Rect> roi;
-};
-struct AnalysisJob {
-    std::uint64_t job_id;
-    FrameKey target;
-    std::span<const AnalysisFrame> frames;
-};
-struct LandmarkCompletion {
-    std::uint64_t job_id;
-    AnalysisResult<std::vector<AnalysisValue>> outputs;
-};
-
-class AnalysisSession {
-public:
-    virtual ~AnalysisSession() = default;
-    virtual AvKitResult<media::SubmitStatus> TrySubmit(const AnalysisJob& job) = 0;
-    virtual std::optional<LandmarkCompletion> TryTake() = 0;
-    virtual void Cancel() = 0;
-};
-class AnalysisProvider {
-public:
-    virtual ~AnalysisProvider() = default;
-    virtual AvKitResult<AnalysisWindow> Probe(const AnalysisConfig& config) const = 0;
-    virtual AvKitResult<std::unique_ptr<AnalysisSession>> Open(
-        const AnalysisConfig& config, std::function<void()> wakeup, std::stop_token stop = {}) = 0;
-};
-
-struct ExpressionWeight { std::string name; float weight; };
-struct FaceExpression {
-    std::uint64_t subject_id;
-    std::vector<ExpressionWeight> weights;
-};
-enum class Pose3DOrigin { Camera, HipCenter };
-enum class Pose3DUnit { Metres, Relative };
-struct JointObservation {
-    std::string name;
-    std::array<float, 3> position;
-    std::optional<float> confidence;
-};
-struct Pose3D {
-    std::uint64_t subject_id;
-    Pose3DOrigin origin;
-    Pose3DUnit unit;
-    std::vector<JointObservation> joints;
-};
-struct InstanceMask {
-    std::uint64_t subject_id;
-    render::PixelInput coverage;
-    Affine2D source_to_texture_uv;
-    Rect valid_uv{0, 0, 1, 1};
-};
-
-}
+Project project({1920, 1080}, resources);
 ```
 
-Core organizes the input window in source presentation order and attaches each frame's ROI in source-image coordinates. The job ID distinguishes multiple ROIs on one frame within a session, and `target` identifies the image being analyzed. Isolate stateful sessions by model configuration, source generation, and continuous ROI sequence. Upon accepting a submission, the session retains the inputs and leases it needs. On `WouldBlock`, the caller retains the original request. In an active session, every accepted job reports completion, a skip, or failure once. Use `wakeup` to schedule Core when output is ready or queue capacity returns.
-
-When seeking, switching cameras, or stopping a job, Core retires the corresponding generation and calls `Cancel`. The provider stops accepting inputs and releases in-flight resources after the underlying work completes. Submitted GPU work holds leases through the last read. Validate late results by job and target frame before retiring them. Session wakeups schedule Core, and each world accepts results on its own execution sequence.
-
-Validate result ports by capability name, schema version, and C++ value type. A model can deliver several result types in one job. Packs and projects store capability names, versions, and model references, while `AnalysisValue` checks types in process. Core dispatches existing `AnalysisResult<T>` values by target frame. Landmark, expression, and pose ports can each provide a list of subjects. Whole-image instance segmentation can provide a list of `InstanceMask` results. Local inference can associate a person through its job. Core sets `MaskCoverage::person` after association.
-
-Interpret `FaceExpression` weights using the semantic names and value ranges in the port schema. Express 3D points in camera axes aligned with the orientation-corrected image. X points right, Y points down, and Z points forward along the optical axis. `Pose3D` specifies origin and units. The character system retrieves these data by the same person track and actual observation frame, then retargets joints to local transforms in the character skeleton. For real-world occlusion, first calibrate 3D observations to the same camera space and metric scale as the depth map. [MediaPipe Face Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker) · [MediaPipe Pose Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/pose_landmarker)
+The clip analysis adapters probe the decoded format, storage, ROI support, and temporal window before opening an independent session for each clip and model. AVKit identifies requests by frame key and job ID. A seek retires pending results from the preceding generation. Coverage checks the target frame before accepting a completion, and preview budgets each clip’s request independently. Export waits for the same-frame coverage result. Stateful tracking advances in source presentation order and caches the results for that clip. [Internal analysis contract](../src/analysis/analysis.h)
 
 ## Timeline sampling
 
+Create a `TimelineSampler` for an immutable project revision. Direct construction uses software video decode. `TimelineSampler::Open` takes a `Compositor` and retains its render device for platform video texture import. Both forms take `TimelineSamplingOptions` for the scene module and codec policy. The project snapshot supplies registered assets and model declarations.
+
 ```cpp
-namespace huxerui::avkit {
-
-struct PreviewFrame { render::Texture surface; media::MediaTimestamp pts; };
-class TimelineSession {
-public:
-    AvKitResult<void> ApplyProject(std::shared_ptr<const ProjectSnapshot> project);
-    void Reset();
-    AvKitResult<std::optional<PreviewFrame>> TryRenderVideo(
-        media::MediaTimestamp time, std::optional<PixelSize> target_size = {});
-    AvKitResult<std::optional<media::AudioFrame>> TryRenderAudio(TimeRange range, const media::AudioFormat& format);
-};
-
-}
+// Sample one exact project timestamp and draw its plan on the device's owning sequence.
+auto sampler = TimelineSampler::Open(project, compositor, {.module = module});
+sampler->Seek(at);
+const auto frame = sampler->SampleVideo(at, stop);
+const auto texture = compositor.Draw(*frame.plan);
 ```
 
-`TimelineSession` has one pending request per stream. Retry with the same parameters when the result is empty. `Reset` and a change of project revision retire old requests. Within a generation, sample audio in contiguous sample intervals. After a seek, restore the history required by DSP.
+`Seek` starts a new sampling epoch for random access. `SampleVideo` returns the requested project PTS and an immutable plan. `PcmFormat` describes the PCM sample grid, and `SampleAudio` returns the requested number of frames from that grid. The managed preview handles playback timing, lookahead, and temporary layout recomposition internally. [Timeline API](../include/huxerui/avkit/timeline.h)
 
 ## Codec adapters and automatic fallback
 
@@ -996,7 +894,7 @@ The GPU performs video composition, image effects, scaling, and blending. Prefer
 
 Lib-Media platform adapters already include some software paths, such as GStreamer `x264enc` and `x265enc` on Linux, a shared Vorbis software decoder, and system software encoders in specific Android MediaCodec configurations. `hardware_acceleration` describes capabilities. Use the negotiated session to identify the actual implementation. `VideoStorage::Cpu` describes where the frame resides. Hardware decoding can also return CPU frames.
 
-### C++ codec interfaces
+### Internal codec interfaces
 
 | Interface | Contract |
 | --- | --- |
@@ -1005,9 +903,9 @@ Lib-Media platform adapters already include some software paths, such as GStream
 | `VideoEncoderSession` | Submit `media::VideoFrame` and read `media::VideoEncodeOutput`. Configure the mux track from the announced bitstream description before writing access units. |
 | `AudioDecoderSession` and `AudioEncoderSession` | Supply the exact PCM format in the configuration. Reuse `media::AudioFrame`, `AudioDecodeOutput`, and `AudioEncodeOutput`. The encode summary carries input sample count, priming, and tail padding per channel. |
 
-When submission returns `WouldBlock`, the caller retains the same packet or frame and advances reading. `FinishInput` closes input and drains the reorder queue. `Close` retires the session. Previously delivered frames keep independent leases. `LibMediaCodecProvider` adapts platform sessions, and `FFmpegCodecProvider` implements software sessions with the in-process `libavcodec` send/receive API. Muxing, seek indexes, and the timeline stay in the media scheduling layer. The FFmpeg adapter converts extradata, packet representations, and frame layouts as required. [FFmpeg codec session contract](https://ffmpeg.org/doxygen/trunk/group__lavc__encdec.html)
+When submission returns `WouldBlock`, the caller retains the same packet or frame and advances reading. `FinishInput` closes input and drains the reorder queue. `Close` retires the session. Previously delivered frames keep independent leases. The Lib-Media adapter opens platform sessions, and the FFmpeg adapter implements software sessions with the in-process `libavcodec` send/receive API. Muxing, seek indexes, and the timeline stay in the media scheduling layer. The FFmpeg adapter converts extradata, packet representations, and frame layouts as required. [Internal codec contracts](../src/media/codec/codec_provider.h) · [FFmpeg codec session contract](https://ffmpeg.org/doxygen/trunk/group__lavc__encdec.html)
 
-`MovieReader` and `ExportProject` take the same `CodecProviders`. The file pipeline probes Lib-Media first in `Auto`. On macOS it requests platform NV12 for video. The FFmpeg candidate requests CPU I420 with the same codec settings and timing. The compositor receives the selected video encoder's input contract. Lib-Media exposes VideoToolbox capability and session results without identifying the hardware implementation used for an individual session. Its adapter reports `Unknown` for that implementation field. [Codec provider header](../include/huxerui/avkit/codec.h) · [File media header](../include/huxerui/avkit/file_movie.h)
+`MovieReader`, `AssetSampler`, and timeline sampling accept a `CodecPolicy`. Managed preview takes its policy in `TimelinePreviewOptions`. `ProbeVideoExport`, `ExportProject`, and `WriteLiveMovie` use `FileExportSettings::policy`. AVKit considers Lib-Media first in `Auto` and uses FFmpeg for `SoftwareOnly` or a recoverable platform failure. On Android the MP4 writer uses FFmpeg AAC for exact priming and padding regardless of the selected video encoder. On macOS the platform encoder requests NV12. FFmpeg requests CPU I420 with the same codec settings and timing. The compositor supplies the selected video encoder's negotiated input. Lib-Media exposes VideoToolbox capabilities and session results, and its adapter reports `Unknown` for the hardware implementation of an individual session. [Codec policy](../include/huxerui/avkit/codec.h) · [File media API](../include/huxerui/avkit/file_movie.h)
 
 The default `MovieReader` constructor opens both tracks. Its single-track constructor takes a `media::TrackKind` and an initial presentation time. A seek keeps that selection. A recoverable decoder failure reopens the affected track with the software provider at its resume position.
 
@@ -1035,11 +933,11 @@ Switching encoders can change parameter sets, B-frame reordering, timestamps, an
 
 The shared bgfx compositor and texture lifetime code live in `src/render/bgfx/`. One shader source set is compiled for Metal, GLES and WebGL, Direct3D, Vulkan, and desktop OpenGL. Each platform selects its graphics context and provides its own texture bridge under `platform/`. `BgfxPlatformHandles` supplies optional window and display handles for context creation. Web uses the window field for the canvas selector. Platform texture leases remain valid through GPU use and keep output slots busy until the caller releases them. The scaffold sets deployment targets of macOS 12, iOS 15, and Android API 23. Verify the pinned dependencies and GPU capabilities against the deployment targets before distribution. [bgfx C++ API](../include/huxerui/avkit/timeline.h) · [Renderer build](../cmake/AVKitBgfx.cmake) · [bgfx platform support](https://bkaradzic.github.io/bgfx/overview.html)
 
-The portable entry point accepts retained pixel rows and previous GPU output leases. It composes into reusable GPU textures, and the output surface declares the renderer's row origin. Backend-owned output uses a one-pixel staging readback to establish completion. The platform bridges wait for GPU completion with the platform renderer. Explicit full-frame readback supports the bitmap and CPU encoder paths. [Compositor API](../include/huxerui/avkit/timeline.h)
+The portable entry point accepts retained pixel rows and previous GPU output leases. It composes into reusable GPU textures, and the output surface declares the renderer's row origin. Backend-owned output uses a one-pixel staging readback to establish completion. The platform bridges wait for GPU completion with the platform renderer. Explicit full-frame readback supports the bitmap and CPU encoder paths. [Compositor API](../include/huxerui/avkit/render.h)
 
 ## First milestone and acceptance checks
 
-**Start with a minimal texture-in, texture-out path on macOS.** Pin bgfx, bx, bimg, and shaderc versions compatible with the target system and set up minimal `AVKit::Core` and `AVKit::Bgfx` targets. Use the bridge to prepare two source textures and a sampleable offscreen target on the same Metal device. The inputs are a base image with known colors and a semitransparent sticker. Verify external texture imports through bgfx's `createTexture2D`, execute one composition pass, and retrieve a leased GPU `Texture`. Show the same result in `examples/preview`. [bgfx external texture parameter](https://bkaradzic.github.io/bgfx/bgfx.html#_CPPv4N4bgfx15createTexture2DE8uint16_t8uint16_tb8uint16_tN13TextureFormat4EnumE8uint64_tPK6Memory8uint64_t)
+**Start with a minimal texture-in, texture-out path on macOS.** Pin bgfx, bx, bimg, and shaderc versions compatible with the target system and configure the scene compiler and bgfx backend in `HuxerUI::AVKit`. Use the bridge to prepare two source textures and a sampleable offscreen target on the same Metal device. The inputs are a base image with known colors and a semitransparent sticker. Verify external texture imports through bgfx's `createTexture2D`, execute one composition pass, and retrieve a leased GPU `Texture`. Show the same result in `examples/preview`. [bgfx external texture parameter](https://bkaradzic.github.io/bgfx/bgfx.html#_CPPv4N4bgfx15createTexture2DE8uint16_t8uint16_tb8uint16_tN13TextureFormat4EnumE8uint64_tPK6Memory8uint64_t)
 
 The milestone has three acceptance checks.
 
@@ -1081,45 +979,47 @@ AV1 requires a Lib-Media decoder for that configuration or FFmpeg with `libdav1d
 
 ## Camera and microphone recording
 
-The Android and macOS workbench requests permissions, opens Camera and AudioCapture, applies effect settings, and displays the Camera preview. The `FrameProcessor` sends the retained camera texture to the AVKit render sequence and returns the composed frame. Scene systems apply crop, rotation, and mirroring and evaluate the sticker. Camera uses the resulting frame for preview and recording. The workbench can also save the latest composed frame as a JPEG. [Capture example](../examples/preview/src/capture_avkit_device.cpp) · [Effect processors](../examples/preview/src/capture_effects.cpp)
+The Android and macOS workbench requests permissions, opens Camera and AudioCapture, applies effect settings, and displays the Camera preview. `CaptureEffects` supplies both processor factories. Its camera processor retains the input during the callback, evaluates crop, rotation, mirroring, and overlays on the AVKit render sequence, and publishes the composed frame for Camera preview and recording. The workbench can also save the latest composed frame as a JPEG. [Capture API](../include/huxerui/avkit/capture.h) · [Capture example](../examples/preview/src/capture_avkit_device.cpp)
+
+Set the physical composition size when creating `CaptureEffects`. Its stable factories share effect settings, and each camera producer and microphone reader owns its frame or PCM state. `SetOverlays` applies on a subsequent frame and `SetVoiceEffect` applies on a subsequent PCM block without replacing the factories. The camera processor draws the evaluated `RenderPlan` directly. Camera maintains the recording clock.
 
 The processed frame uses a retained GLES texture on Android and a pixel-buffer-backed texture on macOS. The `PcmProcessor` applies ring modulation for the robot voice and preserves the timing and sample count. `CameraSession::RecordVideoAsync` handles synchronization, encoding, and MP4 finalization. Project export uses AVKit's file media API. [Camera recording contract](../../Lib-Camera/include/huxerui/camera.h#L508-L542) · [File media API](../include/huxerui/avkit/file_movie.h)
 
 ## macOS ECS sticker milestone
 
-`AVKit::Core` pins EntityX 1.3.0 and uses Lib-Media's `MediaTimestamp` for scene evaluation. File media and FFmpeg have separate CMake targets. [EntityX dependency](../cmake/AVKitEntityX.cmake)
+AVKit pins EntityX 1.3.0 and uses Lib-Media's `MediaTimestamp` for scene evaluation. [EntityX dependency](../cmake/AVKitEntityX.cmake)
 
-`RenderScene` owns one EntityX scene. Application code attaches its own component and registers a system. Sampling publishes the exact `VideoFrameContext` before calling registered systems and projects bound `LayerStyle` entities into an ordered render plan. Spatial links compose local transforms before each draw. `SetSpatialParent` checks entity lifetimes and cycles. [Render scene](../include/huxerui/avkit/scene.h)
+`RenderScene` owns one EntityX scene. Application code attaches its own component and registers a system. Sampling publishes the exact `SceneFrameContext` before calling registered systems and projects bound `LayerCompositing` entities into an ordered render plan. Spatial links compose local transforms before each draw. `SetSpatialParent` checks entity lifetimes and cycles. [Render scene](../include/huxerui/avkit/scene.h)
 
 ## macOS timeline and edit template milestone
 
-`AVKit::Core` owns the project, revision history, and template planner. `Project::Edit` validates a transaction before publishing its snapshot. Visual track order defines compositing order. Overlays have independent `InstanceId` values and can share the same `ResourceRef`. `Project::Save` writes the current revision to a local `.avkit` document in the v1 format. The document stores each project media key, its absolute local path, and its source track metadata. Clip and effect records store resource keys. A background record keeps its color and one mask source tagged `p`, `s`, or `a`. A static mask record includes its grayscale or alpha channel. Unavailable paths remain in the project so `ProjectEdit::Relink` can update the location in one transaction. Undo and redo history lives in memory. [Project API](../include/huxerui/avkit/project.h)
+The project module owns the project, revision history, and template planner. `Project::Edit` validates a transaction before publishing its snapshot. Visual track order defines compositing order. Overlays have independent `InstanceId` values and can share the same `ResourceRef`. `Project::Save` writes the current revision to a local `.avkit` document in the v1 format. The document stores each project media key, its absolute local path, and its source track metadata. Clip and effect records store resource keys. A background record keeps its color and one mask source tagged `p`, `s`, or `a`. A static mask record includes its grayscale or alpha channel. Unavailable paths remain in the project so `ProjectEdit::Relink` can update the location in one transaction. Undo and redo history lives in memory. [Project API](../include/huxerui/avkit/project.h)
 
 `PlanEditTemplate` accepts a typed recipe and already-imported assets, resolves explicit bindings before selection order, and prepares an editable snapshot for an empty timeline. `ApplyEditTemplate` checks the exact base snapshot and asset availability, then commits the assembly as one undoable edit. The built-in example recipe assembles two shots, swaps the main and picture-in-picture sources at the cut, and follows the main shot with its selected audio track. [Template API](../include/huxerui/avkit/edit_template.h)
 
 The macOS and Android workbench links a newly imported video's original sound to its `ClipId`. Trimming, moving, or reversing the video updates that sound in the same transaction. The clip's audio panel edits gain, mute, and fades. Detaching the sound exposes it as a separately editable audio clip. A template video can request original sound as part of its assembly.
 
-Canvas overlays have stable instance IDs, project-time ranges, and normalized canvas bounds. Text, SRT cues, PAG text, and stickers share the same timeline and revision history. The workbench creates rows as overlapping instances require them. Each active PAG entity contributes an owned `PagLayerSample` with its local time. The renderer groups eligible layers within the same pass before bgfx composition. The project stores one content source per overlay. Template resources resolve through pack-relative paths or the HuxerUI resource package. [Project API](../include/huxerui/avkit/project.h) [Timeline API](../include/huxerui/avkit/timeline.h)
+Canvas and clip overlays use the same `Overlays` collection. It stores `ImageOverlayInstance` and `PagOverlayInstance` as values and preserves one back-to-front order. Each instance has a stable `InstanceId` and shares the placement contract in `OverlayParams`. PAG roles drive editor rows for text, subtitles, and stickers. ECS projection transfers the common transform and timing and installs the instance's image or PAG component. Each active PAG entity contributes a `PagLayerSample` with its local time. The renderer groups eligible layers within the same pass before bgfx composition. The v1 document writes instances in draw order and saves the entire `Transform2D`, including its pivot. [Project API](../include/huxerui/avkit/project.h) · [Timeline API](../include/huxerui/avkit/timeline.h)
 
 Within each pass, adjacent source-over PAG layers share a composition and output texture at the current preview or export canvas size. A single point-text overlay also uses a canvas-sized PAG target so bgfx can composite its glyphs without resampling a smaller layer texture. Text and stickers retain their own positions, transforms, opacity, and local time in that composition. The renderer reuses prepared text layers and can reuse the entire group output when its layers are unchanged. bgfx blends the group at its original position in the draw order. Other layers, masked and depth-tested draws, and pass boundaries interrupt batching. If the shared GPU target cannot be created, the renderer uses the individual sampling path.
 
-The workbench authors titles and imported subtitle cues as `PagOverlay` instances referencing a packaged master. Its registered `PagAsset` declares the editable slot and enables `fit_text_to_canvas`. Template packs can declare the same behavior with their own resource keys and slot names. The renderer applies the slot overrides and lays out the glyphs at the current output size. The resulting glyph bounds drive the editor selection rectangle. Authored PAG compositions apply the same overrides to their editable text documents and preserve the asset's layer placement and animation. Foreground alpha multiplies the editable layer opacity in authored compositions, including the text document's background. The canvas-fitted point text renderer applies background alpha to its separate panel. The sticker catalog samples packaged animations for its picker previews. Timeline sampling evaluates each animation at its instance-local project time.
+The workbench authors titles and imported subtitle cues as `PagOverlay` instances referencing a packaged master. Its registered `PagMetadata` declares the editable slot and enables `fit_text_to_canvas`. Template packs can declare the same behavior with their own resource keys and slot names. The renderer applies the slot overrides and lays out the glyphs at the current output size. The resulting glyph bounds drive the editor selection rectangle. Authored PAG compositions apply the same overrides to their editable text documents and preserve the asset's layer placement and animation. Foreground alpha multiplies the editable layer opacity in authored compositions, including the text document's background. The canvas-fitted point text renderer applies background alpha to its separate panel. The sticker catalog samples packaged animations for its picker previews. Timeline sampling evaluates each animation at its instance-local project time.
 
 Independent music clips retain the original media file after import. The mixer selects a shared PCM rate and layout for playback and export. It reads each audio track through an independent decoder cursor, maps the source samples onto the project mix grid, and applies slot-local fades, gain, and voice effects. Waveform sampling still measures the source track on its own clock.
 
 The workbench uses Lib-Media's `MediaLibraryPicker` when the host supports photo-library browsing. It imports confirmed references to project media storage in selection order. The desktop video and standalone audio entry points use the file picker. The export resolution menu scales the current canvas ratio to an even-sized 720p, 1080p, or 2160p output. It probes the software encoder before enabling the 2160p preset. The workbench chooses a preview texture size separately. Export renders a separate snapshot at the selected output size.
 
-`AVKit::Media` samples immutable revisions through `TimelineSession`. It maps project times to half-open clip ranges, samples the source frames, and activates the corresponding EntityX layers. Each sticker's spatial parent is its clip. Active draws can share one resource input slot. The macOS preview and export pass the same plan and retained inputs to bgfx/Metal. Lib-Media's audio clock drives preview. Export samples a configured frame grid and reuses the existing `CodecProvider` negotiation and staged MP4 writer. Video clips in the file profile may include their original audio. Selected audio clips must share a PCM rate and channel layout. Periods without audio produce silent PCM on the project clock. The preview and CLI export run at 24 fps. [Timeline API](../include/huxerui/avkit/timeline.h)
+The timeline samples immutable revisions through `TimelineSampler`. It maps project times to half-open clip ranges, samples the source frames, and activates the corresponding EntityX layers. Each sticker's spatial parent is its clip. Active draws can share one resource input slot. The macOS preview and export pass the same plan and retained inputs to bgfx/Metal. Lib-Media's audio clock drives preview. Export samples a configured frame grid and reuses the existing `CodecProvider` negotiation and staged MP4 writer. Video clips in the file profile may include their original audio. Selected audio clips must share a PCM rate and channel layout. Periods without audio produce silent PCM on the project clock. The preview and CLI export run at 24 fps. [Timeline API](../include/huxerui/avkit/timeline.h)
 
-`TimelineRenderer::Open` creates the platform bgfx compositor on the calling render sequence. All AVKit bgfx creation paths, including the standalone factory, share the same process-wide reservation. The backend holds it until context shutdown and resource cleanup finish. Recording and editing preview run on their respective render workers, and export opens its renderer after the app closes preview. Supply a stoppable token on a native render worker to wait for an occupied renderer. Calls without a stoppable token and calls on Web report contention immediately. Cancellation returns an empty renderer. The renderer releases its GPU resources on its owning sequence before returning the lease. Callers supply the output description and any required platform window or canvas handles.
+`Compositor::Open` creates the platform bgfx compositor on the calling render sequence. All AVKit bgfx creation paths, including the standalone factory, share the same process-wide reservation. The backend holds it until context shutdown and resource cleanup finish. Recording and editing preview run on their respective render workers, and export can suspend the associated preview while it owns the renderer. Supply a stoppable token on a native render worker to wait for an occupied renderer. Calls without a stoppable token and calls on Web report contention immediately. Cancellation returns an empty renderer. The renderer releases its GPU resources on its owning sequence before returning the lease. Callers supply the output description and any required platform window or canvas handles.
 
-Open `PreviewTexture` on the application context when platform presentation requires it. A preview texture exposes the HuxerUI texture and its close operation. The renderer imports a live camera input with `ImportTexture` and verifies ownership of completed composites passed to `PreparePreview` or `PublishPreview`. Paused preview prepares a commit on the render sequence and runs it on the application sequence with layer geometry for the same frame. Drop a pending commit when its preview request is cancelled. Recording publishes and encodes the same composite. The low-level bgfx entry points remain available for standalone render plans and texture interop. [Timeline renderer API](../include/huxerui/avkit/timeline.h) · [Preview and render API](../include/huxerui/avkit/render.h)
+Open `PreviewTexture` on the application context when platform presentation requires it. A preview texture exposes the HuxerUI texture and its close operation. The renderer imports a live camera input with `ImportTexture` and verifies ownership of completed composites when publishing. Managed preview prepares the frame on the render sequence. `PreviewFrame::Commit()` discards expired publications and lets the application present the texture and its layout together. Recording publishes and encodes the same composite. The low-level bgfx entry points remain available for standalone render plans and texture interop. [Timeline API](../include/huxerui/avkit/timeline.h) · [Render API](../include/huxerui/avkit/render.h)
 
-`TimelineRenderer::OpenTimeline` binds an independent sampling session to the compositor device and output format. Call `SampleVideo` on that session and pass its `TimelineFrame` to `Draw` on the same render sequence. The video source imports hardware frames on the bound device and retries rejected platform pictures in software at the same source PTS. A session constructed directly uses a software video provider. The image resource cache on the scene root decodes still images and file-backed coverage from the scene catalog. Mask sequences validate the dimensions of each sampled frame in that cache. PAG compositions retain the same catalog in the plan. The renderer uploads retained CPU pixels during pass preparation and reuses compatible textures. A standalone scene can evaluate its components for the same `Draw` entry point. Both paths can use `EncoderFrame` with the negotiated encoder contract. Application code owns the preview view, transport controls, and export progress. [Timeline API](../include/huxerui/avkit/timeline.h)
+`TimelineSampler::Open` binds an independent sampler to the compositor device and output format. Call `SampleVideo` on that session and pass the returned frame's `RenderPlan` to `Draw` on the same render sequence. The video source imports hardware frames on the bound device and retries rejected platform pictures in software at the same source PTS. A sampler constructed directly uses a software video provider. The image resource cache on the scene root decodes still images and file-backed coverage from the scene catalog. Mask sequences validate the dimensions of each sampled frame in that cache. PAG compositions retain the same catalog in the plan. The renderer uploads retained CPU pixels during pass preparation and reuses compatible textures. A standalone scene can evaluate its components for the same `Draw` entry point. Both paths can use `EncoderFrame` with the negotiated encoder contract. Application code owns the preview view, transport controls, and export progress. [Timeline API](../include/huxerui/avkit/timeline.h)
 
-`PlayClockedTimeline` drives video from consumed PCM and handles seek, audio refill, and suppression of late frames. A timeline session can specify a physical output size independent of the authored canvas. Export uses its encoder configuration to select that size and the video rate. Cancellation is forwarded to timeline sampling and codec waits, and the MP4 is published after successful finalization. [Timeline API](../include/huxerui/avkit/timeline.h)
+The preview worker drives video from consumed PCM and handles seek, audio refill, and suppression of late frames. The session has a physical output size independent of the authored canvas. Export selects its size and frame rate from the export settings. A codec retry reports progress again from zero. Cancellation reaches timeline sampling and codec waits. Progress reaches one after successful MP4 publication. [Timeline API](../include/huxerui/avkit/timeline.h)
 
-Video clips and canvas overlays can store clockwise rotation around their destination center in physical canvas coordinates. The preview session retains a paused sample while a canvas gesture is active. `TimelineSession::RecomposeVideo` applies a transform delta to the sampled scene without decoding again. The delta operates in normalized project canvas coordinates and is applied after the target's evaluated transform. `PreviewFrame::FindLayout` returns a `TargetLayout` for the drawn target. Its `transform` maps from local coordinates to normalized project canvas coordinates, and its `local_bounds` stores measured content in those same local coordinates. `PreviewFrame::HitTest` takes a point in normalized project canvas coordinates, walks the same frame's layouts from front to back, and tests the inverse-mapped point against each target's local bounds. The optional filter lets the editor restrict selection without reproducing draw order. The editor maps view coordinates to the fitted picture before querying the frame and handles selection buttons separately. `SetTransform` accepts a complete local-to-canvas matrix in the same coordinates as `TargetLayout::transform`. `SetTransformDelta` accepts a canvas-space delta relative to the original layout at the paused position. Either call replaces the previous temporary transform and returns a request ID that the host can match against the presented frame when displaying gesture feedback. `ClearTransform`, a seek, playback, or a project revision change removes the temporary transform. An `EditTarget` identifies either a timeline clip or an overlay instance and exposes the corresponding typed `ClipId` or `InstanceId`. Timeline selection and paused recomposition use the same target type. `ProjectSnapshot::canvas_size` stores the authored dimensions used for numeric editing. `PreviewFrame::texture_size` describes the published texture. In the app, `preview_view_size` is the outer view extent in logical UI units, and `preview_content_rect` is the fitted image area in the same units. Releasing the gesture commits one undoable edit. The same committed rotation is used by preview and export.
+Video clips and canvas overlays can store clockwise rotation around their destination center in physical canvas coordinates. The preview session retains a paused sample while a canvas gesture is active. Internal recomposition applies a transform delta to the sampled scene without decoding again. The delta operates in normalized project canvas coordinates and is applied after the target's evaluated transform. `PreviewFrame::FindLayout` returns a `TargetLayout` for the drawn target. Its `transform` maps from local coordinates to normalized project canvas coordinates, and its `local_bounds` stores measured content in those same local coordinates. `PreviewFrame::HitTest` takes a point in normalized project canvas coordinates, walks the same frame's layouts from front to back, and tests the inverse-mapped point against each target's local bounds. The optional filter lets the editor restrict selection without reproducing draw order. The editor maps view coordinates to the fitted picture before querying the frame and handles selection buttons separately. `SetTransform` accepts a complete local-to-canvas matrix in the same coordinates as `TargetLayout::transform`. `SetTransformDelta` accepts a canvas-space delta relative to the original layout at the paused position. Either call replaces the previous temporary transform and returns a request ID that the host can match against the presented frame when displaying gesture feedback. `ClearTransform`, a seek, playback, or a project revision change removes the temporary transform. An `EditTarget` identifies either a timeline clip or an overlay instance and exposes the corresponding typed `ClipId` or `InstanceId`. Timeline selection and paused recomposition use the same target type. `ProjectSnapshot::canvas_size` stores the authored dimensions used for numeric editing. `PreviewFrame::texture_size` describes the published texture. In the app, `preview_view_size` is the outer view extent in logical UI units, and `preview_content_rect` is the fitted image area in the same units. Releasing the gesture commits one undoable edit. The same committed rotation is used by preview and export.
 
 Each timeline cursor opens only its selected video or audio decoder directly at the mapped source time. Sampling retires stale cursors before opening replacements. Audio sampling releases a clip's decoder when it reaches the trim end, including when one PCM block spans a cut.
 
@@ -1141,17 +1041,17 @@ During the overlap, EntityX builds one subtree for each clip and its spatial chi
 
 `ClipSource::reverse` reverses a 1× clip. `MapClipToSource` and `MapClipToProject` return ascending time ranges in either direction. Reverse video uses the frame immediately to the left of the mapped time. Reverse audio reads a short source window in increasing presentation time and outputs its sample frames in reverse order with channels intact. [Project API](../include/huxerui/avkit/project.h)
 
-`TimelineSession::PrerollVideoEntries` invokes the timing and preroll stages. The preroll system selects up to two entries in order of entry time. It prepares reverse clips and trimmed forward clips that enter outside a transition while another clip continues. A worker closes its reverse decoder after filling the window. For a forward entry, the worker decodes through the first visible picture and transfers the cursor after its last call when `CodecNegotiation::allow_sequence_handoff` is set. The sampling sequence then owns subsequent calls and close. Fallback events recorded by the worker are delivered on the sampling sequence when the result is collected. Later fallback events are also delivered there. The native Lib-Media video adapter and FFmpeg opt in. On Web, preparation uses the software provider when worker threads are available. A missing result uses ordinary sampling. A rejected platform frame retries in software at the exact source PTS. [Timeline API](../include/huxerui/avkit/timeline.h) · [Codec API](../include/huxerui/avkit/codec.h)
+The preview playback loop invokes the timing and preroll stages. The preroll system selects up to two entries in order of entry time. It prepares reverse clips and trimmed forward clips that enter outside a transition while another clip continues. A worker closes its reverse decoder after filling the window. For a forward entry, the worker decodes through the first visible picture and transfers the cursor after its last call when `CodecNegotiation::allow_sequence_handoff` is set. The sampling sequence then owns subsequent calls and close. Fallback events recorded by the worker are delivered on the sampling sequence when the result is collected. Later fallback events are also delivered there. The native Lib-Media video adapter and FFmpeg opt in. On Web, preparation uses the software provider when worker threads are available. A missing result uses ordinary sampling. A rejected platform frame retries in software at the exact source PTS. [Timeline API](../include/huxerui/avkit/timeline.h) · [Codec API](../include/huxerui/avkit/codec.h)
 
 Each video cache keeps up to 64 CPU pictures within 64 MiB, or one picture if it exceeds the byte budget. Cached CPU planes own their bytes independently of the decoder. Each cache holds up to eight platform picture leases. A prepared forward cursor retains its recently decoded pictures for seeks and can advance through up to one second of source time on a forward seek. Reverse seeks can reuse CPU windows covering the target picture. `Seek` cancels pending jobs and releases future cursors unless the caller supplies the exclusive end of the new lookahead. Up to two prepared entries strictly within that window can be retained, including live forward decoders. The macOS preview uses its 400 ms lookahead for this call. A later lookahead update releases preparation for entries it no longer selects. A full reset or project revision change releases the windows. Analysis and composition run at the visible sample time.
 
 `AssetSampler` opens video-only and audio-only cursors on its owning worker sequence. Thumbnail requests report actual decoded PTS. The example selects an interior source time for each thumbnail cell. Lib-Media fits supported platform frames to a small external texture. The software fallback produces a small RGBA bitmap directly. Waveform buckets align to the audio track start and contain each channel's minimum and maximum decoded PCM value. The example maps whole buckets back to the visible clip and draws them in playback order. The cache keys include the asset path, file metadata, relink revision, track, and sampling resolution. Coarse buckets can merge two cached half-size buckets while preserving their extrema. [Sampling API](../include/huxerui/avkit/asset_sampling.h)
 
-The example maintains one active background request and one pending viewport. A scroll, zoom, or relink advances the generation and requests cooperative cancellation. The reader wakes a cancelled codec wait, and the view checks the generation again before displaying results. The timeline retains overlapping samples while the new viewport fills. The first available picture fills unresolved cells on the same clip, and later samples replace their own project-time cells. AVKit's `OpenCanvasThumbnailSource` fits platform frames through Lib-Media. On Android, AVKit transfers the resulting GLES texture to a hardware-backed bitmap on a sampling context independent of the preview renderer. The application paints the returned thumbnail in the timeline Canvas. Thumbnail sampling prefers a platform video decoder on the worker and retries a rejected frame in software at the same source PTS. Waveform sampling uses independent audio cursors. The preview owns its own `TimelineSession` and resumes at the current project position when a relinked revision replaces its sources.
+The example maintains one active background request and one pending viewport. A scroll, zoom, or relink advances the generation and requests cooperative cancellation. The reader wakes a cancelled codec wait, and the view checks the generation again before displaying results. The timeline retains overlapping samples while the new viewport fills. The first available picture fills unresolved cells on the same clip, and later samples replace their own project-time cells. AVKit's `OpenCanvasThumbnailSource` fits platform frames through Lib-Media. On Android, AVKit transfers the resulting GLES texture to a hardware-backed bitmap on a sampling context independent of the preview renderer. The application paints the returned thumbnail in the timeline Canvas. Thumbnail sampling prefers a platform video decoder on the worker and retries a rejected frame in software at the same source PTS. Waveform sampling uses independent audio cursors. The preview owns its own `TimelineSampler` and resumes at the current project position when a relinked revision replaces its sources.
 
 ### Tracking anchor milestone
 
-`TimelineSession` and the rendered export entry points accept an in-process `AnalysisProvider` for exact file sampling. The first implementation probes body, face, and hand landmark capabilities against the decoded frame's format and storage before opening their model sessions. A face-only clip uses full-frame face tracks. Clips that use hand tracking derive regions from the body's `head`, `left_wrist`, and `right_wrist` landmarks. The provider returns each region index and a `face_center` or `wrist` landmark for association. Core checks confidence and position against that region and competing regions on the same frame. [Analysis API](../include/huxerui/avkit/analysis.h)
+`TimelineSampler` and rendered export resolve tracking models from the project resources. The internal provider probes body, face, and hand landmark capabilities against the decoded frame’s format and storage before opening their model sessions. A face-only clip uses full-frame face tracks. Clips that use hand tracking derive regions from the body's `head`, `left_wrist`, and `right_wrist` landmarks. The provider returns each region index and a `face_center` or `wrist` landmark for association. Core checks confidence and position against that region and competing regions on the same frame. [Internal analysis contract](../src/analysis/analysis.h)
 
 Stateless file models can request up to eight neighboring frames. A separate video decoder gathers their temporal windows in increasing source PTS order, including available frames outside the clip trim. Models with strict windows skip the target when a sample is missing. Each clip owns a generation and chooses its primary track from the source trim start when a valid reference is available. A missing part or temporarily absent primary hides its dependent stickers. A seek resets stateless reference sampling. The owner waits for the exact frame and job, and cancellation during inference retires the pending job and its sessions. Late completions release their retained resources through the provider.
 
@@ -1161,13 +1061,13 @@ A tracked sticker persists its subject part and semantic point names. The Entity
 
 ### YuNet face provider
 
-`AVKit::NCNN` builds ncnn 20261020 for CPU. Supply the versioned FP32 graph and weights as `RawAsset` values. The factory opens the model and returns a diagnostic for missing assets or a load failure. Sessions accept unrotated SDR I420 CPU frames and report the face center and five named landmarks in visible-image coordinates. Use software decoding to supply these frames. [Provider API](../include/huxerui/avkit/ncnn.h) · [YuNet pack](../models/yunet/2023mar)
+The AVKit analysis provider uses ncnn 20261020 for CPU inference. Register the versioned FP32 graph and weights as files or bundled assets, and configure the graph as `NcnnModelKind::YuNetFace`. AVKit opens it on the first matching tracking request. Sessions accept unrotated SDR I420 CPU frames and report the face center and five named landmarks in visible-image coordinates. Use software decoding to supply these frames. [Model input API](../include/huxerui/avkit/resources.h) · [YuNet pack](../models/yunet/2023mar)
 
 The first valid picture fixes the reference for the session. An empty or ambiguous reference leaves the session without a subject. Later samples need one eligible face and a close match to the eye-aligned luma patch from the reference. Each comparison uses that same reference, so requesting a target in a different playback order gives the same result for the same clip trim and input format. This selection heuristic is for a single subject. It can hide the sticker when the subject changes pose or lighting significantly. Run model inference and completion on the session's worker sequence. Cancellation skips the result before or after inference.
 
 ### ncnn body and hand provider
 
-`CreateNcnnAnalysisProvider` can load the YuNet pack and the MediaPipe body and hand pack in one provider. The two detector and landmark pairs run in ncnn on SDR I420 CPU pictures. Body analysis detects people in the full picture and reports 33 source-space landmarks. Hand analysis searches around the body-derived wrist regions and reports up to 21 landmarks per valid hand. A YuNet session can also process the head regions when the project uses both face and hand stickers. [Model preparation](../models/mediapipe/body-hand) · [Provider API](../include/huxerui/avkit/ncnn.h)
+Register the four MediaPipe graph pairs with the `PersonDetector`, `BodyLandmarks`, `PalmDetector`, and `HandLandmarks` model roles. AVKit uses one provider for those graphs and the configured YuNet model. The two detector and landmark pairs run in ncnn on SDR I420 CPU pictures. Body analysis detects people in the full picture and reports 33 source-space landmarks. Hand analysis searches around the body-derived wrist regions and reports up to 21 landmarks per valid hand. A YuNet session can also process the head regions when the project uses both face and hand stickers. [Model preparation](../models/mediapipe/body-hand) · [Model input API](../include/huxerui/avkit/resources.h)
 
 Each clip initializes its body session at the source trim and selects its primary person once. The session uses source-time motion prediction and normalized torso pose in a one-to-one assignment. Torso chroma contributes a small cost and can corroborate a recovery inside the motion gate. A track that loses a reliable match hides immediately. It needs three consecutive compatible observations before becoming visible again. When trajectories merge, recovery requires additional motion or appearance evidence. If the evidence remains ambiguous, the anchor stays hidden.
 
@@ -1183,9 +1083,9 @@ If the selected hand has no usable temporal reference after the first search, Co
 
 ### ncnn portrait segmentation
 
-Set `NcnnAnalysisModels::portrait` to the MediaPipe Selfie Segmentation pack for default analysis. Set `NcnnAnalysisModels::portrait_wide` to the optional general PP-HumanSegV2-Lite pack for wide, full-body footage. Both use one unrotated SDR I420 CPU picture per job. The provider resizes the visible source to the pack's 256×256 planar RGB input and quantizes foreground probabilities into an `R8Unorm` image with top-left rows. The UV map is the identity because the grid covers the whole visible source. Use a software video decoder with this provider. [MediaPipe pack](../models/mediapipe/selfie-segmentation) · [PP-HumanSegV2-Lite pack](../models/paddle/pp-humansegv2-lite) · [Provider API](../include/huxerui/avkit/ncnn.h)
+Configure the MediaPipe Selfie Segmentation pack as `NcnnModelKind::MediaPipeSelfie` for default analysis. Configure the optional general PP-HumanSegV2-Lite pack as `NcnnModelKind::PPHumanSegV2Lite` for wide, full-body footage. Both use one unrotated SDR I420 CPU picture per job. The provider resizes the visible source to the pack's 256×256 planar RGB input and quantizes foreground probabilities into an `R8Unorm` image with top-left rows. The UV map is the identity because the grid covers the whole visible source. Select `CodecPolicy::SoftwareOnly` to supply the required CPU frames for timeline inference. [MediaPipe pack](../models/mediapipe/selfie-segmentation) · [PP-HumanSegV2-Lite pack](../models/paddle/pp-humansegv2-lite) · [Model input API](../include/huxerui/avkit/resources.h)
 
-During editing, set `PortraitMask::model_id` to `analysis::kPPHumanSegV2LiteModelId` or `analysis::kMediaPipeSelfieModelId`, place the component value in `BackgroundReplacementSpec::mask`, and apply the spec with `ProjectEdit::SetBackground`. An empty model ID selects the provider default. The same provider can open both models for different clips of the same asset. An unavailable explicit model produces a diagnostic that names the requested ID.
+During editing, set `PortraitSegmentation::model_id` to the key passed to `ConfigureModel`, place the component value in `BackgroundReplacementSpec::mask`, and apply the spec with `ProjectEdit::SetBackground`. An empty model ID selects the provider default. The same provider can open both models for different clips of the same asset. An unavailable explicit model produces a diagnostic that names the requested ID.
 
 On threaded builds, sessions of the same model share its inference worker. A timed-out preview job can retire while its ncnn extraction finishes, and a different model has its own worker. Cancelled jobs release their frame leases when retired. On Web builds without pthreads, inference runs inline and deadline checks can discard the result after inference completes. MediaPipe is tuned for close-range people. PP-HumanSegV2-Lite helps preserve people in wider shots. Both output single-frame foreground probabilities.
 

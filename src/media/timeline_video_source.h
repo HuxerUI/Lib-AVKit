@@ -12,10 +12,14 @@ struct VideoClipSource {
   entityx::Entity clip;
   /// Imported asset retained by the owning timeline revision.
   const MovieAsset* movie;
-  /// Mapping from project time to source time, including playback direction.
-  ClipTiming placement;
+  /// Track selected in the source container.
+  std::uint32_t track;
+  /// Authored project interval used as the origin for source mapping.
+  TimeRange project_range;
+  /// Source trim and playback direction retained for cursor and preroll work.
+  SourceTiming timing;
   /// Derived project interval that includes any transition overlap.
-  ClipPresentationRange visibility;
+  EffectiveClipRange visibility;
 };
 
 inline constexpr std::size_t kVideoPrerollLimit = 2;
@@ -24,11 +28,10 @@ inline constexpr std::size_t kVideoPrerollLimit = 2;
 class TimelineVideoSource {
 public:
   /// @brief Creates decoder state for one revision on its sampling sequence.
-  /// @param providers Candidate video decoders. Keep them alive through destruction.
-  /// @param policy Selects the allowed providers.
+  /// @param policy Automatic decoder selection or software decoding.
   /// @param report Optional fallback callback. Keep it alive through destruction.
   /// @param device Render device used for hardware import. An empty pointer selects the software decoder.
-  TimelineVideoSource(const CodecProviders& providers, CodecPolicy policy, const OnCodecFallback& report,
+  TimelineVideoSource(CodecPolicy policy, const OnCodecFallback& report,
                       render::RenderBackend* device);
 
   ~TimelineVideoSource();
@@ -42,7 +45,8 @@ public:
   /// @param clip Entity of the video clip.
   bool HasPrepared(entityx::Entity clip);
 
-  /// @brief Releases inactive cursors while preserving candidates reserved for preroll.
+  /// @brief Retires the previous prepared pictures and releases inactive cursors.
+  /// Cursors reserved for preroll remain available.
   /// @param at Current project timestamp.
   /// @param events Receives source invalidation events when a cursor is released.
   void PrepareFrame(media::MediaTimestamp at, entityx::EventManager& events);
@@ -52,9 +56,22 @@ public:
   /// @param source Timestamp in the original media clock.
   /// @param target Physical composition extent used for frame fitting.
   /// @param stop Cancels synchronous decode work.
-  /// @return Borrowed picture also published on the clip, or empty when no picture covers the requested time.
+  /// @return Borrowed decoded picture, or null when no picture covers the requested time.
+  /// The video source retains its prepared GPU texture or CPU pixels for spatial recompilation.
   const media::VideoFrame* Sample(entityx::Entity clip, media::MediaTimestamp source,
                                   PixelSize target, std::stop_token stop);
+
+  /// @brief Maps oriented source coordinates into the prepared video's texture or fitted pixels.
+  /// @param clip Entity with a successfully prepared picture for the current sample.
+  Affine2D SourceToTextureUv(entityx::Entity clip) const;
+
+  /// @brief Borrows the prepared hardware texture, if the current picture uses one.
+  /// @param clip Entity whose picture was sampled. The pointer remains valid until resampling or invalidation.
+  const render::Texture* FrameTexture(entityx::Entity clip) const;
+
+  /// @brief Borrows the prepared software pixels, if the current picture uses them.
+  /// @param clip Entity whose picture was sampled. The pointer remains valid until resampling or invalidation.
+  const render::ImagePixels* FramePixels(entityx::Entity clip) const;
 
   /// @brief Provides an independent source-time reader for analysis history and lookahead.
   /// @param clip Entity owning the analysis scope.

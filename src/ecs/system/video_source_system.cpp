@@ -12,20 +12,22 @@ namespace {
 
 std::vector<VideoClipSource> CollectSources(entityx::EntityManager& entities, const TimelineServices& sources) {
   std::vector<VideoClipSource> result;
-  entities.each<FileVideoClip, ClipTiming, ClipPresentationRange>([&](entityx::Entity clip, const FileVideoClip&,
-      const ClipTiming& timing, const ClipPresentationRange& visibility) {
-    const auto& track = timing.source;
-    const auto& movie = sources.movie(track.asset);
-    ValidateMediaTrack(track, movie, media::TrackKind::Video);
-    result.push_back({clip, &movie, timing, visibility});
+  entities.each<MediaSource, TimeRange, SourceTiming, EffectiveClipRange>([&](entityx::Entity clip,
+      const MediaSource& source, const TimeRange& range, const SourceTiming& timing,
+      const EffectiveClipRange& visibility) {
+    if (!source.video_track) return;
+    const auto& movie = sources.movie(source.resource);
+    ValidateMediaTrack(*source.video_track, timing.trim, movie, media::TrackKind::Video);
+    result.push_back({clip, &movie, *source.video_track, range, timing, visibility});
   });
   return result;
 }
 
 bool CanPreroll(const VideoClipSource& clip, std::span<const VideoClipSource> sources) {
-  if (clip.placement.source.reverse) return true;
+  if (clip.timing.reverse) return true;
   const auto at = clip.visibility.range.start;
-  if (clip.visibility.starts_in_transition || !Before(clip.movie->video_range.start, SourceTime(clip.placement, at)))
+  if (clip.visibility.starts_in_transition ||
+      !Before(clip.movie->video_range.start, SourceTime(clip.project_range, clip.timing, at)))
     return false;
   return std::ranges::any_of(sources, [&](const VideoClipSource& other) {
     return Before(other.visibility.range.start, at) && Before(at, other.visibility.range.end);
@@ -40,13 +42,16 @@ void VideoSourceSystem::update(entityx::EntityManager& entities, entityx::EventM
   auto& video = sources->video;
   const auto clips = CollectSources(entities, *sources);
   video.SetSources(clips, events);
-  const auto evaluation = root.component<const TimelineEvaluation>();
-  const auto& frame = *root.component<const VideoFrameContext>();
+  const auto evaluation = root.component<const VideoEvaluationOptions>();
+  const auto& frame = *root.component<const SceneFrameContext>();
   video.PrepareFrame(frame.time, events);
-  entities.each<ClipSampleTime, FileVideoClip>([&](entityx::Entity clip, const ClipSampleTime& active, const FileVideoClip&) {
-    if (const auto* picture = video.Sample(clip, active.source, frame.target.size, evaluation->stop);
-        picture && evaluation->on_decode) evaluation->on_decode(*picture);
-  });
+  for (const auto& clip : clips) {
+    auto entity = clip.clip;
+    if (!entity.has_component<ClipLocalTime>()) continue;
+    const auto source = SourceTime(clip.project_range, clip.timing, frame.time);
+    if (const auto* picture = video.Sample(entity, source, frame.target.size, evaluation->stop))
+      entity.assign<VideoFrameRef>(picture);
+  }
 }
 
 void VideoPrerollSystem::update(entityx::EntityManager& entities, entityx::EventManager& events, entityx::TimeDelta) {

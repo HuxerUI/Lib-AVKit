@@ -56,12 +56,6 @@ huxerui_use_library(example_av_kit
         PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.."
 )
 
-if (APPLE OR ANDROID OR WIN32 OR HUXERUI_LIBRARY_GRAPH_ONLY)
-    set(AVKIT_LIB_CAMERA_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../Lib-Camera"
-            CACHE PATH "Lib-Camera source checkout")
-    huxerui_use_library(example_av_kit TARGET HuxerUI::Camera PATH "${AVKIT_LIB_CAMERA_SOURCE_DIR}")
-endif ()
-
 if (HUXERUI_LIBRARY_GRAPH_ONLY)
     return()
 endif ()
@@ -79,18 +73,9 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR ANDROID)
     if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
         enable_language(OBJCXX)
     endif ()
-    target_sources(example_av_kit PRIVATE src/capture_camera.cpp src/capture_avkit_device.cpp src/capture_effects.cpp)
+    target_sources(example_av_kit PRIVATE src/capture_camera.cpp src/capture_avkit_device.cpp)
 else ()
     target_sources(example_av_kit PRIVATE src/capture_unavailable.cpp)
-endif ()
-
-if (IOS)
-    # Include the resource-free scene dependencies in the HuxerUI iOS app archive.
-    foreach (avkit_scene_target IN ITEMS AVKit::Core AVKit::EntityX)
-        get_target_property(avkit_scene_library ${avkit_scene_target} ALIASED_TARGET)
-        set_property(TARGET ${avkit_scene_library} PROPERTY HUXERUI_LIBRARY TRUE)
-        huxerui_use_library(example_av_kit TARGET ${avkit_scene_target})
-    endforeach ()
 endif ()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR ANDROID)
@@ -99,7 +84,6 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR ANDROID)
             src/timeline_strip.cpp
             src/workbench_monitor.cpp
             src/workbench_overlay.cpp
-            src/workbench_player.cpp
     )
 endif ()
 

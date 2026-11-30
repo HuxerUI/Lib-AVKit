@@ -1,6 +1,7 @@
 #include "workbench_media.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -10,9 +11,7 @@
 #include <utility>
 
 #include <huxerui/avkit/timeline.h>
-#include "timeline_resources.h"
 #include "workbench_platform.h"
-#include "workbench_player.h"
 #include "app_resources.h"
 #include <huxerui/avkit/file_movie.h>
 
@@ -22,7 +21,20 @@ namespace {
 using namespace huxerui;
 using namespace huxerui::avkit;
 
-double Seconds(media::MediaTimestamp time) { return double(time.ticks) / time.timescale; }
+double Seconds(media::MediaTimestamp time) { return time.timescale ? double(time.ticks) / time.timescale : 0.0; }
+
+media::MediaTimestamp ProjectTime(double seconds) {
+  constexpr std::uint32_t scale = 1'000'000;
+  return {std::llround(seconds * scale), scale};
+}
+
+void ReportFallback(const CodecFallback& fallback) {
+  constexpr std::array operations{"Video decode", "Audio decode", "Video encode", "Audio encode"};
+  LogWorkbench(WorkbenchLogLevel::Warning, "%s, %s to %s, PTS %.3f: %s [%s]",
+      operations[static_cast<std::size_t>(fallback.operation)], fallback.from.c_str(), fallback.to.c_str(),
+      fallback.resume_at ? Seconds(*fallback.resume_at) : -1, fallback.cause.message.c_str(),
+      fallback.cause.platform_code.c_str());
+}
 
 PixelSize ChoosePreviewTextureSize(PixelSize project_canvas_size, float display_scale) {
   const auto short_edge = std::min(project_canvas_size.width, project_canvas_size.height);
@@ -52,7 +64,7 @@ bool ProbeExportSize(PixelSize size) {
   if (size.width > 8192 || size.height > 8192) return false;
   auto settings = FileExportSettings::Sdr(size);
   settings.video.frame_rate_numerator = kWorkbenchExportFrameRate;
-  return ProbeVideoExport(TimelineProviders(), settings).Succeeded();
+  return ProbeVideoExport(settings).Succeeded();
 }
 
 enum class ExportStage { Rendering, Cancelling, Generated, Saving, Saved, Failed };
@@ -168,87 +180,99 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
     Text("导入素材开始剪辑", TextRole::Title).With(Foreground(theme.colors.on_surface)),
   }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Center));
   View transport{};
-  using PreviewSession = std::pair<PixelSize, std::shared_ptr<WorkbenchPlayer>>;
+  struct PendingPresentation {
+    std::mutex mutex;
+    std::optional<WorkbenchFrame> latest;
+    std::optional<WorkbenchDrag> drag;
+    std::uint64_t drag_request{};
+    bool posted{};
+  };
+  struct PreviewSession {
+    PixelSize size;
+    std::shared_ptr<TimelinePreviewSession> session;
+    std::shared_ptr<PendingPresentation> pending;
+  };
   const auto player = UseState(PreviewSession{});
-  const auto playback = UseState(WorkbenchPlayback{});
+  const auto playback = UseState(TimelinePreviewStatus{});
   const auto exporting = context.exporting;
-  const auto resource_pack = views.resources;
   const auto display_scale = UseService<Resources>()->Configuration().display_scale;
-  const auto preview_texture_size = has_media && resource_pack
+  const auto preview_texture_size = has_media
       ? std::optional(ChoosePreviewTextureSize(project->canvas_size, display_scale)) : std::nullopt;
-  Lifecycle([player, playback, presented, preview_texture_size, resource_pack, timeline, tasks] {
-    struct PendingPresentation {
-      std::mutex mutex;
-      std::optional<WorkbenchFrame> latest;
-      bool posted{};
-    };
+  Lifecycle([player, playback, presented, preview_texture_size, project, timeline, tasks] {
     auto pending = std::make_shared<PendingPresentation>();
-    auto present = [tasks, presented, pending](WorkbenchFrame frame) {
+    auto present = [tasks, presented, pending](PreviewFrame frame) {
       {
         std::scoped_lock lock(pending->mutex);
-        pending->latest.emplace(std::move(frame));
+        auto drag = frame.transform_request && *frame.transform_request == pending->drag_request ? pending->drag : std::nullopt;
+        pending->latest.emplace(WorkbenchFrame{std::move(frame), std::move(drag)});
         if (std::exchange(pending->posted, true)) return;
       }
       tasks.Post([presented, pending] {
-        std::optional<WorkbenchFrame> shown;
-        try {
+        std::optional<WorkbenchFrame> frame;
+        {
           std::scoped_lock lock(pending->mutex);
-          auto latest = std::exchange(pending->latest, std::nullopt);
+          frame = std::exchange(pending->latest, std::nullopt);
           pending->posted = false;
-          if (latest && !latest->preview.stop.stop_requested()) {
-            // Publish the picture and its selection layout together on the UI sequence.
-            if (auto commit = std::exchange(latest->preview.commit, {})) commit();
-            shown.emplace(std::move(*latest));
-          }
+        }
+        try {
+          if (frame && frame->preview.Commit()) presented = std::move(frame);
         } catch (const std::exception& error) {
           LogWorkbench(WorkbenchLogLevel::Error, "Cannot present the preview frame: %s", error.what());
         }
-        if (shown) presented = std::move(shown);
       });
     };
+    const auto start = ProjectTime(timeline.position.Get());
     auto active = preview_texture_size
-        ? std::make_shared<WorkbenchPlayer>(*preview_texture_size, resource_pack, std::move(present)) : nullptr;
-    if (active) active->Seek(timeline.position.Get());
-    player = PreviewSession{preview_texture_size.value_or(PixelSize{}), active};
-    playback = WorkbenchPlayback{timeline.position.Get()};
+        ? std::make_shared<TimelinePreviewSession>(project, *preview_texture_size, std::move(present),
+              TimelinePreviewOptions{.start = start, .on_fallback = ReportFallback})
+        : nullptr;
+    player = PreviewSession{preview_texture_size.value_or(PixelSize{}), active, std::move(pending)};
+    playback = TimelinePreviewStatus{.pts = start};
     presented = std::nullopt;
     return [active] { if (active) active->Close(); };
   }, preview_texture_size);
   const auto session = player.Get();
-  const auto active = preview_texture_size && *preview_texture_size == session.first ? session.second : nullptr;
+  const auto active = preview_texture_size && *preview_texture_size == session.size ? session.session : nullptr;
   const auto picture = project;
   Lifecycle([active, picture] {
     if (!active || !picture) return;
-    active->Session().Pause();
-    active->Session().ApplyProject(picture);
+    active->Pause();
+    active->ApplyProject(picture);
   }, active, picture);
   const auto drag = preview_drag();
-  Lifecycle([active, drag] {
+  Lifecycle([active, pending = session.pending, drag] {
     if (!active) return;
-    if (drag) active->Session().Pause();
-    active->SetDrag(drag);
+    if (drag) active->Pause();
+    std::scoped_lock lock(pending->mutex);
+    pending->drag_request = drag ? active->SetTransformDelta(drag->target, drag->delta) : 0;
+    pending->drag = drag;
+    if (!drag) active->ClearTransform();
   }, active, drag);
   const auto seek = timeline.seek.Get();
   Lifecycle([active, picture, timeline, playback, seek] {
-    if (!active || !picture || !seek || active->Closed()) return;
+    if (!active || !picture || !seek || active->Status().closed) return;
     timeline.seek = std::nullopt;
-    playback = WorkbenchPlayback{*seek};
-    if (timeline.scrubbing.Get()) active->Session().Pause();
-    active->Seek(*seek);
+    const auto at = ProjectTime(*seek);
+    playback = TimelinePreviewStatus{.pts = at};
+    if (timeline.scrubbing.Get()) active->Pause();
+    active->Seek(at);
   }, active, picture, seek);
   Lifecycle([active, tasks, playback, timeline] {
-    if (!active) return;
-    tasks.Launch([active, playback, timeline]() -> Task<void> {
-      while (!active->Closed()) {
+    TaskHandle poll;
+    if (active) poll = tasks.Launch([active, playback, timeline]() -> Task<void> {
+      for (;;) {
         const auto state = active->Status();
+        if (state.closed) break;
         const auto previous = playback.Get();
         if (state != previous) playback = state;
+        const auto seconds = Seconds(state.pts);
         if (state.ready && (state.playing || previous.playing) && !timeline.scrubbing.Get() && !timeline.seek.Get() &&
-            state.seconds != timeline.position.Get())
-          timeline.position = state.seconds;
+            seconds != timeline.position.Get())
+          timeline.position = seconds;
         co_await Delay(std::chrono::milliseconds(60));
       }
     });
+    return [poll] { poll.Cancel(); };
   }, active);
   const auto duration = has_media ? Seconds(project->Range().end) : 0.0;
   const auto status = playback.Get();
@@ -261,15 +285,12 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
     } else if (exporting.Get()) preview = {};
     else preview = Text("正在准备预览…");
   }
-  const auto play = [active, picture, duration] {
-    if (!active || !picture || active->Closed()) return;
-    const auto displayed = active->Status();
-    if (displayed.playing) {
-      active->Session().Pause();
-    } else {
-      if (displayed.seconds >= duration - 1.0 / kTimelinePreviewRate) active->Seek(0.0);
-      active->Session().Play();
-    }
+  const auto play = [active, picture] {
+    if (!active || !picture) return;
+    const auto status = active->Status();
+    if (status.closed) return;
+    if (status.playing) active->Pause();
+    else active->Play();
   };
   const auto document = context.document.Get();
   const auto change_history = [context](bool redo) {
@@ -358,24 +379,27 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
     export_menu.Show(export_anchor, std::move(choices));
   };
   const auto begin_export = [=, revision = project] {
-    if (!resource_pack || context.busy.Get()) return;
+    if (!has_media || context.busy.Get()) return;
     const auto work = std::make_shared<ExportWork>();
     export_progress = 0.0F;
     export_status = ExportStatus{ExportStage::Rendering, document ? document->title : "剪辑工程", resolution, duration, work};
     RunWorkbenchAction(context, [=]() -> Task<void> {
       exporting = true;
       try {
-        auto preview = player.Get().second;
-        auto encoded = co_await RunWorker([cache = context.cache, revision, resource_pack, resolution, duration, work,
+        auto preview = player.Get().session;
+        auto encoded = co_await RunWorker([cache = context.cache, revision, resolution, work,
                                            preview = std::move(preview)] {
           const auto output = std::make_shared<ExportFile>(WorkbenchOutput(cache, "Exports", "成片.mp4"));
           auto settings = FileExportSettings::Sdr(resolution);
           settings.video.frame_rate_numerator = kWorkbenchExportFrameRate;
-          ExportWorkbenchMovie(revision, output->path, settings, resource_pack,
-              [work, duration](media::MediaTimestamp pts) {
-                if (work->stop.stop_requested()) throw std::runtime_error("Export cancelled");
-                work->progress.store(std::clamp(float(Seconds(pts) / duration), 0.0F, 0.99F), std::memory_order_relaxed);
-              }, work->stop.get_token(), preview.get());
+          ExportProject(revision, output->path, settings, {
+              .on_fallback = ReportFallback,
+              .on_progress = [work](double progress) {
+                work->progress.store(static_cast<float>(progress), std::memory_order_relaxed);
+              },
+              .stop = work->stop.get_token(),
+              .preview = preview.get(),
+          });
           return output;
         });
         export_status.Update([&](auto& current) {
@@ -460,7 +484,7 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
       }.With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Center)), "导出分辨率 " + ResolutionLabel(selected_height),
           theme, show_resolutions, allowed).With(export_anchor) : View{},
       WorkbenchControl(Button(wide ? "导出 MP4" : "导出").OnClick(begin_export)
-          .With(Enabled(allowed && has_media && resource_pack && fits_encoder(resolution, selected_height) &&
+          .With(Enabled(allowed && has_media && fits_encoder(resolution, selected_height) &&
                         context.picker->CanSaveFiles())),
           theme, WorkbenchActionTone::Primary, true),
     }.With(Padding(EdgeInsets::Symmetric(wide ? 14.0F : 6.0F, 2.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
@@ -494,7 +518,7 @@ std::shared_ptr<const StripResult> UseEditorStrip(std::shared_ptr<const ProjectS
   };
   const auto result = UseState(Sample{});
   Lifecycle([worker] {
-    worker = std::make_shared<StripWorker>(TimelineProviders(), OpenCanvasThumbnailSource());
+    worker = std::make_shared<StripWorker>(OpenCanvasThumbnailSource());
   });
   const auto sampler = worker.Get();
   const auto [previous, cached] = result.Get();

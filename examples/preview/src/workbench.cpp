@@ -1,4 +1,6 @@
 #include <algorithm>
+
+#include <huxerui/avkit/edit_template.h>
 #include <array>
 #include <cctype>
 #include <cmath>
@@ -101,7 +103,7 @@ void OpenDocument(const WorkbenchContext& context, State<Page> page, std::option
     if (!file) co_return;
     if (const auto current = context.document.Get(); current && current->dirty)
       co_await SaveWorkbenchDocument(context);
-    auto opened = co_await RunWorker([source = *file] { return OpenWorkbenchProject(source); });
+    auto opened = co_await RunWorker([source = *file, resources = context.Inputs()] { return OpenWorkbenchProject(source, resources); });
     context.document = std::move(opened);
     page = Page::Edit;
   });
@@ -199,10 +201,7 @@ View Templates(WorkbenchContext context, State<Page> page, State<bool> detail, b
   const auto& theme = UseTheme();
   const auto which = UseState(std::size_t{});
   const auto inputs = UseState(std::vector<std::optional<AssetSource>>{});
-  const auto resources = UseService<Resources>();
-  const auto catalog_state = UseState(std::shared_ptr<const ResourceCatalog>{});
-  Lifecycle([resources, catalog_state] { catalog_state = LoadWorkbenchResources(*resources); }, resources);
-  const auto templates = catalog_state.Get();
+  const auto templates = context.resources;
   const auto& preset = kPresets[which.Get()];
   const ResourceRef reference{preset.key};
   const auto names = templates ? OpenEditTemplate(*templates, reference).slots : std::vector<std::string>{};
@@ -347,7 +346,7 @@ View CapturePage(WorkbenchContext context, State<Page> page, State<bool> capturi
   const auto append = [context, page](File file) -> Task<void> {
     auto asset = co_await RunWorker([file] { return ReadWorkbenchVisual(file); });
     auto edited = context.document.Get();
-    if (!edited) edited = EmptyWorkbenchProject();
+    if (!edited) edited = EmptyWorkbenchProject(context.Inputs());
     AppendWorkbenchMovie(*edited, std::move(asset));
     context.document = std::move(edited);
     page = Page::Edit;
@@ -388,8 +387,11 @@ View Workbench() {
       if (result.Succeeded()) browse_library = result.Value().can_browse;
     });
   });
+  const auto resources = UseService<Resources>();
+  const auto inputs = UseState(std::shared_ptr<const ResourceInputs>{});
+  Lifecycle([resources, inputs] { inputs = LoadWorkbenchResources(*resources); }, resources);
   const WorkbenchContext context{tasks, UseService<FilePicker>(), directories.data_directory, directories.cache_directory,
-                                document, message, busy, exporting, media_request, browse_library};
+                                document, message, busy, exporting, media_request, browse_library, inputs.Get()};
   const auto selected = page.Get();
   const bool can_switch = !busy.Get() && !capturing.Get();
   const auto navigate = [page, message, template_detail](Page target) {
@@ -628,8 +630,8 @@ void StartWorkbenchProject(const WorkbenchContext& context, std::function<void()
             throw std::runtime_error("无法导入 " + file.Name() + "。" + failure.what());
           }
         }
-        auto document = co_await RunWorker([assets = std::move(assets)]() mutable {
-          return CreateWorkbenchProject(std::move(assets));
+        auto document = co_await RunWorker([assets = std::move(assets), resources = context.Inputs()]() mutable {
+          return CreateWorkbenchProject(std::move(assets), resources);
         });
         if (const auto current = context.document.Get(); current && current->dirty)
           co_await SaveWorkbenchDocument(context);

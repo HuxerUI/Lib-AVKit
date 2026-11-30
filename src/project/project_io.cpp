@@ -1,6 +1,6 @@
 #include "project_internal.h"
 
-#include <huxerui/avkit/resource_catalog.h>
+#include "project/resource_catalog.h"
 
 #include <iomanip>
 #include <limits>
@@ -78,9 +78,97 @@ void Put(std::ostream& output, const ResourceRef& resource) {
   output << std::quoted(resource.key);
 }
 
+void PutSlots(std::ostream& output, const std::vector<PagEditableSlot>& slots) {
+  output << ' ' << slots.size();
+  for (const auto& slot : slots) output << ' ' << std::quoted(slot.name) << ' ' << slot.editable_index;
+}
+
+std::vector<PagEditableSlot> ReadSlots(std::istream& input) {
+  std::vector<PagEditableSlot> slots;
+  for (auto count = Read<std::size_t>(input); count; --count)
+    slots.push_back({Text(input), Read<int>(input)});
+  return slots;
+}
+
+void PutResources(std::ostream& output, const ResourceCatalog& resources, const File& destination) {
+  for (const auto& [key, data] : resources.Entries()) {
+    if (const auto file = resources.FindLocalFile(key); file && !resources.FindMedia(key)) {
+      if (*file == destination) throw std::invalid_argument("A project document cannot replace a resource file");
+      const auto* metadata = resources.Find<PagMetadata>(key);
+      output << (metadata ? "pag_file " : "resource_file ");
+      Put(output, key);
+      output << ' ' << std::quoted(file->Path());
+      if (metadata) {
+        PutSlots(output, metadata->text_slots);
+        PutSlots(output, metadata->image_slots);
+        output << ' ';
+        Put(output, metadata->font.value_or(ResourceRef{}));
+        output << ' ' << metadata->transition_slots.has_value();
+        if (metadata->transition_slots)
+          output << ' ' << std::quoted((*metadata->transition_slots)[0]) << ' ' << std::quoted((*metadata->transition_slots)[1]);
+        output << ' ' << metadata->fit_text_to_canvas;
+      }
+      output << '\n';
+    } else if (const auto* sequence = dynamic_cast<const MaskSequenceData*>(data.get())) {
+      output << "mask_sequence ";
+      Put(output, key);
+      output << ' ';
+      Put(output, sequence->frame_interval);
+      output << ' ' << sequence->frames.size();
+      for (const auto& frame : sequence->frames) {
+        output << ' ';
+        Put(output, frame.resource);
+        output << ' ' << static_cast<unsigned>(frame.channel);
+      }
+      output << '\n';
+    } else if (const auto* model = dynamic_cast<const detail::NcnnModelResource*>(data.get())) {
+      output << "ncnn_model ";
+      Put(output, key);
+      output << ' ' << static_cast<unsigned>(model->kind) << ' ';
+      Put(output, model->parameters);
+      output << ' ';
+      Put(output, model->weights);
+      output << '\n';
+    }
+  }
+}
+
+void ReadResources(std::istream& input, ResourceCatalog& resources) {
+  for (auto tag = Read<std::string>(input); tag != "end"; tag = Read<std::string>(input)) {
+    auto key = ReadResource(input);
+    if (tag == "resource_file") {
+      resources.Register(std::move(key), File(Text(input)));
+    } else if (tag == "pag_file") {
+      auto file = File(Text(input));
+      PagMetadata metadata;
+      metadata.text_slots = ReadSlots(input);
+      metadata.image_slots = ReadSlots(input);
+      if (auto font = ReadResource(input); !font.key.empty()) metadata.font = std::move(font);
+      if (Read<bool>(input)) metadata.transition_slots = std::array{Text(input), Text(input)};
+      metadata.fit_text_to_canvas = Read<bool>(input);
+      resources.Register(std::move(key), std::move(file), std::move(metadata));
+    } else if (tag == "mask_sequence") {
+      MaskSequenceData sequence;
+      sequence.frame_interval = ReadTime(input);
+      for (auto count = Read<std::size_t>(input); count; --count) {
+        auto frame = ReadResource(input);
+        sequence.frames.push_back({std::move(frame), static_cast<MaskChannel>(Read<unsigned>(input))});
+      }
+      resources.Register(std::move(key), std::move(sequence));
+    } else if (tag == "ncnn_model") {
+      const auto kind = static_cast<NcnnModelKind>(Read<unsigned>(input));
+      auto parameters = ReadResource(input);
+      auto weights = ReadResource(input);
+      resources.Register(std::move(key), detail::NcnnModelResource{kind, std::move(parameters), std::move(weights)});
+    } else {
+      throw std::runtime_error("Invalid project resource record");
+    }
+  }
+}
+
 void PutBackground(std::ostream& output, const BackgroundReplacementSpec& effect) {
   Put(output, effect.color);
-  if (const auto* model = std::get_if<PortraitMask>(&effect.mask)) {
+  if (const auto* model = std::get_if<PortraitSegmentation>(&effect.mask)) {
     output << " p " << std::quoted(model->model_id);
   } else if (const auto* mask = std::get_if<StaticMask>(&effect.mask)) {
     output << " s ";
@@ -97,7 +185,7 @@ void PutBackground(std::ostream& output, const BackgroundReplacementSpec& effect
 BackgroundReplacementSpec ReadBackground(std::istream& input) {
   BackgroundReplacementSpec effect{ReadColor(input)};
   switch (Read<char>(input)) {
-    case 'p': effect.mask = PortraitMask{Text(input)}; break;
+    case 'p': effect.mask = PortraitSegmentation{Text(input)}; break;
     case 's': {
       auto resource = ReadResource(input);
       const auto channel = Read<char>(input);
@@ -156,28 +244,67 @@ PagReplacements ReadReplacements(std::istream& input) {
   return replacements;
 }
 
-void Put(std::ostream& output, const OverlayContent& content) {
-  if (const auto* still = std::get_if<StillImageSource>(&content)) {
-    output << "s ";
-    Put(output, still->resource);
-  } else {
-    const auto& pag = std::get<PagOverlay>(content);
-    output << "p ";
-    Put(output, pag.resource);
-    output << ' ' << (pag.playback == AnimationPlayback::Loop ? 'l' : 'h');
-    PutReplacements(output, pag.replacements);
-  }
+void PutOverlayContent(std::ostream& output, const ImageOverlayInstance& overlay) {
+  output << "s ";
+  Put(output, overlay.image.resource);
 }
 
-OverlayContent ReadOverlayContent(std::istream& input) {
+void PutOverlayContent(std::ostream& output, const PagOverlayInstance& overlay) {
+  output << "p " << static_cast<unsigned>(overlay.role) << ' ';
+  Put(output, overlay.pag.resource);
+  output << ' ' << (overlay.pag.playback == AnimationPlayback::Loop ? 'l' : 'h');
+  PutReplacements(output, overlay.pag.replacements);
+}
+
+template<class Overlay>
+void PutOverlay(std::ostream& output, const Overlay& overlay) {
+  const auto& params = overlay.params;
+  const auto& transform = params.transform;
+  output << overlay.id.value << ' ';
+  Put(output, params.range);
+  output << ' ';
+  Put(output, Rect{transform.translation.x, transform.translation.y, transform.scale.width, transform.scale.height});
+  output << ' ' << transform.rotation_degrees << ' ' << transform.pivot.x << ' ' << transform.pivot.y << ' '
+         << params.opacity << ' ' << params.anchor.has_value();
+  if (const auto& anchor = params.anchor) {
+    output << ' ' << static_cast<int>(anchor->part) << ' ' << std::quoted(anchor->point)
+           << ' ' << std::quoted(anchor->axis_point.value_or(""));
+  }
+  output << ' ' << params.depth.has_value();
+  if (params.depth) output << ' ' << params.depth->meters;
+  output << ' ';
+  PutOverlayContent(output, overlay);
+  output << '\n';
+}
+
+void ReadOverlay(std::istream& input, Overlays& overlays) {
+  const InstanceId id{Read<std::uint64_t>(input)};
+  OverlayParams params;
+  params.range = ReadRange(input);
+  const auto rect = ReadRect(input);
+  params.transform = {{rect.x, rect.y}, {rect.width, rect.height}, Read<float>(input),
+                      {Read<float>(input), Read<float>(input)}};
+  params.opacity = Read<float>(input);
+  if (Read<bool>(input)) {
+    const auto part = static_cast<analysis::TrackedPart>(Read<int>(input));
+    auto point = Text(input);
+    auto axis = Text(input);
+    params.anchor = analysis::TrackingAnchor{part, std::move(point),
+                                            axis.empty() ? std::nullopt : std::optional{std::move(axis)}};
+  }
+  if (Read<bool>(input)) params.depth = OcclusionDepth{Read<float>(input)};
   const auto kind = Read<char>(input);
-  if (kind != 's' && kind != 'p') throw std::runtime_error("Invalid overlay content");
+  if (kind == 's') {
+    overlays.Add(ImageOverlayInstance{id, std::move(params), {ReadResource(input)}});
+    return;
+  }
+  if (kind != 'p') throw std::runtime_error("Invalid overlay content");
+  const auto role = static_cast<OverlayRole>(Read<unsigned>(input));
   auto resource = ReadResource(input);
-  if (kind == 's') return StillImageSource{std::move(resource)};
   const auto playback = Read<char>(input);
   if (playback != 'l' && playback != 'h') throw std::runtime_error("Invalid overlay animation playback mode");
-  return PagOverlay{std::move(resource), ReadReplacements(input),
-                    playback == 'l' ? AnimationPlayback::Loop : AnimationPlayback::HoldLast};
+  overlays.Add(PagOverlayInstance{id, std::move(params),
+      {std::move(resource), ReadReplacements(input), playback == 'l' ? AnimationPlayback::Loop : AnimationPlayback::HoldLast}, role});
 }
 
 void RequireIo(IoResult<void> result) {
@@ -194,7 +321,7 @@ void Project::Save(const File& destination) const {
   output << "AVKIT_PROJECT " << kProjectFormatVersion << '\n';
   output << "canvas " << project.canvas_size.width << ' ' << project.canvas_size.height << '\n';
   output << "revision " << project.revision << ' ' << project.next_id << '\n';
-  const auto media = project.resources->Media();
+  const auto media = project.Assets();
   output << "assets " << media.size() << '\n';
   for (const auto& [key, asset] : media) {
     output << "asset ";
@@ -221,7 +348,7 @@ void Project::Save(const File& destination) const {
       Put(output, placement.timeline);
       output << ' ';
       Put(output, clip.destination);
-      output << ' ' << clip.stickers.size() << ' ' << placement.source.reverse << ' ' << clip.background.has_value();
+      output << ' ' << clip.stickers.Size() << ' ' << placement.source.reverse << ' ' << clip.background.has_value();
       if (clip.background) {
         output << ' ';
         PutBackground(output, *clip.background);
@@ -239,26 +366,10 @@ void Project::Save(const File& destination) const {
       Put(output, clip.audio_mix.fade_out);
       output << ' ' << clip.fill << ' ' << clip.rotation_degrees << ' '
              << (clip.voice_effect ? static_cast<int>(*clip.voice_effect) : 0) << '\n';
-      for (const auto& sticker : clip.stickers) {
-        output << "sticker " << sticker.id.value << ' ';
-        Put(output, sticker.content);
-        output << ' ';
-        Put(output, sticker.destination);
-        const auto& anchor = sticker.anchor;
-        output << ' ' << anchor.has_value();
-        if (anchor) {
-          output << ' ' << static_cast<int>(anchor->part) << ' ' << std::quoted(anchor->point)
-                 << ' ' << std::quoted(anchor->axis_point.value_or(""));
-        }
-        output << ' ' << sticker.depth.has_value();
-        if (sticker.depth) output << ' ' << sticker.depth->meters;
-        output << ' ' << (sticker.range != TimeRange{});
-        if (sticker.range != TimeRange{}) {
-          output << ' ';
-          Put(output, sticker.range);
-        }
-        output << ' ' << static_cast<unsigned>(sticker.kind) << ' ' << sticker.opacity << ' ' << sticker.rotation_degrees << '\n';
-      }
+      clip.stickers.ForEach([&](const auto& sticker) {
+        output << "sticker ";
+        PutOverlay(output, sticker);
+      });
     }
   }
   output << "transitions " << project.transitions.size() << '\n';
@@ -277,21 +388,16 @@ void Project::Save(const File& destination) const {
       }
     } else {
       output << " p ";
-      Put(output, std::get<PagTransitionSource>(spec.effect).resource);
+      Put(output, std::get<PagTransition>(spec.effect).resource);
       output << '\n';
     }
   }
-  output << "overlays " << project.overlays.size() << '\n';
-  for (const auto& overlay : project.overlays) {
-    output << "overlay " << overlay.id.value << ' ' << static_cast<unsigned>(overlay.kind) << ' ';
-    Put(output, overlay.range);
-    output << ' ';
-    Put(output, overlay.destination);
-    output << ' ';
-    Put(output, overlay.content);
-    output << ' ' << overlay.opacity << ' ' << overlay.rotation_degrees;
-    output << '\n';
-  }
+  output << "overlays " << project.overlays.Size() << '\n';
+  project.overlays.ForEach([&](const auto& overlay) {
+    output << "overlay ";
+    PutOverlay(output, overlay);
+  });
+  PutResources(output, *project.resources_, destination);
   output << "end\n";
   if (!output) throw std::runtime_error("Cannot serialize the project");
   for (const auto& [key, asset] : media) {
@@ -305,7 +411,7 @@ void Project::Save(const File& destination) const {
   stage.Publish(destination, true);
 }
 
-Project Project::Open(const File& source) {
+Project Project::Open(const File& source, const ResourceInputs& inputs) {
   auto text = source.ReadString();
   if (!text.Succeeded()) throw std::runtime_error(text.Error().message);
   std::istringstream input(std::move(text).Value());
@@ -335,7 +441,6 @@ Project Project::Open(const File& source) {
     }
     resources->Register(std::move(resource), std::move(asset));
   }
-  project.resources = std::move(resources);
   Tag(input, "tracks");
   for (auto count = Read<std::size_t>(input); count; --count) {
     Tag(input, "track");
@@ -359,21 +464,7 @@ Project Project::Open(const File& source) {
       else if (voice != 0) throw std::runtime_error("Invalid voice effect");
       for (auto stickers = sticker_count; stickers; --stickers) {
         Tag(input, "sticker");
-        OverlayInstance sticker{.id = {Read<std::uint64_t>(input)}};
-        sticker.content = ReadOverlayContent(input);
-        sticker.destination = ReadRect(input);
-        if (Read<bool>(input)) {
-          const auto part = static_cast<analysis::TrackedPart>(Read<int>(input));
-          auto point = Text(input);
-          auto axis = Text(input);
-          sticker.anchor = {part, std::move(point), axis.empty() ? std::nullopt : std::optional{std::move(axis)}};
-        }
-        if (Read<bool>(input)) sticker.depth = StickerDepth{Read<float>(input)};
-        if (Read<bool>(input)) sticker.range = ReadRange(input);
-        sticker.kind = static_cast<CanvasOverlayKind>(Read<unsigned>(input));
-        sticker.opacity = Read<float>(input);
-        sticker.rotation_degrees = Read<float>(input);
-        clip.stickers.push_back(std::move(sticker));
+        ReadOverlay(input, clip.stickers);
       }
       track.clips.push_back(std::move(clip));
     }
@@ -388,7 +479,7 @@ Project Project::Open(const File& source) {
     if (kind != 'm' && kind != 'p') throw std::runtime_error("Invalid transition effect");
     auto resource = ReadResource(input);
     if (kind == 'p') {
-      transition.spec.effect = PagTransitionSource{std::move(resource)};
+      transition.spec.effect = PagTransition{std::move(resource)};
     } else {
       MaskTransition mask{std::move(resource), Read<float>(input), Read<bool>(input)};
       for (auto keys = Read<std::size_t>(input); keys; --keys) {
@@ -406,14 +497,16 @@ Project Project::Open(const File& source) {
   Tag(input, "overlays");
   for (auto count = Read<std::size_t>(input); count; --count) {
     Tag(input, "overlay");
-    OverlayInstance overlay{{Read<std::uint64_t>(input)}, static_cast<CanvasOverlayKind>(Read<unsigned>(input)),
-                          ReadRange(input), ReadRect(input)};
-    overlay.content = ReadOverlayContent(input);
-    overlay.opacity = Read<float>(input);
-    overlay.rotation_degrees = Read<float>(input);
-    project.overlays.push_back(std::move(overlay));
+    ReadOverlay(input, project.overlays);
   }
-  Tag(input, "end");
+  ReadResources(input, *resources);
+  if (const auto& supplied = detail::ResourceAccess::Catalog(inputs)) {
+    auto combined = std::make_shared<ResourceCatalog>(*supplied);
+    combined->Restore(*resources);
+    project.resources_ = std::move(combined);
+  } else {
+    project.resources_ = std::move(resources);
+  }
   if ((input >> std::ws).peek() != std::char_traits<char>::eof()) throw std::runtime_error("Unexpected project data");
   return Project(std::move(project));
 }

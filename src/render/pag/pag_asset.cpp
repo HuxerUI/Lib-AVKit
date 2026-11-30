@@ -85,13 +85,13 @@ std::shared_ptr<const detail::PagFont> ResolveFont(const ResourceCatalog& resour
 
 detail::ResolvedPagAsset detail::ResolvePagAsset(const PagOverlay& source, const ResourceCatalog& resources,
                                                   PagFontCache& fonts, const PagEditableIndices* slots) {
-  const auto& asset = resources.Get<PagAsset>(source.resource);
+  const auto& metadata = resources.Get<PagMetadata>(source.resource);
   ResolvedPagAsset result{source.resource};
-  const auto font = asset.font ? ResolveFont(resources, fonts, *asset.font) : nullptr;
+  const auto font = metadata.font ? ResolveFont(resources, fonts, *metadata.font) : nullptr;
   if (font) {
-    for (const auto& slot : asset.text_slots) result.texts.push_back({slot.editable_index, std::nullopt, font});
+    for (const auto& slot : metadata.text_slots) result.texts.push_back({slot.editable_index, std::nullopt, font});
   }
-  const auto bound = slots ? std::nullopt : std::optional{ResolvePagIndices(asset, source.replacements)};
+  const auto bound = slots ? std::nullopt : std::optional{ResolvePagIndices(metadata, source.replacements)};
   const auto& editable = slots ? *slots : *bound;
   for (std::size_t i = 0; i < source.replacements.texts.size(); ++i) {
     const auto& text = source.replacements.texts[i];
@@ -102,7 +102,7 @@ detail::ResolvedPagAsset detail::ResolvePagAsset(const PagOverlay& source, const
         replacement != result.texts.end()) *replacement = std::move(value);
     else result.texts.push_back(std::move(value));
   }
-  if (asset.fit_text_to_canvas && result.texts.empty()) result.texts.push_back({asset.text_slots.front().editable_index});
+  if (metadata.fit_text_to_canvas && result.texts.empty()) result.texts.push_back({metadata.text_slots.front().editable_index});
   for (std::size_t i = 0; i < source.replacements.images.size(); ++i) {
     const auto& image = source.replacements.images[i];
     const auto index = editable.image.at(i);

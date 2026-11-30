@@ -18,7 +18,8 @@ struct AudioCursor {
 };
 
 struct AudioPlayback {
-  AudioSource binding;
+  const MovieAsset* movie;
+  AudioTrack track;
   AudioCursor cursor;
   std::int64_t reverse_start{};
   std::vector<std::int16_t> reverse_pcm;
@@ -30,7 +31,6 @@ struct AudioPlayback {
 } // namespace
 
 struct TimelineAudioSource::Impl {
-  const CodecProviders& providers;
   CodecPolicy policy;
   const OnCodecFallback& report;
   std::map<entityx::Entity, AudioPlayback> clips;
@@ -39,7 +39,7 @@ struct TimelineAudioSource::Impl {
                std::stop_token stop, const auto& consume) {
     const auto stride = movie.pcm.ChannelCount() * sizeof(std::int16_t);
     if (!cursor.reader)
-      cursor.reader = std::make_unique<MovieReader>(movie, providers, TrackKind::Audio,
+      cursor.reader = std::make_unique<MovieReader>(movie, TrackKind::Audio,
           MediaTimestamp{source, movie.pcm.sample_rate}, policy, report);
     for (auto remaining = count; remaining > 0;) {
       if (!cursor.frame || source - cursor.frame->pts.ticks >= cursor.frame->sample_count)
@@ -153,18 +153,18 @@ struct TimelineAudioSource::Impl {
 
 };
 
-TimelineAudioSource::TimelineAudioSource(const CodecProviders& providers, CodecPolicy policy, const OnCodecFallback& report)
-    : impl_(std::make_unique<Impl>(Impl{providers, policy, report})) {}
+TimelineAudioSource::TimelineAudioSource(CodecPolicy policy, const OnCodecFallback& report)
+    : impl_(std::make_unique<Impl>(Impl{policy, report})) {}
 
 TimelineAudioSource::~TimelineAudioSource() = default;
 
-void TimelineAudioSource::Read(entityx::Entity clip, const AudioSource& binding, const MovieAsset& movie, const AudioFormat& output,
+void TimelineAudioSource::Read(entityx::Entity clip, const AudioTrack& track, const MovieAsset& movie, const AudioFormat& output,
                                std::int64_t trim, std::int64_t length, std::int64_t output_length, bool reverse,
                                std::int64_t offset,
                                std::int64_t count, std::stop_token stop, const ConsumePcm& consume) {
-  auto [entry, inserted] = impl_->clips.try_emplace(clip, AudioPlayback{binding});
+  auto [entry, inserted] = impl_->clips.try_emplace(clip, AudioPlayback{&movie, track});
   auto& playback = entry->second;
-  if (!inserted && playback.binding != binding) playback = AudioPlayback{binding};
+  if (!inserted && (playback.movie != &movie || playback.track != track)) playback = AudioPlayback{&movie, track};
   if (movie.pcm != output || length != output_length) {
     impl_->ReadConverted(movie, playback, output, trim, length, reverse, offset, count, stop, consume);
   } else if (reverse) {

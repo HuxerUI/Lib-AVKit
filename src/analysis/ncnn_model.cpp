@@ -89,8 +89,8 @@ ncnn::Mat ResizePictureRgb(const VideoFrame& image, int width, int height, std::
 }
 
 Network::Network(const NcnnModelAssets& assets, std::span<const char* const> outputs, const char* name)
-    : weights_(assets.weights.ReadBytes()) {
-  const auto parameters = assets.parameters.ReadBytes();
+    : weights_(assets.weights) {
+  const auto& parameters = assets.parameters;
   if (parameters.empty() || weights_.empty()) throw std::runtime_error(std::string(name) + " needs a graph and weights");
   net_.opt.use_vulkan_compute = false;
   net_.opt.use_fp16_storage = false;

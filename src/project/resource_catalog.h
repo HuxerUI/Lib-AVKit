@@ -1,63 +1,23 @@
 #pragma once
 
-/// @file
-/// @brief Resource inputs shared by projects, scene evaluation, and rendering.
-
-#include <array>
 #include <concepts>
 #include <map>
 #include <memory>
-#include <optional>
 #include <stdexcept>
-#include <string>
-#include <string_view>
 #include <utility>
-#include <vector>
 
 #include <huxerui/avkit/edit_template.h>
-#include <huxerui/file.h>
-#include <huxerui/resource.h>
+#include <huxerui/avkit/resources.h>
 #include <huxerui/stream.h>
 
-namespace huxerui::avkit {
+namespace huxerui::avkit::detail {
 
-/// @brief Maps a logical PAG slot name to the authored editable layer index.
-struct PagEditableSlot {
-  std::string name;
-  int editable_index;
-};
+struct NcnnModelResource final : ResourceData {
+  NcnnModelKind kind;
+  ResourceRef parameters, weights;
 
-/// @brief Editable features of a PAG composition stored under the same resource key.
-struct PagAsset {
-  /// Editable text slots addressable by name.
-  std::vector<PagEditableSlot> text_slots;
-  /// Editable image slots addressable by name.
-  std::vector<PagEditableSlot> image_slots;
-  /// Optional default font key in the same catalog.
-  std::optional<ResourceRef> font;
-  /// Outgoing and incoming image slots when used as a transition.
-  std::optional<std::array<std::string, 2>> transition_slots;
-  /// Fit the sole editable text slot to the instance bounds at the output resolution.
-  bool fit_text_to_canvas{};
-};
-
-/// @brief Base of the immutable records stored in the catalog.
-struct ResourceData {
-  virtual ~ResourceData() = default;
-};
-
-/// @brief Ordered coverage frames sampled by a clip effect or transition.
-struct MaskSequenceData final : ResourceData {
-  MaskSequenceData() = default;
-
-  /// @param images Image references and coverage channels in presentation order.
-  /// @param interval Frame interval for clip playback. Use zero for a transition-only sequence.
-  explicit MaskSequenceData(std::vector<MaskImage> images, media::MediaTimestamp interval = {});
-
-  /// Image references and channels in presentation order.
-  std::vector<MaskImage> frames;
-  /// Positive interval for clip playback. A zero interval is valid for transition-only sequences.
-  media::MediaTimestamp frame_interval{};
+  NcnnModelResource(NcnnModelKind model_kind, ResourceRef graph, ResourceRef data)
+      : kind(model_kind), parameters(std::move(graph)), weights(std::move(data)) {}
 };
 
 /// @brief Registers immutable resource records before publication.
@@ -87,12 +47,19 @@ public:
   /// @brief Returns all media records in registration order.
   std::vector<std::pair<ResourceRef, std::shared_ptr<const AssetSource>>> Media() const;
 
-  /// @brief Reports whether the catalog has any registered resources.
-  bool Empty() const noexcept { return entries_.empty(); }
+  /// @brief Adds distinct entries from a resource input set or shares existing records.
+  void Add(const ResourceCatalog& inputs);
 
-  /// @brief Returns a session catalog sharing the immutable records from both catalogs.
-  /// @param project Project media. Its media records supersede file entries with the same key.
-  ResourceCatalog WithMedia(const ResourceCatalog& project) const;
+  /// @brief Restores document-owned definitions over a compatible input set.
+  void Restore(const ResourceCatalog& document);
+
+  bool Contains(const ResourceRef& reference) const { return Lookup(reference) != nullptr; }
+
+  void Register(ResourceRef reference, NcnnModelResource model);
+
+  const NcnnModelResource* FindModel(NcnnModelKind kind) const;
+
+  const auto& Entries() const noexcept { return entries_; }
 
   /// @brief Registers packaged or memory-backed content without reading it.
   /// @param reference Key unique in the catalog.
@@ -103,13 +70,13 @@ public:
   /// @param reference Key unique in the catalog.
   /// @param file Local PAG file.
   /// @param metadata Editable slots and font references for this revision.
-  void Register(ResourceRef reference, File file, PagAsset metadata);
+  void Register(ResourceRef reference, File file, PagMetadata metadata);
 
   /// @brief Registers a packaged PAG file and its metadata under one key.
   /// @param reference Key unique in the catalog.
   /// @param asset Retained PAG bytes or an SDK raw resource.
   /// @param metadata Editable slots and font references for this revision.
-  void Register(ResourceRef reference, RawAsset asset, PagAsset metadata);
+  void Register(ResourceRef reference, RawAsset asset, PagMetadata metadata);
 
   /// @brief Registers an ordered set of separately readable mask images.
   /// @param reference Catalog key of the sequence.
@@ -120,20 +87,6 @@ public:
   /// @param reference Catalog key of the template.
   /// @param recipe Template tracks, resource references, and assembly rules.
   void Register(ResourceRef reference, EditTemplateRecipe recipe);
-
-  /// @brief Registers an extracted file after verifying it is inside the pack directory.
-  /// @param reference Key unique in the catalog.
-  /// @param root Existing pack directory.
-  /// @param relative_path File path relative to the pack directory.
-  /// @throws std::invalid_argument If the path escapes the pack or does not name a regular file.
-  void Register(ResourceRef reference, const File& root, std::string_view relative_path);
-
-  /// @brief Registers an extracted PAG file and its metadata under one key.
-  /// @param reference Key unique in the catalog.
-  /// @param root Existing pack directory.
-  /// @param relative_path PAG file path relative to the pack directory.
-  /// @param metadata Editable slots and font references for this revision.
-  void Register(ResourceRef reference, const File& root, std::string_view relative_path, PagAsset metadata);
 
   /// @brief Opens an independent input stream for a readable resource.
   /// @param reference Exact identity of a plain or PAG file.
@@ -152,14 +105,15 @@ public:
   /// @param reference Exact resource identity.
   /// @return Metadata borrowed from the catalog, or null when missing or of another type.
   template<class T>
-    requires (std::same_as<T, PagAsset> || std::same_as<T, MaskSequenceData> || std::same_as<T, EditTemplateRecipe>)
+    requires (std::same_as<T, PagMetadata> || std::same_as<T, MaskSequenceData> || std::same_as<T, EditTemplateRecipe> ||
+              std::same_as<T, NcnnModelResource>)
   const T* Find(const ResourceRef& reference) const {
     const auto* data = Lookup(reference);
-    if constexpr (std::same_as<T, PagAsset>) {
+    if constexpr (std::same_as<T, PagMetadata>) {
       const auto* entry = dynamic_cast<const PagData*>(data);
       return entry ? &entry->metadata : nullptr;
-    } else if constexpr (std::same_as<T, MaskSequenceData>) {
-      return dynamic_cast<const MaskSequenceData*>(data);
+    } else if constexpr (std::same_as<T, MaskSequenceData> || std::same_as<T, NcnnModelResource>) {
+      return dynamic_cast<const T*>(data);
     } else {
       const auto* entry = dynamic_cast<const EditTemplateData*>(data);
       return entry ? &entry->metadata : nullptr;
@@ -195,11 +149,11 @@ private:
 
   /// @brief Readable PAG content and the editable metadata of the same revision.
   struct PagData final : ResourceData {
-    PagData(File source, PagAsset value);
-    PagData(RawAsset source, PagAsset value);
+    PagData(File source, PagMetadata value);
+    PagData(RawAsset source, PagMetadata value);
 
     FileData content;
-    PagAsset metadata;
+    PagMetadata metadata;
   };
 
   /// @brief Edit template recipe stored under its catalog key.
@@ -217,4 +171,13 @@ private:
   std::vector<ResourceRef> media_;
 };
 
-} // namespace huxerui::avkit
+struct ResourceAccess {
+  static std::shared_ptr<const ResourceCatalog> Catalog(const ResourceInputs& inputs) { return inputs.resources_; }
+  static const std::shared_ptr<const ResourceCatalog>& Catalog(const ProjectSnapshot& snapshot) { return snapshot.resources_; }
+};
+
+} // namespace huxerui::avkit::detail
+
+namespace huxerui::avkit {
+using detail::ResourceCatalog;
+}

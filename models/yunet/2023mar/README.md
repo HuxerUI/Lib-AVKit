@@ -4,4 +4,4 @@ This pack contains the FP32 ncnn conversion of OpenCV Zoo's `face_detection_yune
 
 Verify the pack with `shasum -a 256 -c SHA256SUMS`. To reproduce the conversion, use PNNX 20261020 and run `pnnx yunet.onnx fp16=0` on the original model renamed to `yunet.onnx`. Distribute `LICENSE` with the generated graph and weights. [PNNX](https://pypi.org/project/pnnx/20261020/)
 
-Pass the two verified assets as `RawAsset` values to `CreateNcnnFaceAnalysisProvider`. Applications can use HuxerUI resources or provide memory-backed assets from their own model catalog.
+Register the two verified assets as local files or bundled assets with `ResourceInputs`. Configure the model as `NcnnModelKind::YuNetFace` using their resource keys. [Model input API](../../../include/huxerui/avkit/resources.h)

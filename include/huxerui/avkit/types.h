@@ -66,6 +66,11 @@ Affine2D CanvasRotation(Rect destination, PixelSize canvas, float degrees);
 Rect FitCanvasAspect(Rect bounds, PixelSize canvas, Size source);
 
 /// @brief Half-open media interval [start, end) with exact rational boundaries.
+/// An interval with equal boundaries is empty. The owner supplies the clock for both boundaries.
+/// As an ECS component on a clip or transition, it uses project time. On an overlay, it uses
+/// the scene clock unless ClipAttachment selects the owning clip's local project clock.
+/// Attach it directly to still-image clips to set their duration, and pair it with SourceTiming
+/// on media clips that map project time to a source trim.
 struct TimeRange {
   /// Inclusive start in the owning timeline or source clock.
   media::MediaTimestamp start;

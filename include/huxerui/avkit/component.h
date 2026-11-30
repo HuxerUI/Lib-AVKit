@@ -2,7 +2,8 @@
 
 /// @file
 /// @brief Built-in components for AVKit scene and timeline systems.
-/// The groups below distinguish inputs supplied by callers from state managed by scene systems.
+/// Public groups distinguish caller-supplied inputs from scene state that extensions can read.
+/// AVKit's internal components are declared under huxerui::avkit::detail.
 
 #include <array>
 #include <chrono>
@@ -27,12 +28,10 @@
 namespace huxerui::avkit {
 
 namespace analysis {
-class AnalysisProvider;
 struct TrackedPersonSample;
 }
 
 struct MovieAsset;
-class ResourceCatalog;
 
 /// @name Shared effect values
 /// Used by project and render APIs and by component fields.
@@ -96,11 +95,11 @@ struct MaskImage {
 };
 
 /// @brief Selects the portrait model that supplies foreground coverage.
-struct PortraitMask {
+struct PortraitSegmentation {
   /// Empty selects the analysis provider's default portrait model.
   std::string model_id;
 
-  bool operator==(const PortraitMask&) const = default;
+  bool operator==(const PortraitSegmentation&) const = default;
 };
 
 /// @brief A static coverage mask in oriented, pre-mirror source space.
@@ -153,11 +152,11 @@ struct MaskTransition {
 };
 
 /// @brief A PAG asset with outgoing and incoming image slots.
-struct PagTransitionSource {
+struct PagTransition {
   /// PAG asset with two distinct named image slots.
   ResourceRef resource;
 
-  bool operator==(const PagTransitionSource&) const = default;
+  bool operator==(const PagTransition&) const = default;
 };
 
 /// @brief Authored transition over a project-time overlap.
@@ -165,18 +164,18 @@ struct TransitionSpec {
   /// Half-open overlap on the project clock.
   TimeRange range;
   /// The effect evaluated across the overlap.
-  std::variant<MaskTransition, PagTransitionSource> effect;
+  std::variant<MaskTransition, PagTransition> effect;
 
   bool operator==(const TransitionSpec&) const = default;
 };
 
 /// @}
 
-/// @name Authored layer components
+/// @name Public layer inputs
 /// Applications and scene modules can set these on their layers. Project projection sets them for project-owned entities.
 /// ClipId and InstanceId are shared identifiers also attached directly for entity lookup.
-/// An optional TimeRange limits a drawable layer on its scene clock or, with ClipAttachment,
-/// on the owning clip's local project clock.
+/// Attach TimeRange directly to authored clips and transitions. A drawable overlay can omit it
+/// to follow its selected clock. With ClipAttachment, its range is relative to the owning clip.
 /// A layer can use Affine2D directly as an explicit local matrix. The tracking system sets it on its own anchors.
 /// @{
 
@@ -206,7 +205,7 @@ struct Transform3D {
 };
 
 /// @brief Compositing attributes, with a distinct order within the destination pass.
-struct LayerStyle {
+struct LayerCompositing {
   /// Back-to-front draw order. Each visible draw in a pass needs a distinct order.
   std::int32_t order;
   /// Composite operation applied to the destination.
@@ -218,55 +217,22 @@ struct LayerStyle {
 /// @brief Excludes a layer from final composition for this sample.
 struct HiddenLayer {};
 
-/// @brief Trim and playback direction for a clip's selected source track.
-struct ClipSource {
-  /// Imported asset to resolve in the current project.
-  ResourceRef asset;
-  /// Track identifier in that asset's container.
-  std::uint32_t track;
-  /// Half-open trim on the source presentation clock.
-  TimeRange range;
-  /// Reads the trim in descending source time while project time advances.
+/// @brief Maps a timed media entity's project interval to its selected source trim at unit speed.
+/// Attach with a project-clock TimeRange and a MediaSource that selects a video or audio track.
+/// A video and its linked original audio share this mapping. The audio track can offset the source trim.
+/// A still image uses its project TimeRange for visibility and local time.
+struct SourceTiming {
+  /// Half-open trim [start, end) on the source presentation clock, stored in ascending order.
+  /// The trim and the entity's project interval have the same duration.
+  TimeRange trim;
+  /// Traverses the trim from its exclusive end toward its start as project time advances.
   bool reverse{};
 
-  bool operator==(const ClipSource&) const = default;
+  bool operator==(const SourceTiming&) const = default;
 };
 
-/// @brief Maps a source trim to an equal-duration project interval.
-struct ClipTiming {
-  /// Source selection, trim, and direction.
-  ClipSource source;
-  /// Half-open placement interval on the project clock.
-  TimeRange timeline;
-
-  bool operator==(const ClipTiming&) const = default;
-};
-
-/// @brief Maps the endpoints of a project subrange into source time.
-/// @param clip Trim and project placement, including the source playback direction.
-/// @param project Interval contained in the clip's project placement.
-/// @return Ascending half-open source boundaries for either playback direction.
-/// @throws std::invalid_argument If the interval is invalid or outside the clip.
-TimeRange MapClipToSource(const ClipTiming& clip, TimeRange project);
-
-/// @brief Maps the endpoints of a source subrange into project time.
-/// @param clip Trim and project placement, including the source playback direction.
-/// @param source Interval contained in the clip's source trim.
-/// @return Ascending half-open project boundaries for either playback direction.
-/// @throws std::invalid_argument If the interval is invalid or outside the trim.
-TimeRange MapClipToProject(const ClipTiming& clip, TimeRange source);
-
-/// @brief Marks a file-backed video clip whose track is selected by ClipTiming.
-struct FileVideoClip {};
-
-/// @brief Static source and display geometry of a visual clip, assigned by project projection.
-struct ProjectImageSource {
-  ResourceRef resource; ///< Key of the still media in the scene catalog.
-  PixelSize size; ///< Oriented display size of the still source.
-};
-
-/// @brief Video-specific layout options applied to the layer bounds.
-struct VideoLayout {
+/// @brief Fit options for a video or still-image clip within its layer bounds.
+struct ClipFit {
   /// Keeps the layer bounds and center-crops the picture to cover them.
   bool fill{};
   /// Fits the layer bounds to the sample's display aspect ratio before composition.
@@ -291,7 +257,7 @@ struct BackgroundReplacement {
   bool operator==(const BackgroundReplacement&) const = default;
 };
 
-/// @brief Requests source-space geometry for analysis even if the clip has no crop or mask.
+/// @brief Requests ClipSourceMapping on an active video clip even if it has no crop or mask.
 struct SourceGeometryRequired {};
 
 /// @brief A PAG resource and the authored bindings for one instance.
@@ -306,15 +272,14 @@ struct PagOverlay {
   bool operator==(const PagOverlay&) const = default;
 };
 
-/// @brief A packaged still image supplied to a layer.
+/// @brief A resource supplying a drawable static image.
+/// On a clip, TimeRange controls its project duration. On an overlay, the layer clock controls visibility.
 struct StillImageSource {
+  /// Image key in the scene catalog. Imported clip images also carry display dimensions in the catalog.
   ResourceRef resource;
 
   bool operator==(const StillImageSource&) const = default;
 };
-
-/// @brief The drawable content of one authored overlay. Projection attaches the selected component.
-using OverlayContent = std::variant<StillImageSource, PagOverlay>;
 
 /// @brief Owning clip clock for an attached layer, independent of its spatial parent.
 struct ClipAttachment {
@@ -323,30 +288,40 @@ struct ClipAttachment {
 };
 
 /// @brief Attachment of a layer to a tracked landmark and its spatial anchor entity.
-struct TrackedSticker {
+struct LandmarkAttachment {
   /// Spatial entity whose transform is resolved from the current observation.
   entityx::Entity anchor;
   /// Body part and landmarks used to place the anchor.
   analysis::TrackingAnchor binding;
 };
 
-/// @brief Camera-space depth of a sticker, in meters.
-struct StickerDepth {
+/// @brief Camera-space depth of a layer for occlusion, in meters.
+struct OcclusionDepth {
   /// Positive distance along the camera optical axis.
   float meters;
 
-  bool operator==(const StickerDepth&) const = default;
+  bool operator==(const OcclusionDepth&) const = default;
 };
 
-/// @brief Audio track sampled on its owning clip's clock.
-struct AudioSource {
-  /// Imported asset supplying PCM after decode.
-  ResourceRef asset;
-  /// Source audio track identifier.
+/// @brief Audio track selection within a MediaSource.
+struct AudioTrack {
+  /// Track identifier in the source container.
   std::uint32_t track;
-  media::MediaTimestamp source_offset; ///< Audio source start relative to the clip source start.
+  /// Signed offset from SourceTiming::trim to the audio trim. Zero for independent audio clips.
+  media::MediaTimestamp source_offset{};
 
-  bool operator==(const AudioSource&) const = default;
+  bool operator==(const AudioTrack&) const = default;
+};
+
+/// @brief One timed media resource and the tracks the entity consumes from it.
+/// Attach with a project-clock TimeRange and SourceTiming. Select at least one track.
+struct MediaSource {
+  /// Catalog key shared by the selected tracks.
+  ResourceRef resource;
+  /// Video track identifier. Empty for audio-only clips.
+  std::optional<std::uint32_t> video_track;
+  /// Audio track and source offset. Empty when the entity has no original or independent audio.
+  std::optional<AudioTrack> audio_track;
 };
 
 /// @brief Clip audio gain and linear fades in project time.
@@ -366,9 +341,10 @@ enum class VoiceEffect { Robot = 1 };
 
 /// @}
 
-/// @name Source adapter inputs
-/// The camera and audio adapters set these as input arrives. External producers can set them on their own source entities.
-/// Attach an imported render::Texture directly to a layer to take precedence over decoded video or PAG.
+/// @name Public source adapter inputs
+/// Producers attach source data to their own entities before the corresponding evaluation stage.
+/// Attach render::Texture or render::ImagePixels to supply a layer's picture or override its authored picture.
+/// If both are present, the texture takes precedence. An optional render::SourceSampling maps the supplied input.
 /// @{
 
 /// @brief Source geometry paired with the camera entity's render::Texture component.
@@ -381,16 +357,18 @@ struct CameraFrameGeometry {
   bool mirrored{};
 };
 
-/// @brief A retained input block aligned to the current audio evaluation.
+/// @brief PCM supplied by an external producer for timeline mixing.
+/// Set this component in BeforeAudio using the scene root's AudioBlockEvaluation. Replace or remove it
+/// for each block so the mixer reads only input for the current audio evaluation.
 struct LivePcmInput {
-  /// Captured PCM block with a timestamp in the capture clock.
+  /// Retained PCM whose PTS, sample count, and format match the current AudioBlockEvaluation.
   media::AudioFrame frame;
 };
 
 /// @}
 
-/// @name Scene-managed relationships
-/// RenderScene and project projection maintain these relationships. External systems can inspect them.
+/// @name Public scene state
+/// AVKit maintains this state. Extension systems can read it on the scene's owning sequence.
 /// @{
 
 /// @brief A spatial relationship with independent entity lifetimes.
@@ -400,23 +378,9 @@ struct SpatialParent {
   entityx::Entity entity;
 };
 
-/// @brief Two clip entities and the roots of their offscreen transition passes.
-struct TransitionLink {
-  /// Outgoing and incoming clip entities, respectively.
-  entityx::Entity from, to;
-  /// Spatial roots for both clip passes, including each clip's attached layers.
-  entityx::Entity from_root, to_root;
-};
-
-/// @}
-
-/// @name Scene root components
-/// The scene publishes these evaluation-wide components on its root. External systems can inspect the current context.
-/// @{
-
 /// @brief Exact media time and output geometry on the scene's root entity.
-/// RenderScene initializes it and updates it before running video systems.
-struct VideoFrameContext {
+/// Pass this value to RenderScene::Evaluate. RenderScene updates the root component before running video systems.
+struct SceneFrameContext {
   /// Exact time on the active timeline or capture clock.
   media::MediaTimestamp time;
   /// Physical size and pixel format of this evaluation's render target.
@@ -426,7 +390,8 @@ struct VideoFrameContext {
 };
 
 /// @brief One audio evaluation on the scene's root, independent of the video clock.
-/// AVKit installs it for BeforeAudio and Audio. The audio system fills output.
+/// AVKit installs it for BeforeAudio and Audio. Extensions can read the request, and the built-in audio system writes
+/// the mixed output. AVKit removes the component after evaluating the block.
 struct AudioBlockEvaluation {
   /// Start of the block, aligned to the PCM sample grid.
   media::MediaTimestamp start;
@@ -442,47 +407,39 @@ struct AudioBlockEvaluation {
 
 /// @}
 
-/// @name System results on layers
-/// Systems refresh these for the current sample. Treat them as read-only when extending the built-in timeline.
+/// @name Public layer results
+/// Built-in systems write these results during evaluation. Extension systems can read them for the current frame.
 /// @{
 
-/// @brief Effective video interval after the timeline resolves transition overlaps.
-struct ClipPresentationRange {
-  /// Effective project interval after applying transition overlaps.
-  TimeRange range;
-  /// Indicates that transition sampling owns the clip's initial pictures.
-  bool starts_in_transition{};
-};
-
-/// @brief Requested source time and project-local elapsed time of a visible clip.
-struct ClipSampleTime {
-  /// Requested position on the source clock, with reverse playback already applied.
-  media::MediaTimestamp source;
-  /// Elapsed project time since the start of the clip, independent of the source direction.
+/// @brief Local project time of a visible clip, including a still image.
+struct ClipLocalTime {
+  /// Time relative to the authored project start. Can be negative during an incoming transition.
   media::MediaTimestamp elapsed;
-};
-
-/// @brief Frame-local video metadata. Drawable storage is attached as Texture or ImagePixels.
-/// The picture's PTS can differ from ClipSampleTime::source when it covers the requested time.
-struct SampledVideo {
-  /// Borrowed during source evaluation for tracking, coverage, and clip fitting. Cleared after evaluation.
-  const media::VideoFrame* picture;
-  /// Logical UV mapping supplied by the video importer.
-  Affine2D source_to_texture_uv;
-  /// Identity of storage installed by the video source. External drawables are left alone.
-  const void* owned_drawable{};
-};
-
-/// @brief Prepared pixels of a visible project image or packaged still overlay.
-struct SampledStillImage {
-  render::ImagePixels pixels;
 };
 
 /// @brief Elapsed playback time of an active overlay. The layer timing system computes it for the current frame.
-struct LayerSampleTime {
+struct LayerLocalTime {
   /// Local evaluation time from the layer's time origin.
   media::MediaTimestamp elapsed;
 };
+
+/// @brief Frame-local source geometry used by picture sampling, tracking, and coverage.
+/// The clip sampling system writes this result. Attach SourceGeometryRequired to request it for an active video clip.
+struct ClipSourceMapping {
+  /// Maps normalized draw coordinates, including authored mirroring, to the oriented source.
+  Affine2D draw_to_source;
+  /// Inverse mapping used to place tracking results within the clip.
+  Affine2D source_to_clip;
+  /// Maps the draw into the prepared picture, including any padding or import mapping.
+  /// Empty uses the prepared picture's full extent.
+  std::optional<render::SourceSampling> picture_sampling;
+};
+
+/// @}
+
+/// @name Public PAG rendering values
+/// The PAG system publishes samples on evaluated layers. Callers can also construct samples for render::PagNode.
+/// @{
 
 /// @brief Editable indices in the order of the authored text and image replacements.
 struct PagEditableIndices {
@@ -502,36 +459,65 @@ struct PagLayerSample {
   std::optional<PagEditableIndices> slots;
 };
 
-/// @brief Video placement derived from the current picture and target geometry.
-struct FittedVideoTransform {
-  /// Resolved transform after fitting the source display aspect.
-  Transform2D value;
+/// @}
+
+namespace detail {
+
+struct TargetLayoutEntry;
+
+class TimelineAudioSource;
+class TimelineVideoSource;
+
+/// @name Internal layer components
+/// Project projection and AVKit systems maintain these components for evaluation and render tree compilation.
+/// @{
+
+/// @brief Two clip entities and the roots of their offscreen transition passes.
+struct TransitionLink {
+  /// Outgoing and incoming clip entities, respectively.
+  entityx::Entity from, to;
+  /// Spatial roots for both clip passes, including each clip's attached layers.
+  entityx::Entity from_root, to_root;
 };
 
-/// @brief Frame-local source geometry used by tracking and depth coverage.
-struct ClipSourceMapping {
-  /// Maps normalized draw coordinates to the oriented source before mirroring.
-  Affine2D draw_to_source;
-  /// Inverse mapping used to place tracking results within the clip.
-  Affine2D source_to_clip;
-};
-
-/// @brief Current subject selected by the tracking system for this clip.
-struct PrimarySubject {
-  const analysis::TrackedPersonSample* person; ///< Borrowed for the current evaluation.
+/// @brief Effective visual clip interval after the timeline resolves transition overlaps.
+struct EffectiveClipRange {
+  /// Effective project interval after applying transition overlaps.
+  TimeRange range;
+  /// Indicates that transition sampling owns the clip's initial pictures.
+  bool starts_in_transition{};
 };
 
 /// @brief Local clock of a visible transition.
-struct ActiveTransition {
+struct TransitionLocalTime {
   /// Local overlap time and full overlap duration.
   media::MediaTimestamp elapsed, duration;
 };
 
 /// @brief Starts an isolated transition side for this entity's spatial descendants.
-struct TransitionGroupRoot {};
+struct TransitionSideRoot {};
+
+/// @brief Decoded video picture borrowed for clip fitting and analysis during one frame evaluation.
+/// Its PTS can differ from the requested source time when the picture covers that time.
+struct VideoFrameRef {
+  /// Owned by the clip's video cursor. AVKit removes this component when evaluation ends.
+  const media::VideoFrame* picture;
+};
+
+/// @brief Placement derived by the clip sampling system from a still or video picture and the render target.
+struct FittedTransform2D {
+  /// Resolved transform after fitting the source display aspect.
+  Transform2D value;
+};
+
+/// @brief Current subject selected by the tracking system for this clip.
+struct PrimaryTrackedPerson {
+  /// Borrowed for the current evaluation.
+  const analysis::TrackedPersonSample* person;
+};
 
 /// @brief Sampled depth for an occluded sticker, before the source clip is positioned.
-struct SampledStickerDepth {
+struct DepthOcclusionSample {
   /// Clip supplying the camera-space depth image and its geometry.
   entityx::Entity source;
   /// Retained R32Float image registered to the source clip.
@@ -545,13 +531,6 @@ struct SampledStickerDepth {
 };
 
 /// @}
-
-namespace detail {
-
-struct TargetLayoutEntry;
-
-class TimelineAudioSource;
-class TimelineVideoSource;
 
 /// @name Internal root components
 /// AVKit owns these components. Their references remain valid for the lifetimes stated below.
@@ -582,22 +561,22 @@ struct VideoPrerollRequest {
 };
 
 /// @brief Sampling options attached for one timeline video evaluation.
-struct TimelineEvaluation {
+struct VideoEvaluationOptions {
   /// Token for decode, analysis, and scene evaluation.
   std::stop_token stop;
   /// Per-job analysis deadline. Empty waits for the matching result.
   std::optional<std::chrono::milliseconds> analysis_budget;
-  /// Optional observation of the exact decoded picture selected after import and fallback.
-  const std::function<void(const media::VideoFrame&)>& on_decode;
 };
 
 /// @brief Options and result attached for one spatial compilation.
-struct RenderPlanCompilation {
+struct RenderPlanRequest {
   /// Entity and project-space transform delta for a paused recompose. Empty entity means authored layout.
   entityx::Entity target;
   Affine2D delta;
   /// Optional layout output in draw order. PAG fills in measured content bounds during rendering.
   std::vector<TargetLayoutEntry>* layouts{};
+  /// Cancels spatial compilation, including resolution of still image resources.
+  std::stop_token stop;
   /// Tree written by the spatial system. RenderScene finalizes its resource retention before publication.
   std::shared_ptr<render::RenderPlan> plan;
 };

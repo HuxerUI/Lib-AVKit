@@ -3,14 +3,17 @@
 #include <list>
 #include <map>
 
-#include <huxerui/avkit/resource_catalog.h>
-#include <huxerui/avkit/scene.h>
+#include "project/resource_catalog.h"
+#include <huxerui/avkit/render.h>
 
 namespace huxerui::avkit::detail {
 
 /// @brief Decoded image cache owned by one scene root.
-class ImageResources {
+class DecodedImageCache {
 public:
+  /// @brief Trims old stills before evaluation. Stills resolved for the new frame remain available for recompilation.
+  void BeginFrame();
+
   /// @param catalog Scene resource snapshot that supplies the encoded bytes.
   /// @param resource Key of the still image or image overlay.
   render::ImagePixels LoadImage(const ResourceCatalog& catalog, const ResourceRef& resource);
@@ -28,12 +31,6 @@ private:
   std::list<std::pair<ResourceRef, render::ImagePixels>> images_;
   std::list<std::pair<std::pair<ResourceRef, MaskChannel>, render::ImagePixels>> masks_;
   std::map<ResourceRef, render::ImageInfo> sequences_;
-};
-
-/// @brief Resolves active still images and image overlays before spatial compilation.
-class ResourceSystem final : public entityx::System<ResourceSystem> {
-public:
-  void update(entityx::EntityManager& entities, entityx::EventManager& events, entityx::TimeDelta step) override;
 };
 
 } // namespace huxerui::avkit::detail

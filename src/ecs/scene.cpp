@@ -1,16 +1,17 @@
 #include <huxerui/avkit/scene.h>
-#include <huxerui/avkit/resource_catalog.h>
+#include "analysis/ncnn_provider.h"
+#include "ecs/scene_evaluation.h"
 
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
-#include "support/cancellation.h"
+#include "ecs/decoded_image_cache.h"
 #include "ecs/system/layer_timing_system.h"
 #include "ecs/system/pag_system.h"
-#include "ecs/system/resource_system.h"
 #include "ecs/system/spatial_system.h"
+#include "support/cancellation.h"
 
 namespace huxerui::avkit {
 
@@ -26,7 +27,6 @@ struct RenderScene::Impl {
 
   entityx::EntityX runtime;
   entityx::Entity root = runtime.entities.create();
-  std::shared_ptr<const ResourceCatalog> render_resources;
   struct RegisteredSystem { const std::type_info* type; SceneSystemPhase phase; UpdateSystem update; };
   std::vector<RegisteredSystem> systems;
   bool configured{};
@@ -34,14 +34,18 @@ struct RenderScene::Impl {
   std::vector<entityx::Entity> ancestry;
 };
 
+RenderScene::RenderScene(const ResourceInputs& resources)
+    : RenderScene(detail::ResourceAccess::Catalog(resources)) {}
+
 RenderScene::RenderScene(std::shared_ptr<const ResourceCatalog> resources) : impl_(std::make_unique<Impl>()) {
-  impl_->root.assign<VideoFrameContext>();
-  impl_->root.assign<ResourceCatalog>(resources ? *resources : ResourceCatalog{});
-  impl_->root.assign<detail::ImageResources>();
-  impl_->render_resources = std::move(resources);
+  impl_->root.assign<SceneFrameContext>();
+  if (!resources) resources = std::make_shared<const ResourceCatalog>();
+  impl_->root.assign<std::shared_ptr<const ResourceCatalog>>(resources);
+  if (auto analysis = analysis::detail::CreateNcnnAnalysisProvider(resources))
+    impl_->root.assign<std::shared_ptr<analysis::AnalysisProvider>>(std::move(analysis));
+  impl_->root.assign<detail::DecodedImageCache>();
   RegisterSystemAt<detail::LayerTimingSystem>(SceneSystemPhase::BeforeCompile);
   RegisterSystemAt<detail::PagSystem>(SceneSystemPhase::BeforeCompile);
-  RegisterSystemAt<detail::ResourceSystem>(SceneSystemPhase::ResolveResources);
   RegisterSystemAt<detail::SpatialSystem>(SceneSystemPhase::Spatial);
 }
 
@@ -55,24 +59,28 @@ entityx::SystemManager& RenderScene::Systems() { return impl_->runtime.systems; 
 
 entityx::Entity RenderScene::Root() const noexcept { return impl_->root; }
 
-const ResourceCatalog& SceneCatalog(entityx::Entity root) {
+namespace {
+
+const std::shared_ptr<const ResourceCatalog>& SceneResources(entityx::Entity root) {
   if (root) {
-    const auto catalog = root.component<const ResourceCatalog>();
+    const auto catalog = root.component<const std::shared_ptr<const ResourceCatalog>>();
     if (catalog) return *catalog;
   }
   throw std::invalid_argument("The scene root needs a resource catalog component");
 }
 
-const std::shared_ptr<const ResourceCatalog>& RenderScene::CatalogSnapshot() const noexcept {
-  return impl_->render_resources;
+} // namespace
+
+const ResourceCatalog& detail::SceneCatalog(entityx::Entity root) { return *SceneResources(root); }
+
+void RenderScene::ReuseResourceCaches(const RenderScene& previous) {
+  if (SceneResources(Root()) != SceneResources(previous.Root())) return;
+  *Root().component<detail::DecodedImageCache>() = *previous.Root().component<const detail::DecodedImageCache>();
+  if (auto provider = detail::SceneAnalysisProvider(previous.Root()))
+    Root().replace<std::shared_ptr<analysis::AnalysisProvider>>(std::move(provider));
 }
 
-void RenderScene::ReuseImageResources(const RenderScene& previous) {
-  if (CatalogSnapshot() == previous.CatalogSnapshot())
-    *Root().component<detail::ImageResources>() = *previous.Root().component<const detail::ImageResources>();
-}
-
-const VideoFrameContext& RenderScene::Frame() const noexcept { return *impl_->root.component<const VideoFrameContext>(); }
+const SceneFrameContext& RenderScene::Frame() const noexcept { return *impl_->root.component<const SceneFrameContext>(); }
 
 void RenderScene::CheckSystemRegistration(const std::type_info& type) {
   if (impl_->evaluating) throw std::logic_error("Cannot add a system during scene evaluation");
@@ -120,17 +128,17 @@ void RenderScene::Destroy(entityx::Entity entity) {
   entity.destroy();
 }
 
-std::shared_ptr<const render::RenderPlan> RenderScene::Evaluate(VideoFrameContext frame, std::stop_token stop) {
+std::shared_ptr<const render::RenderPlan> RenderScene::Evaluate(SceneFrameContext frame, std::stop_token stop) {
   return Evaluate(frame, stop, nullptr);
 }
 
-std::shared_ptr<const render::RenderPlan> RenderScene::Evaluate(VideoFrameContext frame, std::stop_token stop,
+std::shared_ptr<const render::RenderPlan> RenderScene::Evaluate(SceneFrameContext frame, std::stop_token stop,
     std::vector<detail::TargetLayoutEntry>* layouts) {
   UpdateSystems(frame, stop);
   return Compile({}, {}, layouts, stop);
 }
 
-void RenderScene::UpdateSystems(VideoFrameContext frame, std::stop_token stop) {
+void RenderScene::UpdateSystems(SceneFrameContext frame, std::stop_token stop) {
   if (!frame.time.timescale || !frame.target.size.width || !frame.target.size.height) {
     throw std::invalid_argument("Scene evaluation needs a valid media time and target size");
   }
@@ -143,10 +151,9 @@ void RenderScene::UpdateSystems(VideoFrameContext frame, std::stop_token stop) {
     step = static_cast<entityx::TimeDelta>(duration.ticks) / duration.timescale;
   }
   detail::CheckCancelled(stop);
-  for (auto entity : Entities().entities_with_components<SampledStillImage>())
-    entity.remove<SampledStillImage>();
-  *impl_->root.component<VideoFrameContext>() = frame;
-  RunSystems(SceneSystemPhase::BeforeSampling, SceneSystemPhase::ResolveResources, stop, step);
+  impl_->root.component<detail::DecodedImageCache>()->BeginFrame();
+  *impl_->root.component<SceneFrameContext>() = frame;
+  RunSystems(SceneSystemPhase::BeforeSampling, SceneSystemPhase::BeforeCompile, stop, step);
 }
 
 void RenderScene::RunPhase(SceneSystemPhase phase, std::stop_token stop) {
@@ -186,14 +193,14 @@ std::shared_ptr<const render::RenderPlan> RenderScene::Compile(entityx::Entity t
     throw std::invalid_argument("Scene compilation requires a target size");
   if (impl_->evaluating) throw std::logic_error("Scene evaluation cannot be reentered");
   auto root = Root();
-  auto request = root.assign<detail::RenderPlanCompilation>(target, delta, layouts);
+  auto request = root.assign<detail::RenderPlanRequest>(target, delta, layouts, stop);
   struct Release {
     entityx::Entity root;
 
-    ~Release() { root.remove<detail::RenderPlanCompilation>(); }
+    ~Release() { root.remove<detail::RenderPlanRequest>(); }
   } release{root};
   RunPhase(SceneSystemPhase::Spatial, stop);
-  request->plan->resources = CatalogSnapshot();
+  request->plan->resources_ = SceneResources(root);
   return std::move(request->plan);
 }
 

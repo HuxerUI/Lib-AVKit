@@ -32,10 +32,9 @@ public:
       for (const auto& clip : track.clips) AddAudio(clip);
     }
     for (const auto& transition : project.transitions) AddTransition(transition);
-    for (const auto& overlay : project.overlays) {
-      auto layer = entities.create();
-      ProjectOverlay(layer, overlay, overlay.range, TakeOrder());
-    }
+    project.overlays.ForEach([&](const auto& overlay) {
+      ProjectOverlay(entities.create(), overlay, TakeOrder());
+    });
   }
 
 private:
@@ -48,7 +47,7 @@ private:
     auto layer = entities.create();
     layer.assign<Transform2D>(Transform2D{{destination.x, destination.y},
                                                {destination.width, destination.height}, rotation_degrees});
-    layer.assign<LayerStyle>(TakeOrder(), blend);
+    layer.assign<LayerCompositing>(TakeOrder(), blend);
     return layer;
   }
 
@@ -56,32 +55,34 @@ private:
     const auto blend = asset.still_image ? render::Blend::PremultipliedOver : render::Blend::Replace;
     auto layer = AddLayer(clip.destination, blend, clip.rotation_degrees);
     layer.assign<ClipId>(clip.id);
-    layer.assign<ClipTiming>(clip.placement);
+    const auto& source = clip.placement.source;
+    layer.assign<TimeRange>(clip.placement.timeline);
     if (clip.voice_effect) layer.assign<VoiceEffect>(*clip.voice_effect);
-    layer.assign<VideoLayout>(clip.fill, match_source);
-    if (asset.still_image)
-      layer.assign<ProjectImageSource>(clip.placement.source.asset, *asset.tracks.front().display_size);
-    else
-      layer.assign<FileVideoClip>();
+    layer.assign<ClipFit>(clip.fill, match_source);
+    if (asset.still_image) {
+      layer.assign<StillImageSource>(source.asset);
+    } else {
+      layer.assign<MediaSource>(source.asset, source.track);
+      layer.assign<SourceTiming>(source.range, source.reverse);
+    }
     if (const auto& background = clip.background) {
       layer.assign<BackgroundReplacement>(background->color);
       std::visit([&](const auto& mask) { layer.assign<std::decay_t<decltype(mask)>>(mask); }, background->mask);
     }
     if (clip.source_crop) layer.assign<SourceCrop>(*clip.source_crop);
-    for (const auto& instance : clip.stickers) {
+    clip.stickers.ForEach([&](const auto& instance) {
       auto entity = entities.create();
-      const auto range = instance.range == TimeRange{} ? std::nullopt : std::optional{instance.range};
-      ProjectOverlay(entity, instance, range, TakeOrder());
+      ProjectOverlay(entity, instance, TakeOrder());
       entityx::Entity anchor = entityx::Entity{};
-      if (instance.anchor) {
+      if (instance.params.anchor) {
         anchor = entities.create();
         scene.SetSpatialParent(anchor, layer);
-        entity.assign<TrackedSticker>(anchor, *instance.anchor);
+        entity.assign<LandmarkAttachment>(anchor, *instance.params.anchor);
       }
       scene.SetSpatialParent(entity, anchor ? anchor : layer);
       entity.assign<ClipAttachment>(layer);
-      if (const auto& depth = instance.depth) entity.assign<StickerDepth>(*depth);
-    }
+      if (const auto& depth = instance.params.depth) entity.assign<OcclusionDepth>(*depth);
+    });
   }
 
   entityx::Entity FindClip(ClipId id) {
@@ -113,14 +114,16 @@ private:
     media::MediaTimestamp offset;
     if (clip.audio_of) {
       entity = FindClip(*clip.audio_of);
-      offset = Difference(source.range.start, entity.component<ClipTiming>()->source.range.start);
+      offset = Difference(source.range.start, entity.component<const SourceTiming>()->trim.start);
     } else {
       entity = entities.create();
       entity.assign<ClipId>(clip.id);
-      entity.assign<ClipTiming>(clip.placement);
+      entity.assign<TimeRange>(clip.placement.timeline);
+      entity.assign<MediaSource>(source.asset);
+      entity.assign<SourceTiming>(source.range, source.reverse);
       if (clip.voice_effect) entity.assign<VoiceEffect>(*clip.voice_effect);
     }
-    entity.assign<AudioSource>(source.asset, source.track, offset);
+    entity.component<MediaSource>()->audio_track = AudioTrack{source.track, offset};
     entity.assign<AudioMix>(clip.audio_mix);
   }
 
@@ -129,23 +132,23 @@ private:
   std::int32_t next_order{};
 };
 
+void SetOverlayComponents(entityx::Entity layer, InstanceId id, const OverlayParams& params, std::int32_t order) {
+  layer.assign<Transform2D>(params.transform);
+  layer.assign<LayerCompositing>(order, render::Blend::PremultipliedOver, params.opacity);
+  if (params.range != TimeRange{}) layer.assign<TimeRange>(params.range);
+  layer.assign<InstanceId>(id);
+}
+
 } // namespace
 
-void ProjectOverlay(entityx::Entity layer, const OverlayInstance& overlay, std::optional<TimeRange> range,
-                          std::int32_t order) {
-  const auto& rect = overlay.destination;
-  layer.replace<Transform2D>(Transform2D{{rect.x, rect.y}, {rect.width, rect.height}, overlay.rotation_degrees});
-  layer.replace<LayerStyle>(order, render::Blend::PremultipliedOver, overlay.opacity);
-  if (range) layer.replace<TimeRange>(*range);
-  else if (layer.has_component<TimeRange>()) layer.remove<TimeRange>();
-  layer.replace<InstanceId>(overlay.id);
-  if (const auto* pag = std::get_if<PagOverlay>(&overlay.content)) {
-    if (layer.has_component<StillImageSource>()) layer.remove<StillImageSource>();
-    layer.replace<PagOverlay>(*pag);
-  } else {
-    if (layer.has_component<PagOverlay>()) layer.remove<PagOverlay>();
-    layer.replace<StillImageSource>(std::get<StillImageSource>(overlay.content));
-  }
+void ProjectOverlay(entityx::Entity layer, const ImageOverlayInstance& overlay, std::int32_t order) {
+  SetOverlayComponents(layer, overlay.id, overlay.params, order);
+  layer.assign<StillImageSource>(overlay.image);
+}
+
+void ProjectOverlay(entityx::Entity layer, const PagOverlayInstance& overlay, std::int32_t order) {
+  SetOverlayComponents(layer, overlay.id, overlay.params, order);
+  layer.assign<PagOverlay>(overlay.pag);
 }
 
 void ProjectTimeline(RenderScene& scene, const ProjectSnapshot& project) {

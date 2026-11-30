@@ -1,7 +1,7 @@
 #include <huxerui/avkit/timeline.h>
 #include <huxerui/avkit/scene.h>
 #include <huxerui/avkit/component.h>
-#include <huxerui/avkit/resource_catalog.h>
+#include "project/resource_catalog.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,13 +37,6 @@ bool Contains(TimeRange range, MediaTimestamp time) {
   return !Before(time, range.start) && Before(time, range.end);
 }
 
-std::shared_ptr<const ResourceCatalog> MergeResources(const ProjectSnapshot* project,
-    const std::shared_ptr<const ResourceCatalog>& packaged) {
-  if (!project || !project->resources || project->resources->Empty()) return packaged;
-  if (!packaged || packaged->Empty()) return project->resources;
-  return std::make_shared<const ResourceCatalog>(packaged->WithMedia(*project->resources));
-}
-
 } // namespace
 
 AssetSource InspectTimelineMovie(const File& file) {
@@ -68,10 +61,17 @@ AssetSource InspectTimelineAudio(const File& file) {
   return {movie.file, {{movie.audio.id, TrackKind::Audio, RangeOf(movie.audio_range)}}};
 }
 
-Project CreateTemplateProject(const ResourceCatalog& catalog, const ResourceRef& reference,
+ResourceRef ProjectEdit::Import(const File& file, TrackKind kind, ResourceRef resource, MediaTimestamp image_duration) {
+  if (kind == TrackKind::Video) return Import(InspectTimelineVisual(file, image_duration), std::move(resource));
+  if (kind == TrackKind::Audio) return Import(InspectTimelineAudio(file), std::move(resource));
+  throw std::invalid_argument("Media import requires a video or audio track kind");
+}
+
+Project CreateTemplateProject(const ResourceInputs& resources, const ResourceRef& reference,
                               std::vector<AssetSource> assets) {
-  const auto& recipe = OpenEditTemplate(catalog, reference);
-  Project project(recipe.canvas_size);
+  const auto recipe = OpenEditTemplate(resources, reference);
+  const auto& catalog = *detail::ResourceAccess::Catalog(resources);
+  Project project(recipe.canvas_size, resources);
   EditTemplateInputs inputs;
   project.Edit([&](ProjectEdit& edit) {
     for (auto& asset : assets) inputs.ordered_assets.push_back(edit.Import(std::move(asset)));
@@ -93,27 +93,23 @@ Project CreateTemplateProject(const ResourceCatalog& catalog, const ResourceRef&
   return Project::FromSnapshot(*ApplyEditTemplate(project, plan));
 }
 
-void detail::ValidateMediaTrack(const ClipSource& source, const MovieAsset& movie, TrackKind kind) {
+void detail::ValidateMediaTrack(std::uint32_t track_id, TimeRange trim, const MovieAsset& movie, TrackKind kind) {
   const auto& track = kind == TrackKind::Video ? movie.video : movie.audio;
   const auto& available = kind == TrackKind::Video ? movie.video_range : movie.audio_range;
-  if (source.track != track.id || Before(source.range.start, available.start) ||
-      Before(available.end, source.range.end))
+  if (track_id != track.id || Before(trim.start, available.start) || Before(available.end, trim.end))
     throw std::runtime_error("Relink timeline source with changed tracks or duration: " + movie.file.Path());
 }
 
-struct TimelineSession::Impl {
-  Impl(std::shared_ptr<const ProjectSnapshot> snapshot, CodecProviders codecs, CodecPolicy selection,
-       OnCodecFallback fallback, std::shared_ptr<analysis::AnalysisProvider> analyzer,
-       std::shared_ptr<const ResourceCatalog> resources, std::optional<PixelSize> output,
-       std::shared_ptr<render::RenderBackend> backend, std::optional<render::PixelFormat> format,
-       std::shared_ptr<const ResourceCatalog> scene_resources = {})
-      : project(std::move(snapshot)), providers(std::move(codecs)), policy(selection), report(std::move(fallback)),
-        device(std::move(backend)), packaged(std::move(resources)),
-        scene(scene_resources ? std::move(scene_resources) : MergeResources(project.get(), packaged)),
-        output_size(output), device_format(format) {
+struct TimelineSampler::Impl {
+  Impl(std::shared_ptr<const ProjectSnapshot> snapshot, CodecPolicy selection,
+       OnCodecFallback fallback, std::optional<render::ImageInfo> target,
+       std::shared_ptr<render::RenderBackend> backend)
+      : project(std::move(snapshot)), policy(selection), report(std::move(fallback)),
+        device(std::move(backend)),
+        scene(project ? detail::ResourceAccess::Catalog(*project) : nullptr),
+        output(target) {
     if (!project) throw std::invalid_argument("Timeline sampling requires a project revision");
     detail::ValidateProject(*project);
-    if (analyzer) scene.Root().assign<std::shared_ptr<analysis::AnalysisProvider>>(std::move(analyzer));
     scene.Root().assign<detail::TimelineServices>(video, audio, device.get(),
         [this](const ResourceRef& asset) -> const MovieAsset& { return Movie(asset); });
     detail::InstallTimelineSystems(scene);
@@ -128,7 +124,7 @@ struct TimelineSession::Impl {
           continue;
         }
         const auto& movie = Movie(source.asset);
-        detail::ValidateMediaTrack(source, movie, track.kind);
+        detail::ValidateMediaTrack(source.track, source.range, movie, track.kind);
         if (track.kind != TrackKind::Audio) continue;
         if (!has_audio) {
           pcm = movie.pcm;
@@ -144,7 +140,7 @@ struct TimelineSession::Impl {
   const MovieAsset& Movie(const ResourceRef& resource) {
     const auto found = movies.find(resource);
     if (found != movies.end()) return found->second;
-    const auto asset = SceneCatalog(scene.Root()).FindMedia(resource);
+    const auto asset = detail::SceneCatalog(scene.Root()).FindMedia(resource);
     if (!asset) throw std::invalid_argument("Unknown media resource: " + resource.key);
     const auto& file = asset->file;
     if (!file.IsFile()) throw std::runtime_error("Missing timeline asset: " + file.Path());
@@ -152,32 +148,27 @@ struct TimelineSession::Impl {
     return movies.emplace(resource, video ? ImportMovie(file) : ImportMovieAudio(file)).first->second;
   }
 
-  TimelineFrame SampleVideo(MediaTimestamp at, std::optional<render::PixelFormat> output,
-                            std::stop_token stop, std::optional<std::chrono::milliseconds> analysis_wait,
+  TimelineFrame SampleVideo(MediaTimestamp at, std::stop_token stop,
+                            std::optional<std::chrono::milliseconds> analysis_wait,
                             std::optional<MediaTimestamp> continuous_step,
-                            const std::function<void(const VideoFrame&)>& on_decode,
                             std::vector<detail::TargetLayoutEntry>* layouts) {
     last_video_plan.reset();
     CheckCancelled(stop);
     if (!Contains(range, at)) throw std::out_of_range("Sample time is outside the project interval");
-    if (device_format && output && *output != *device_format)
-      throw std::invalid_argument("The requested color format must match the bound renderer");
-    const auto format = output.value_or(device_format.value_or(render::PixelFormat::Bgra8Unorm));
-    detail::ClearSampledVideo(entities);
+    const auto target = output.value_or(render::ImageInfo{project->canvas_size, render::PixelFormat::Bgra8Unorm});
     TimelineFrame frame{.pts = at};
     auto root = scene.Root();
-    root.assign<detail::TimelineEvaluation>(stop, analysis_wait, on_decode);
+    root.assign<detail::VideoEvaluationOptions>(stop, analysis_wait);
     struct ReleaseSamples {
       entityx::EntityManager& entities;
       entityx::Entity root;
 
       ~ReleaseSamples() {
-        root.remove<detail::TimelineEvaluation>();
-        entities.each<SampledVideo>([](entityx::Entity, SampledVideo& sample) { sample.picture = nullptr; });
-        detail::ClearComponents<PrimarySubject>(entities);
+        root.remove<detail::VideoEvaluationOptions>();
+        detail::ClearComponents<detail::VideoFrameRef, detail::PrimaryTrackedPerson>(entities);
       }
     } release{entities, root};
-    frame.plan = scene.Evaluate({at, {output_size.value_or(project->canvas_size), format}, continuous_step},
+    frame.plan = scene.Evaluate({at, target, continuous_step},
         stop, layouts);
     last_video_plan = frame.plan;
     last_video_time = at;
@@ -232,8 +223,7 @@ struct TimelineSession::Impl {
 
   void Reset(std::optional<MediaTimestamp> seek, std::optional<MediaTimestamp> preroll_end = {}) {
     last_video_plan.reset();
-    detail::ClearSampledVideo(entities);
-    detail::ClearComponents<SampledStillImage, render::BackgroundMask, SampledStickerDepth,
+    detail::ClearComponents<render::BackgroundReplacementSample, detail::DepthOcclusionSample,
                             render::MaskTransitionSample>(entities);
     if (seek) PrepareVideo({*seek, preroll_end.value_or(*seek)}, true);
     else video.Reset({}, {}, scene.Events());
@@ -241,117 +231,97 @@ struct TimelineSession::Impl {
   }
 
   std::shared_ptr<const ProjectSnapshot> project;
-  CodecProviders providers;
   CodecPolicy policy;
   OnCodecFallback report;
   TimeRange range;
   AudioFormat pcm{48000, AudioSampleFormat::S16, AudioPacking::Interleaved, AudioChannelLayout::Mono};
   std::map<ResourceRef, MovieAsset> movies;
   std::shared_ptr<render::RenderBackend> device;
-  detail::TimelineVideoSource video{providers, policy, report, device.get()};
-  detail::TimelineAudioSource audio{providers, policy, report};
-  std::shared_ptr<const ResourceCatalog> packaged;
+  detail::TimelineVideoSource video{policy, report, device.get()};
+  detail::TimelineAudioSource audio{policy, report};
   RenderScene scene;
   entityx::EntityManager& entities = scene.Entities();
-  std::vector<SceneModule> modules;
-  std::optional<PixelSize> output_size;
-  std::optional<render::PixelFormat> device_format;
+  SceneModule module;
+  std::optional<render::ImageInfo> output;
   std::weak_ptr<const render::RenderPlan> last_video_plan;
   MediaTimestamp last_video_time;
 };
 
-TimelineSession::TimelineSession(std::shared_ptr<const ProjectSnapshot> project, CodecProviders providers,
-                                 CodecPolicy policy, OnCodecFallback on_fallback,
-                                 std::shared_ptr<analysis::AnalysisProvider> analysis, std::shared_ptr<const ResourceCatalog> resources,
-                                 std::optional<PixelSize> output_size)
-    : TimelineSession(std::move(project), std::move(providers), policy, std::move(on_fallback),
-                      std::move(analysis), std::move(resources), output_size, {}, {}) {}
+TimelineSampler::TimelineSampler(std::shared_ptr<const ProjectSnapshot> project,
+                                 TimelineSamplingOptions options, std::optional<render::ImageInfo> target)
+    : TimelineSampler(std::move(project), std::move(options), target, {}) {}
 
-TimelineSession::TimelineSession(std::shared_ptr<const ProjectSnapshot> project, CodecProviders providers,
-    CodecPolicy policy, OnCodecFallback on_fallback, std::shared_ptr<analysis::AnalysisProvider> analysis,
-    std::shared_ptr<const ResourceCatalog> resources, std::optional<PixelSize> output_size,
-    std::shared_ptr<render::RenderBackend> device, std::optional<render::PixelFormat> device_format)
-    : impl_(std::make_unique<Impl>(std::move(project), std::move(providers), policy, std::move(on_fallback),
-                                   std::move(analysis), std::move(resources), output_size, std::move(device), device_format)) {}
-
-TimelineSession::~TimelineSession() = default;
-
-std::unique_ptr<TimelineSession> detail::TimelineSessionAccess::Open(std::shared_ptr<const ProjectSnapshot> project,
-    CodecProviders providers, CodecPolicy policy, const SceneConfiguration& scene, OnCodecFallback fallback,
-    std::shared_ptr<render::RenderBackend> device, render::ImageInfo target) {
-  auto timeline = std::unique_ptr<TimelineSession>(new TimelineSession(std::move(project), std::move(providers), policy,
-      std::move(fallback), scene.analysis, scene.resources, target.size, std::move(device), target.format));
-  if (scene.module) timeline->InstallSceneModule(scene.module);
-  return timeline;
+TimelineSampler::TimelineSampler(std::shared_ptr<const ProjectSnapshot> project,
+    TimelineSamplingOptions options, std::optional<render::ImageInfo> target, std::shared_ptr<render::RenderBackend> device)
+    : impl_(std::make_unique<Impl>(std::move(project), options.policy,
+          std::move(options.on_fallback), target, std::move(device))) {
+  impl_->module = std::move(options.module);
+  if (impl_->module) impl_->module(impl_->scene);
 }
 
-void TimelineSession::ApplyProject(std::shared_ptr<const ProjectSnapshot> project) {
-  auto resources = project && project->resources == impl_->project->resources ? impl_->scene.CatalogSnapshot() : nullptr;
-  auto replacement = std::make_unique<Impl>(std::move(project), impl_->providers, impl_->policy, impl_->report,
-      detail::SceneAnalysisProvider(impl_->scene.Root()), impl_->packaged, impl_->output_size, impl_->device,
-      impl_->device_format, std::move(resources));
-  replacement->modules = impl_->modules;
-  for (const auto& module : replacement->modules) module(replacement->scene);
-  replacement->scene.ReuseImageResources(impl_->scene);
+TimelineSampler::~TimelineSampler() = default;
+
+std::unique_ptr<TimelineSampler> detail::TimelineSamplerAccess::Open(std::shared_ptr<const ProjectSnapshot> project,
+    TimelineSamplingOptions options, std::shared_ptr<render::RenderBackend> device,
+    render::ImageInfo target) {
+  return std::unique_ptr<TimelineSampler>(new TimelineSampler(std::move(project),
+      std::move(options), target, std::move(device)));
+}
+
+void TimelineSampler::ApplyProject(std::shared_ptr<const ProjectSnapshot> project) {
+  auto replacement = std::make_unique<Impl>(std::move(project), impl_->policy, impl_->report, impl_->output, impl_->device);
+  replacement->module = impl_->module;
+  if (replacement->module) replacement->module(replacement->scene);
+  replacement->scene.ReuseResourceCaches(impl_->scene);
   impl_ = std::move(replacement);
 }
 
-void TimelineSession::InstallSceneModule(SceneModule module) {
-  if (!module) throw std::invalid_argument("Timeline scene module is empty");
-  module(impl_->scene);
-  impl_->last_video_plan.reset();
-  impl_->modules.push_back(std::move(module));
+TimelineFrame TimelineSampler::SampleVideo(MediaTimestamp at, std::stop_token stop) {
+  return SampleVideo(at, stop, {}, {});
 }
 
-TimelineFrame TimelineSession::SampleVideo(MediaTimestamp at, std::optional<render::PixelFormat> output,
-                                           std::stop_token stop, std::optional<std::chrono::milliseconds> analysis_wait,
-                                           std::optional<MediaTimestamp> continuous_step,
-                                           const std::function<void(const VideoFrame&)>& on_decode) {
-  return SampleVideo(at, output, stop, analysis_wait, continuous_step, on_decode, nullptr);
-}
-
-TimelineFrame TimelineSession::SampleVideo(MediaTimestamp at, std::optional<render::PixelFormat> output,
-    std::stop_token stop, std::optional<std::chrono::milliseconds> analysis_wait,
-    std::optional<MediaTimestamp> continuous_step, const std::function<void(const VideoFrame&)>& on_decode,
+TimelineFrame TimelineSampler::SampleVideo(MediaTimestamp at, std::stop_token stop,
+    std::optional<std::chrono::milliseconds> analysis_wait, std::optional<MediaTimestamp> continuous_step,
     std::vector<detail::TargetLayoutEntry>* layouts) {
   try {
-    return impl_->SampleVideo(at, output, stop, analysis_wait, continuous_step, on_decode, layouts);
+    return impl_->SampleVideo(at, stop, analysis_wait, continuous_step, layouts);
   } catch (const std::system_error& error) {
-    if (error.code() == std::errc::operation_canceled) Reset();
+    if (error.code() == std::errc::operation_canceled) impl_->Reset(std::nullopt);
     throw;
   }
 }
 
-TimelineFrame TimelineSession::RecomposeVideo(const TimelineFrame& frame, EditTarget target, Affine2D delta) {
-  return RecomposeVideo(frame, target, delta, nullptr);
+TimelineFrame detail::TimelineSamplerAccess::SampleVideo(TimelineSampler& sampler, MediaTimestamp at,
+    std::stop_token stop, std::optional<MediaTimestamp> continuous_step) {
+  return sampler.SampleVideo(at, stop, {}, continuous_step);
 }
 
-TimelineFrame TimelineSession::RecomposeVideo(const TimelineFrame& frame, EditTarget target, Affine2D delta,
+TimelineFrame TimelineSampler::RecomposeVideo(const TimelineFrame& frame, EditTarget target, Affine2D delta,
     std::vector<detail::TargetLayoutEntry>* layouts) {
   return impl_->RecomposeVideo(frame, target, delta, layouts);
 }
 
-bool TimelineSession::PrerollVideoEntries(TimeRange lookahead, std::stop_token stop) {
+void TimelineSampler::PrerollVideoEntries(TimeRange lookahead, std::stop_token stop) {
   CheckCancelled(stop);
   const auto range = impl_->range;
   if (!Contains(range, lookahead.start) || !Before(lookahead.start, lookahead.end) || Before(range.end, lookahead.end))
     throw std::out_of_range("Video preroll interval is outside the project interval");
-  return impl_->PrepareVideo(lookahead, false, stop);
+  impl_->PrepareVideo(lookahead, false, stop);
 }
 
-AudioFormat TimelineSession::PcmFormat() const { return impl_->pcm; }
+AudioFormat TimelineSampler::PcmFormat() const { return impl_->pcm; }
 
-AudioFrame TimelineSession::SampleAudio(MediaTimestamp start, std::uint32_t samples, std::stop_token stop) {
+AudioFrame TimelineSampler::SampleAudio(MediaTimestamp start, std::uint32_t samples, std::stop_token stop) {
   return impl_->SampleAudio(start, samples, stop);
 }
 
-void TimelineSession::Seek(MediaTimestamp at, std::optional<MediaTimestamp> preroll_end) {
+void TimelineSampler::Seek(MediaTimestamp at) { Seek(at, {}); }
+
+void TimelineSampler::Seek(MediaTimestamp at, std::optional<MediaTimestamp> preroll_end) {
   if (!Contains(impl_->range, at)) throw std::out_of_range("Seek time is outside the project interval");
   if (preroll_end && (!Before(at, *preroll_end) || Before(impl_->range.end, *preroll_end)))
     throw std::out_of_range("Seek lookahead end is outside the remaining project interval");
   impl_->Reset(at, preroll_end);
 }
-
-void TimelineSession::Reset() { impl_->Reset(std::nullopt); }
 
 } // namespace huxerui::avkit

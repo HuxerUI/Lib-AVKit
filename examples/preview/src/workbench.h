@@ -26,6 +26,12 @@ struct WorkbenchContext {
   huxerui::State<bool> exporting;
   huxerui::State<std::shared_ptr<const WorkbenchMediaRequest>> media_request;
   huxerui::State<bool> browse_library;
+  std::shared_ptr<const huxerui::avkit::ResourceInputs> resources;
+
+  const huxerui::avkit::ResourceInputs& Inputs() const {
+    static const huxerui::avkit::ResourceInputs empty;
+    return resources ? *resources : empty;
+  }
 };
 
 huxerui::View WorkbenchRoot();

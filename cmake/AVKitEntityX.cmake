@@ -1,6 +1,6 @@
 include(FetchContent)
 
-if (NOT TARGET AVKit::EntityX)
+if (NOT TARGET avkit_entityx)
     find_package(Git REQUIRED)
     if (POLICY CMP0135)
         cmake_policy(SET CMP0135 NEW)
@@ -29,8 +29,9 @@ if (NOT TARGET AVKit::EntityX)
             "${avkit_entityx_SOURCE_DIR}/entityx/help/Pool.cc"
             "${avkit_entityx_SOURCE_DIR}/entityx/help/Timer.cc"
     )
-    add_library(AVKit::EntityX ALIAS avkit_entityx)
     target_include_directories(avkit_entityx SYSTEM PUBLIC "${avkit_entityx_SOURCE_DIR}" "${avkit_entityx_BINARY_DIR}")
     target_compile_features(avkit_entityx PUBLIC cxx_std_20)
     set_target_properties(avkit_entityx PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 endif ()
+
+target_link_libraries(huxerui_avkit PUBLIC avkit_entityx)

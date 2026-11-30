@@ -50,7 +50,7 @@ class StripWorker {
 public:
   using Publish = std::function<void(std::shared_ptr<const StripResult>)>;
 
-  StripWorker(huxerui::avkit::CodecProviders providers, huxerui::avkit::MakeThumbnail make_thumbnail);
+  explicit StripWorker(huxerui::avkit::MakeThumbnail make_thumbnail);
 
   ~StripWorker();
 

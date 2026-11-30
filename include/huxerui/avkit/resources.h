@@ -1,0 +1,141 @@
+#pragma once
+
+/// @file
+/// @brief Resource and model inputs for AVKit projects and scenes.
+
+#include <array>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <huxerui/avkit/component.h>
+#include <huxerui/file.h>
+#include <huxerui/resource.h>
+
+namespace huxerui::avkit {
+
+struct EditTemplateRecipe;
+namespace detail {
+class ResourceCatalog;
+struct ResourceAccess;
+}
+
+/// @brief Maps a logical PAG slot name to the authored editable layer index.
+struct PagEditableSlot {
+  std::string name;
+  int editable_index;
+};
+
+/// @brief Editable slots and default settings for a registered PAG composition.
+struct PagMetadata {
+  /// Editable text slots addressable by name.
+  std::vector<PagEditableSlot> text_slots;
+  /// Editable image slots addressable by name.
+  std::vector<PagEditableSlot> image_slots;
+  /// Optional default font key in the same catalog.
+  std::optional<ResourceRef> font;
+  /// Outgoing and incoming image slots when used as a transition.
+  std::optional<std::array<std::string, 2>> transition_slots;
+  /// Fit the sole editable text slot to the instance bounds at the output resolution.
+  bool fit_text_to_canvas{};
+};
+
+/// @brief Base of the immutable records stored in the catalog.
+struct ResourceData {
+  virtual ~ResourceData() = default;
+};
+
+/// @brief Ordered coverage frames sampled by a clip effect or transition.
+struct MaskSequenceData final : ResourceData {
+  MaskSequenceData() = default;
+
+  /// @param images Image references and coverage channels in presentation order.
+  /// @param interval Frame interval for clip playback. Use zero for a transition-only sequence.
+  explicit MaskSequenceData(std::vector<MaskImage> images, media::MediaTimestamp interval = {});
+
+  /// Image references and channels in presentation order.
+  std::vector<MaskImage> frames;
+  /// Positive interval for clip playback. A zero interval is valid for transition-only sequences.
+  media::MediaTimestamp frame_interval{};
+};
+
+/// @brief Model role and input/output contract for a supported ncnn graph.
+/// Values are stored in project documents.
+enum class NcnnModelKind {
+  YuNetFace = 0,
+  PersonDetector = 1,
+  BodyLandmarks = 2,
+  PalmDetector = 3,
+  HandLandmarks = 4,
+  MediaPipeSelfie = 5,
+  PPHumanSegV2Lite = 6,
+};
+
+/// @brief Adds source resources before opening a project or scene. AVKit owns all retained data.
+/// Copy an input set to reuse it. Additions leave existing consumers on their original snapshot.
+/// Build and modify an input set on a single sequence.
+class ResourceInputs {
+public:
+  /// @brief Registers a local file for lookup by its stable key.
+  /// @param reference Nonempty, unique resource key.
+  /// @param file Local file. Keep its contents stable while a project uses it.
+  void RegisterResource(ResourceRef reference, File file);
+
+  /// @brief Registers content supplied by an application bundle or immutable buffer.
+  /// @param reference Nonempty, unique resource key.
+  /// @param asset Readable payload retained by AVKit.
+  void RegisterResource(ResourceRef reference, RawAsset asset);
+
+  /// @brief Registers PAG content and its editable slots under one key.
+  /// @param reference Nonempty, unique resource key.
+  /// @param file Local PAG file.
+  /// @param metadata Editable slots and default font key.
+  void RegisterResource(ResourceRef reference, File file, PagMetadata metadata);
+
+  /// @brief Registers bundled PAG content and its editable slots under one key.
+  /// @param reference Nonempty, unique resource key.
+  /// @param asset Readable PAG payload.
+  /// @param metadata Editable slots and default font key.
+  void RegisterResource(ResourceRef reference, RawAsset asset, PagMetadata metadata);
+
+  /// @brief Registers a file relative to an extracted pack directory.
+  /// @param reference Nonempty, unique resource key.
+  /// @param root Directory containing the pack.
+  /// @param relative_path Forward-slash relative path that resolves inside the pack.
+  void RegisterResource(ResourceRef reference, const File& root, std::string_view relative_path);
+
+  /// @brief Registers a PAG file relative to an extracted pack directory.
+  /// @param reference Nonempty, unique resource key.
+  /// @param root Directory containing the pack.
+  /// @param relative_path Forward-slash relative path that resolves inside the pack.
+  /// @param metadata Editable slots and default font key.
+  void RegisterResource(ResourceRef reference, const File& root, std::string_view relative_path, PagMetadata metadata);
+
+  /// @brief Registers ordered coverage frames for a clip effect or transition.
+  /// @param reference Nonempty, unique resource key.
+  /// @param sequence Frame keys, coverage channels, and optional frame interval.
+  void RegisterResource(ResourceRef reference, MaskSequenceData sequence);
+
+  /// @brief Registers a recipe for assembling a project from media slots.
+  /// @param reference Key matching the recipe's reference.
+  /// @param recipe Authored template definition.
+  void RegisterResource(ResourceRef reference, EditTemplateRecipe recipe);
+
+  /// @brief Configures a named model from registered, trusted ncnn .param and .bin resources.
+  /// The runtime opens the model when a matching effect is sampled. Clip analysis requires SDR I420 CPU video.
+  /// @param reference Stable model key. Portrait effects can select it by name.
+  /// @param kind Required graph contract and preprocessing.
+  /// @param parameters Key of a readable .param file or bundled payload.
+  /// @param weights Key of the corresponding .bin file or bundled payload.
+  void ConfigureModel(ResourceRef reference, NcnnModelKind kind, ResourceRef parameters, ResourceRef weights);
+
+private:
+  friend struct detail::ResourceAccess;
+
+  template<class Update> void Add(const Update& update);
+  std::shared_ptr<detail::ResourceCatalog> resources_;
+};
+
+} // namespace huxerui::avkit

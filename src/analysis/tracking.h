@@ -3,7 +3,7 @@
 #include <span>
 #include <string_view>
 
-#include <huxerui/avkit/analysis.h>
+#include "analysis.h"
 
 namespace huxerui::avkit::detail {
 

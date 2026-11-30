@@ -1,5 +1,5 @@
 #include <huxerui/avkit/edit_template.h>
-#include <huxerui/avkit/resource_catalog.h>
+#include "project/resource_catalog.h"
 
 #include <algorithm>
 #include <map>
@@ -32,8 +32,10 @@ media::MediaTimestamp AvailableDuration(const AssetSource& asset, const Template
 
 } // namespace
 
-const EditTemplateRecipe& OpenEditTemplate(const ResourceCatalog& catalog, const ResourceRef& reference) {
-  return catalog.Get<EditTemplateRecipe>(reference);
+EditTemplateRecipe OpenEditTemplate(const ResourceInputs& resources, const ResourceRef& reference) {
+  const auto& catalog = detail::ResourceAccess::Catalog(resources);
+  if (!catalog) throw std::invalid_argument("No resources supplied for edit template: " + reference.key);
+  return catalog->Get<EditTemplateRecipe>(reference);
 }
 
 EditTemplatePlan::EditTemplatePlan(std::shared_ptr<const ProjectSnapshot> base,
@@ -123,7 +125,7 @@ EditTemplatePlan PlanEditTemplate(const Project& project, const EditTemplateReci
         edit.SetLayout(id, clip.destination);
         if (clip.source_crop) edit.SetSourceCrop(id, clip.source_crop);
         if (clip.background) edit.SetBackground(id, clip.background);
-        for (const auto& sticker : clip.stickers) edit.AddSticker(id, sticker);
+        clip.stickers.ForEach([&](const auto& sticker) { edit.AddSticker(id, sticker); });
         if (clip.include_original_audio) {
           if (track.kind != media::TrackKind::Video) throw std::invalid_argument("Only video can request original audio");
           const auto sound = std::ranges::find(asset.tracks, media::TrackKind::Audio, &AssetTrack::kind);
@@ -143,7 +145,7 @@ EditTemplatePlan PlanEditTemplate(const Project& project, const EditTemplateReci
       if (from == clips.end() || to == clips.end()) throw std::invalid_argument("A template transition references an unknown clip");
       edit.SetTransition(from->second, to->second, std::move(transition.spec));
     }
-    for (const auto& overlay : recipe.overlays) edit.AddOverlay(overlay);
+    recipe.overlays.ForEach([&](const auto& overlay) { edit.AddOverlay(overlay); });
   });
   return EditTemplatePlan(base, std::move(prepared));
 }

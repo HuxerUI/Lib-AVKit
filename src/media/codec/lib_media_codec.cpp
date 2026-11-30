@@ -1,10 +1,10 @@
-#include <huxerui/avkit/codec.h>
+#include "codec_provider.h"
 
 #include <condition_variable>
 #include <mutex>
 #include <utility>
 
-namespace huxerui::avkit {
+namespace huxerui::avkit::detail {
 namespace {
 
 using namespace media;
@@ -113,6 +113,9 @@ public:
 
 } // namespace
 
-std::shared_ptr<CodecProvider> CreateLibMediaCodecProvider() { return std::make_shared<LibMediaProvider>(); }
+const CodecProvider& LibMediaCodecs() {
+  static const LibMediaProvider provider;
+  return provider;
+}
 
-} // namespace huxerui::avkit
+} // namespace huxerui::avkit::detail

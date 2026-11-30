@@ -14,13 +14,13 @@ public:
   /// @param providers Candidate audio decoders. Keep them alive through destruction.
   /// @param policy Selects the allowed providers.
   /// @param report Optional fallback callback. Keep it alive through destruction.
-  TimelineAudioSource(const CodecProviders& providers, CodecPolicy policy, const OnCodecFallback& report);
+  TimelineAudioSource(CodecPolicy policy, const OnCodecFallback& report);
 
   ~TimelineAudioSource();
 
   /// @brief Reads one intersecting clip interval into the current mix block.
   /// @param clip Entity identifying the clip cursor.
-  /// @param binding Selected original audio track and its playback settings.
+  /// @param track Selected audio track and its offset relative to the source trim.
   /// @param movie Asset holding the selected track.
   /// @param output PCM format shared by the current mix block.
   /// @param trim Source start measured in native PCM samples.
@@ -31,7 +31,7 @@ public:
   /// @param count Number of PCM samples per channel to read.
   /// @param stop Cancels decoding when the caller abandons the current block.
   /// @param consume Callback that consumes each borrowed PCM span and receives its reversal flag.
-  void Read(entityx::Entity clip, const AudioSource& binding, const MovieAsset& movie, const media::AudioFormat& output,
+  void Read(entityx::Entity clip, const AudioTrack& track, const MovieAsset& movie, const media::AudioFormat& output,
             std::int64_t trim, std::int64_t length, std::int64_t output_length, bool reverse, std::int64_t offset,
             std::int64_t count, std::stop_token stop, const ConsumePcm& consume);
 

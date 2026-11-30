@@ -12,7 +12,7 @@ using namespace huxerui::avkit;
 
 bool HasWorkbenchMedia() { return false; }
 
-std::shared_ptr<const ResourceCatalog> LoadWorkbenchResources(const Resources&) { return {}; }
+std::shared_ptr<const ResourceInputs> LoadWorkbenchResources(const Resources&) { return {}; }
 
 AssetSource ReadWorkbenchMusic(const File&) {
   throw std::runtime_error("This build does not support timeline audio import");

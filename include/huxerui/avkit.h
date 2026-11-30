@@ -3,7 +3,7 @@
 /// @file
 /// @brief HuxerUI application integration for Lib-AVKit.
 ///
-/// Link HuxerUI::AVKit to use this application hook. Headless consumers can link AVKit::Core.
+/// Link HuxerUI::AVKit to use the application hook or call the processing APIs directly.
 
 #include <huxerui/app.h>
 

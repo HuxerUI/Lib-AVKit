@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include <huxerui/avkit/resource_catalog.h>
+#include "project/resource_catalog.h"
 #include <pag/pag.h>
 
 namespace huxerui::avkit::detail {

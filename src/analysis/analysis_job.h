@@ -6,7 +6,7 @@
 #include <mutex>
 #include <utility>
 
-#include <huxerui/avkit/analysis.h>
+#include "analysis.h"
 
 #include "support/cancellation.h"
 

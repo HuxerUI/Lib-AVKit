@@ -1,5 +1,4 @@
 #include <huxerui/avkit/asset_sampling.h>
-#include <huxerui/avkit/resource_catalog.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -54,7 +53,7 @@ struct AssetVersion {
 };
 
 AssetVersion Resolve(const ProjectSnapshot& project, const ResourceRef& resource, std::uint32_t track, TrackKind kind) {
-  const auto media = project.resources ? project.resources->FindMedia(resource) : nullptr;
+  const auto media = project.FindAsset(resource);
   if (!media) throw std::invalid_argument("Unknown media resource: " + resource.key);
   if (detail::FindSourceTrack(*media, track).kind != kind) throw std::invalid_argument("Incorrect sampling track kind");
   return {media, InspectFile(media->file)};
@@ -182,7 +181,7 @@ struct AssetSampler::Impl {
       if (!reader || Before(Add(*previous, {1, 1}), time)) {
         picture.reset();
         reader.reset();
-        reader = std::make_unique<MovieReader>(movie, providers, TrackKind::Video, time, policy);
+        reader = std::make_unique<MovieReader>(movie, TrackKind::Video, time, policy);
         picture = reader->ReadVideo(stop);
       }
       while (picture && !Before(time, Add(picture->pts, *picture->duration))) picture = reader->ReadVideo(stop);
@@ -247,7 +246,7 @@ struct AssetSampler::Impl {
         if (position != at) {
           frame.reset();
           reader.reset();
-          reader = std::make_unique<MovieReader>(movie, providers, TrackKind::Audio, MediaTimestamp{at, rate}, policy);
+          reader = std::make_unique<MovieReader>(movie, TrackKind::Audio, MediaTimestamp{at, rate}, policy);
           position = at;
           exhausted = false;
         }
@@ -303,15 +302,14 @@ struct AssetSampler::Impl {
     return left;
   }
 
-  CodecProviders providers;
   MakeThumbnail make_thumbnail;
   CodecPolicy policy;
   Cache<ThumbnailKey, std::optional<Thumbnail>, 96> thumbnails;
   Cache<BucketKey, std::vector<WaveformPeak>, 4096> buckets;
 };
 
-AssetSampler::AssetSampler(CodecProviders providers, MakeThumbnail make_thumbnail, CodecPolicy policy)
-    : impl_(std::make_unique<Impl>(std::move(providers), std::move(make_thumbnail), policy)) {}
+AssetSampler::AssetSampler(MakeThumbnail make_thumbnail, CodecPolicy policy)
+    : impl_(std::make_unique<Impl>(std::move(make_thumbnail), policy)) {}
 
 AssetSampler::~AssetSampler() = default;
 

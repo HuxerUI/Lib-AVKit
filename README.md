@@ -2,17 +2,9 @@
 
 Lib-AVKit is a C++20 audio and video post-processing library for HuxerUI. It provides an editable timeline, EntityX scene evaluation, GPU compositing, file codecs, vision analysis, and PAG animation. See the [architecture](docs/architecture.md) for design and integration details.
 
-## Targets
+## Library
 
-| Target | Responsibility |
-| --- | --- |
-| `AVKit::Core` | Projects, edit recipes, EntityX scene evaluation, tracking association, and the render plan contract. |
-| `AVKit::Media` | Lib-Media codec adapter, file readers, timeline sampling, thumbnails, waveforms, and MP4 output. |
-| `AVKit::FFmpeg` | FFmpeg software codec provider for the file profile. |
-| `AVKit::Bgfx` | Shared GPU compositor with platform shader binaries and SDK texture transfer. |
-| `AVKit::NCNN` | Cross-platform CPU provider for face, body, and hand landmarks and portrait segmentation. |
-| `AVKit::Render` | Timeline compositing, PAG animation and transitions, and texture transfer for preview and export. |
-| `HuxerUI::AVKit` | HuxerUI application hook and the combined AVKit library targets. |
+Link `HuxerUI::AVKit` for project editing, ECS evaluation, file media, GPU compositing, PAG animation, vision analysis, and the application hook. Libraries and applications can call the project, scene, timeline, and compositor APIs independently through this target.
 
 Core and the media orchestration use public HuxerUI and Lib-Media types. The file profile accepts SDR video in MP4, MOV, Matroska, WebM, MPEG-TS, and AVI. Supported codecs depend on the container and the available decoders. The workbench integrates file editing on macOS and Android. The recording workbench is available on macOS and Android. [File profile](docs/architecture.md#macos-file-media-milestone) [Platform plan](docs/architecture.md#external-video-frames)
 
@@ -35,7 +27,14 @@ In documentation and identifiers, use *platform* for platform adapters, capabili
 
 Use CMake 3.21 or newer and a HuxerUI SDK or source checkout selected through `HUXERUI_HOME`. The build uses the pinned Lib-Media Git revision by default. Set `AVKIT_LIB_MEDIA_SOURCE_DIR` to use a local checkout.
 
-Each platform configures the same AVKit targets. FFmpeg and PAG use HuxerUI prebuilt SDKs. ncnn and bgfx are built from pinned sources. An application can link an individual AVKit target or `HuxerUI::AVKit` for the full set.
+Each platform builds the same library with its own platform adapters. FFmpeg and PAG use HuxerUI prebuilt SDKs. ncnn and bgfx are built from pinned sources.
+
+```sh
+cmake -S . -B build/avkit
+cmake --build build/avkit --target huxerui_avkit
+```
+
+For HuxerUI's iOS Xcode integration, add the generated `huxerui-ios/avkit-link-<configuration>.rsp` to the app's linker flags alongside the framework response file. CMake consumers receive the dependencies through `HuxerUI::AVKit`. See the [iOS workbench configuration](examples/preview/platform/ios/Config/Base.xcconfig).
 
 ### FFmpeg SDK
 
@@ -48,16 +47,9 @@ cmake --build build/ffmpeg-debug --config Debug --target avkit_ffmpeg_probe
 
 In CLion select `avkit_ffmpeg_probe` as the run target. It opens the software H.264 and AAC encoders and, when given a movie path, decodes the first video frame and audio block. Windows stages the linked runtime DLLs next to the probe.
 
-To build just the Core target after configuring the project, run the following commands.
-
-```sh
-cmake -S . -B build/core
-cmake --build build/core --target avkit_core
-```
-
 ### PAG SDK
 
-`AVKit::Render` uses the [HuxerUI PAG SDK](https://github.com/HuxerUI/pag-sdk). CMake selects and verifies the pinned package for the active target. Set `AVKIT_PAG_SDK_ROOT` to use a local extracted package or a parent directory containing extracted SDKs grouped by target name.
+AVKit uses the [HuxerUI PAG SDK](https://github.com/HuxerUI/pag-sdk). CMake selects and verifies the pinned package for the active target. Set `AVKIT_PAG_SDK_ROOT` to use a local extracted package or a parent directory containing extracted SDKs grouped by target name.
 
 The macOS and iOS adapters use Metal. Android shares OpenGL ES textures through EGL. Web uses WebGL 2 and initializes the browser runtime when the Emscripten module starts. Windows and Linux transfer the transition sides through pixels to accommodate the compositors' graphics APIs. Linux uses Fontconfig for system font fallback and requires its development headers.
 
@@ -87,14 +79,14 @@ huxerui run android --abi arm64-v8a
 
 All supported platforms build the bgfx compositor. Cross builds compile the pinned `shaderc` for the host with the host C++ toolchain. Set `AVKIT_BGFX_SHADERC` to reuse an existing host executable built from the same revision. The compositor uses Metal on macOS and iOS, OpenGL ES 3 on Android, WebGL 2 on Web, and D3D11 for Windows builds hosted on Windows. Other Windows builds use Vulkan. Linux uses OpenGL for a current compatible GDK/EGL context and Vulkan for independent rendering. Linux builds use GTK, epoxy, EGL, X11, and XCB development headers. [Render API](include/huxerui/avkit/render.h)
 
-Open a managed `TimelinePreviewSession` to play, seek, and present an immutable project revision. The host applies each prepared frame and its selection geometry together. `ExportProject` executes the same render tree at the requested output size and can borrow the preview's renderer reservation for the duration of the export. Both accept the same scene configuration, including resource catalog, analysis adapter, and ECS module. [Timeline renderer API](include/huxerui/avkit/timeline.h)
+Open a `TimelinePreviewSession` with the initial project, physical texture size, and a frame callback. Use `Play`, `Pause`, and `Seek` to control playback. Commit each prepared `PreviewFrame` on the UI sequence, and update its selection geometry when `Commit()` returns true. `ExportProject` evaluates the same project at the requested output size and can borrow the associated preview's renderer reservation. Both use the project revision’s resources and model configuration and accept the same ECS extension hook. AVKit selects Lib-Media or FFmpeg from the preview options or export settings' `CodecPolicy`. [Timeline API](include/huxerui/avkit/timeline.h)
 
-For independent processing, sample a `TimelineSession` or build a `TimelineFrame` from a `RenderScene` or a caller-authored `RenderPlan`. Use `TimelineRenderer::OpenTimeline` to bind timeline sampling to the GPU device, or call `ImportTexture` for a camera or other external GPU texture. `Draw` uploads retained CPU pixels as needed and produces a retained GPU result. Publish that image through a reusable `PreviewTexture` or transfer it to the selected encoder with `EncoderFrame`. Platform decoder textures that cannot be shared can be retried through FFmpeg at the same source timestamp. [ECS API](include/huxerui/avkit/scene.h) · [Sampling API](include/huxerui/avkit/timeline.h)
+For independent processing, sample a `TimelineSampler`, evaluate a `RenderScene`, or construct a `RenderPlan` directly. Use `TimelineSampler::Open` to bind timeline sampling to the GPU device, or call `ImportTexture` for an external GPU texture. Pass the resulting plan to `Draw`. It uploads retained CPU pixels as needed and produces a retained GPU result. Publish that image through a reusable `PreviewTexture` or transfer it to the selected encoder with `EncoderFrame`. Platform decoder textures that cannot be shared can be retried through FFmpeg at the same source timestamp. [ECS API](include/huxerui/avkit/scene.h) · [Sampling API](include/huxerui/avkit/timeline.h) · [Compositor API](include/huxerui/avkit/render.h)
 
-`InspectTimelineVisual` imports movies and PNG or JPEG stills. `ProjectEdit::InsertImage` defaults to three seconds and accepts a duration override. The image remains a still in the project. `OpenEditTemplate` and `CreateTemplateProject` resolve a versioned recipe and produce a normal editable project. [Project API](include/huxerui/avkit/project.h) · [Template API](include/huxerui/avkit/edit_template.h)
+`ProjectEdit::Import` inspects and registers local movies, PNG or JPEG stills, and audio files. `ProjectEdit::InsertImage` defaults to three seconds and accepts a duration override. The image remains a still in the project. `OpenEditTemplate` and `CreateTemplateProject` resolve a versioned recipe and produce a normal editable project. [Project API](include/huxerui/avkit/project.h) · [Template API](include/huxerui/avkit/edit_template.h)
 
-On macOS and Android, the preview example registers AVKit's compositor as a Camera frame processor and a duration-preserving voice effect as an AudioCapture PCM processor. Camera synchronizes audio and video and writes the MP4. The application owns permissions, device selection, preview layout, destination selection, and saving a composed still. [Capture example](examples/preview/src/capture_avkit_device.cpp)
+On macOS and Android, `CaptureEffects` supplies a Camera frame processor factory and an AudioCapture PCM processor factory. Update canvas overlays and voice settings on the same handle during capture. AVKit evaluates and composites the camera scene and applies duration-preserving voice processing. Camera synchronizes the processed audio and video and writes the MP4. The application owns permissions, device selection, preview layout, destination selection, and saving a composed still. [Capture API](include/huxerui/avkit/capture.h) · [Capture example](examples/preview/src/capture_avkit_device.cpp)
 
-The ncnn provider accepts [YuNet](models/yunet/2023mar) and [MediaPipe body and hand](models/mediapipe/body-hand) model packs through the [C++ factories](include/huxerui/avkit/ncnn.h). See [body and hand tracking](docs/architecture.md#ncnn-body-and-hand-provider) for the provider behavior.
+Register effects, fonts, masks, templates, and model files with `ResourceInputs` when creating or opening a project. `ConfigureModel` selects a supported ncnn graph contract. AVKit owns inference and loads the requested model from the project resources. [Resource inputs](include/huxerui/avkit/resources.h) · [Inference configuration](docs/architecture.md#inference-configuration)
 
 Portrait background replacement uses [MediaPipe Selfie Segmentation](models/mediapipe/selfie-segmentation) by default. Clips can select the optional [PP-HumanSegV2-Lite](models/paddle/pp-humansegv2-lite) pack independently. [Model selection](docs/architecture.md#ncnn-portrait-segmentation)

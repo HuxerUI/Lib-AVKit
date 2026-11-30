@@ -1,7 +1,6 @@
 #include "timeline_strip.h"
 
 #include <huxerui/avkit/project.h>
-#include <huxerui/avkit/resource_catalog.h>
 
 #include <algorithm>
 #include <condition_variable>
@@ -107,12 +106,13 @@ bool SameStripInputs(const ProjectSnapshot& before, const ProjectSnapshot& after
   const auto sampled = [](const TimelineTrack& track) {
     return track.kind == TrackKind::Video || track.kind == TrackKind::Audio;
   };
-  return before.resources == after.resources &&
-      std::ranges::equal(before.tracks | std::views::filter(sampled), after.tracks | std::views::filter(sampled),
-          [](const TimelineTrack& a, const TimelineTrack& b) {
+  return std::ranges::equal(before.tracks | std::views::filter(sampled), after.tracks | std::views::filter(sampled),
+          [&](const TimelineTrack& a, const TimelineTrack& b) {
             return a.id == b.id && a.kind == b.kind && std::ranges::equal(a.clips, b.clips,
-                [](const TimelineClip& first, const TimelineClip& second) {
-                  return first.id == second.id && first.placement == second.placement;
+                [&](const TimelineClip& first, const TimelineClip& second) {
+                  const auto& resource = first.placement.source.asset;
+                  return first.id == second.id && first.placement == second.placement &&
+                      before.FindAsset(resource) == after.FindAsset(resource);
                 });
           });
 }
@@ -128,8 +128,8 @@ std::shared_ptr<const StripResult> RetainStripSamples(const StripResult& display
       const auto clip = std::ranges::find(track->clips, previous.id, &TimelineClip::id);
       if (clip == track->clips.end() || clip->placement != previous.placement) continue;
       const auto asset_id = clip->placement.source.asset;
-      const auto old_asset = before.resources->FindMedia(asset_id);
-      const auto new_asset = after.resources->FindMedia(asset_id);
+      const auto old_asset = before.FindAsset(asset_id);
+      const auto new_asset = after.FindAsset(asset_id);
       if (old_asset && old_asset == new_asset)
         unchanged.insert(clip->id.value);
     }
@@ -186,9 +186,9 @@ struct StripWorker::Impl {
     Publish progress;
   };
 
-  Impl(CodecProviders providers, MakeThumbnail make_thumbnail)
-      : thumbnails(static_cast<bool>(make_thumbnail)), pictures(providers, std::move(make_thumbnail)),
-        waveforms(std::move(providers), {}, CodecPolicy::SoftwareOnly),
+  explicit Impl(MakeThumbnail make_thumbnail)
+      : thumbnails(static_cast<bool>(make_thumbnail)), pictures(std::move(make_thumbnail)),
+        waveforms({}, CodecPolicy::SoftwareOnly),
         thread([this](std::stop_token stop) { Run(stop); }) {}
 
   ~Impl() {
@@ -257,8 +257,8 @@ struct StripWorker::Impl {
   std::jthread thread;
 };
 
-StripWorker::StripWorker(CodecProviders providers, MakeThumbnail make_thumbnail)
-    : impl_(std::make_unique<Impl>(std::move(providers), std::move(make_thumbnail))) {}
+StripWorker::StripWorker(MakeThumbnail make_thumbnail)
+    : impl_(std::make_unique<Impl>(std::move(make_thumbnail))) {}
 
 StripWorker::~StripWorker() = default;
 

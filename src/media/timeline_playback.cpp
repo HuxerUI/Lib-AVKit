@@ -1,4 +1,4 @@
-#include <huxerui/avkit/timeline.h>
+#include "timeline_internal.h"
 
 #include <algorithm>
 #include <chrono>
@@ -84,10 +84,10 @@ private:
 
 } // namespace
 
-TimelinePlaybackStats PlayClockedTimeline(TimelineSession& session, TimeRange range, MediaTimestamp at, bool muted,
-    const TimelineSeek& seek, std::stop_token stop, const DrawTimelinePicture& draw,
-    const PublishTimelinePicture& publish, TimelineIterationScope scope, std::uint32_t frame_rate, bool keep_open_at_end) {
-  if (!frame_rate) throw std::invalid_argument("Timeline playback needs a positive video rate");
+detail::TimelinePlaybackStats detail::TimelineSamplerAccess::PlayClocked(TimelineSampler& session, TimeRange range,
+    MediaTimestamp at, const TimelineSeek& seek, std::stop_token stop, const DrawTimelinePicture& draw,
+    const PublishTimelinePicture& publish, TimelineIterationScope iteration_scope) {
+  constexpr auto frame_rate = kTimelinePreviewRate;
   auto pcm = session.PcmFormat();
   auto end = huxerui::avkit::detail::FloorOnGrid(range.end, pcm.sample_rate);
   auto next = ToGrid(at, pcm.sample_rate);
@@ -95,9 +95,7 @@ TimelinePlaybackStats PlayClockedTimeline(TimelineSession& session, TimeRange ra
     throw std::invalid_argument("Timeline preview needs an in-range start and a positive PCM duration");
 
   const auto open_playback = [&](const AudioFormat& format) {
-    auto result = Require(DecodedPlayback::Create({AudioPlaybackConfig{.format = format, .buffer_capacity = kPreviewPcmCapacity}}));
-    Require(result.SetMuted(muted));
-    return result;
+    return Require(DecodedPlayback::Create({AudioPlaybackConfig{.format = format, .buffer_capacity = kPreviewPcmCapacity}}));
   };
   auto playback = open_playback(pcm);
   auto epoch = playback.Epoch();
@@ -114,7 +112,7 @@ TimelinePlaybackStats PlayClockedTimeline(TimelineSession& session, TimeRange ra
     const auto until = preroll_end(ToGrid(clock, pcm.sample_rate));
     if (presented.Compare(until) == -1) session.PrerollVideoEntries({presented, until}, stop);
   };
-  publish(draw(at, stop), at);
+  publish(draw(at), at);
   std::optional<AudioFrame> sound;
   bool sealed = false;
   bool play_requested = false;
@@ -155,7 +153,7 @@ TimelinePlaybackStats PlayClockedTimeline(TimelineSession& session, TimeRange ra
     bool progressed = position != state.position;
     position = state.position;
     if (state.state != PlaybackState::Starting && state.state != PlaybackState::Resetting) {
-      if (const auto requested = seek ? seek(presented) : std::nullopt) {
+      if (const auto requested = seek()) {
         const auto format = session.PcmFormat();
         const auto new_end = huxerui::avkit::detail::FloorOnGrid(range.end, format.sample_rate);
         const auto anchor = ToGrid(*requested, format.sample_rate);
@@ -177,7 +175,7 @@ TimelinePlaybackStats PlayClockedTimeline(TimelineSession& session, TimeRange ra
         position.reset();
         next = anchor;
         audio_clock.Reset(anchor);
-        publish(draw(*requested, stop), *requested);
+        publish(draw(*requested), *requested);
         presented = *requested;
         last_progress = std::chrono::steady_clock::now();
         return true;
@@ -199,7 +197,7 @@ TimelinePlaybackStats PlayClockedTimeline(TimelineSession& session, TimeRange ra
         // Keep the next due frame when it still has time to render after a clock update.
         if (following.Compare(draw_at) == -1 &&
             VideoLagMs(*clock, following) < kMaxPreviewLagMs - 1000.0 / frame_rate) draw_at = following;
-        const auto surface = draw(draw_at, stop);
+        const auto surface = draw(draw_at);
         const auto after = playback.Snapshot();
         const auto current = audio_clock.Read(after).value_or(*clock);
         const auto lag = VideoLagMs(current, draw_at);
@@ -215,13 +213,13 @@ TimelinePlaybackStats PlayClockedTimeline(TimelineSession& session, TimeRange ra
         progressed = true;
       }
     }
-    if ((!seek || !keep_open_at_end) && state.state == PlaybackState::Ended) return false;
+    if (state.state == PlaybackState::Ended) return false;
     if (progressed || state.state == PlaybackState::Ended) last_progress = std::chrono::steady_clock::now();
     else if (std::chrono::steady_clock::now() - last_progress > 15s) throw std::runtime_error("Timeline playback stalled");
     if (!progressed) std::this_thread::sleep_for(2ms);
     return true;
   };
-  while (!stop.stop_requested() && (scope ? scope(iteration) : iteration())) {}
+  while (!stop.stop_requested() && iteration_scope(iteration)) {}
   stats.audio_underruns = retired_underruns + playback.Snapshot().audio_underruns;
   return stats;
 }

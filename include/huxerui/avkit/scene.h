@@ -3,7 +3,7 @@
 /// @file
 /// @brief EntityX scene evaluation and compilation into immutable render plans.
 ///
-/// Link AVKit::Core. Components and systems belong to the scene's owning sequence.
+/// Link HuxerUI::AVKit. Components and systems belong to the scene's owning sequence.
 
 #include <concepts>
 #include <memory>
@@ -16,31 +16,25 @@
 #include <entityx/entityx.h>
 
 #include <huxerui/avkit/component.h>
+#include <huxerui/avkit/resources.h>
 #include <huxerui/media_format.h>
 
 namespace huxerui::avkit {
 
-class TimelineSession;
-
-/// @brief Reads the resource catalog installed on a scene root.
-/// @param root Live root entity returned by RenderScene::Root.
-/// @return Catalog borrowed for lookup on the scene's owning sequence.
-/// @throws std::invalid_argument If the entity does not hold a scene catalog.
-const ResourceCatalog& SceneCatalog(entityx::Entity root);
+class TimelineSampler;
 
 /// @brief Ordered stages within one evaluation. Systems in a stage run in registration order.
 enum class SceneSystemPhase {
   BeforeSampling, ResolveTiming, SampleSources, AfterSampling, ResolveLayers, BeforeCompile,
-  ResolveResources, Spatial, Preroll, BeforeAudio, Audio,
+  Spatial, Preroll, BeforeAudio, Audio,
 };
 
 /// @brief Owns one EntityX scene and evaluates it into render plans.
 class RenderScene {
 public:
-  /// @brief Creates an ECS world with a read-only ResourceCatalog component on the root entity.
-  /// @param resources Snapshot used to initialize the root catalog and retain the same resources in render plans.
-  /// Pass an empty pointer for a scene that uses only supplied frame data.
-  explicit RenderScene(std::shared_ptr<const ResourceCatalog> resources = {});
+  /// @brief Creates an ECS world and retains registered resources for its systems and render plans.
+  /// @param resources Effect and model inputs. Pass an empty set for texture-only scenes.
+  explicit RenderScene(const ResourceInputs& resources = {});
 
   ~RenderScene();
 
@@ -51,14 +45,14 @@ public:
   entityx::EventManager& Events();
 
   /// @brief The single scene-owned entity for evaluation-wide components.
-  /// Keep the root and its VideoFrameContext alive for the lifetime of the scene.
+  /// Keep the root and its SceneFrameContext alive for the lifetime of the scene.
   entityx::Entity Root() const noexcept;
 
   /// @brief Returns the exact evaluation context stored on the root entity.
-  const VideoFrameContext& Frame() const noexcept;
+  const SceneFrameContext& Frame() const noexcept;
 
   /// @brief Adds one EntityX system after source sampling and before layer resolution.
-  /// Query VideoFrameContext for exact time. The optional continuous update supplies a step in seconds.
+  /// Query SceneFrameContext for exact time. The optional continuous update supplies a step in seconds.
   /// @tparam S EntityX system type to register.
   /// @tparam Args Types of the forwarded constructor arguments.
   /// @param args Arguments used to construct the system.
@@ -99,7 +93,7 @@ public:
   /// @param frame Exact evaluation time and output target installed on the root.
   /// @param stop Cooperative cancellation checked before and between evaluation systems.
   /// @return Immutable render plan for the supplied frame.
-  std::shared_ptr<const render::RenderPlan> Evaluate(VideoFrameContext frame, std::stop_token stop = {});
+  std::shared_ptr<const render::RenderPlan> Evaluate(SceneFrameContext frame, std::stop_token stop = {});
 
   /// @brief Runs one stage against the data already published on this scene's root.
   /// @param phase Stage to execute without running any other stages.
@@ -112,17 +106,17 @@ public:
   std::shared_ptr<const render::RenderPlan> Compile(std::stop_token stop = {});
 
 private:
-  friend class TimelineSession;
+  friend class TimelineSampler;
 
-  std::shared_ptr<const render::RenderPlan> Evaluate(VideoFrameContext frame, std::stop_token stop,
+  std::shared_ptr<const render::RenderPlan> Evaluate(SceneFrameContext frame, std::stop_token stop,
       std::vector<detail::TargetLayoutEntry>* layouts);
 
   std::shared_ptr<const render::RenderPlan> Compile(entityx::Entity target, Affine2D delta,
       std::vector<detail::TargetLayoutEntry>* layouts, std::stop_token stop = {});
 
-  const std::shared_ptr<const ResourceCatalog>& CatalogSnapshot() const noexcept;
+  explicit RenderScene(std::shared_ptr<const detail::ResourceCatalog> resources);
 
-  void ReuseImageResources(const RenderScene& previous);
+  void ReuseResourceCaches(const RenderScene& previous);
 
   using UpdateSystem = void (*)(entityx::SystemManager&, entityx::TimeDelta);
   entityx::SystemManager& Systems();
@@ -133,7 +127,7 @@ private:
 
   void TrackSystem(const std::type_info& type, SceneSystemPhase phase, UpdateSystem update);
 
-  void UpdateSystems(VideoFrameContext frame, std::stop_token stop = {});
+  void UpdateSystems(SceneFrameContext frame, std::stop_token stop = {});
 
   void RunSystems(SceneSystemPhase first, SceneSystemPhase last, std::stop_token stop, entityx::TimeDelta step = 0);
 

@@ -1,9 +1,10 @@
 #include "render/pag/pag_overlay_renderer.h"
-#include "render/pag/pag_transition.h"
+#include "render/pag/pag_transition_renderer.h"
 #include "render/render_passes.h"
+#include "render/render_iteration.h"
 #include "media/timeline_internal.h"
 
-#include <huxerui/avkit/resource_catalog.h>
+#include "project/resource_catalog.h"
 #include <huxerui/avkit/timeline.h>
 #include "render/bgfx/backend.h"
 
@@ -37,18 +38,17 @@ template<class T, class E> T Require(Result<T, E> result) {
 
 } // namespace
 
-struct TimelineRenderer::Impl {
+struct Compositor::Impl {
   Impl(ImageInfo target, std::unique_ptr<RenderBackend> backend)
       : target_(target), backend_(std::move(backend)) {}
 
-  Texture Draw(const TimelineFrame& frame, std::span<avkit::detail::TargetLayoutEntry> layouts) {
-    if (!frame.plan) throw std::invalid_argument("A timeline render plan is required");
-    if (frame.plan->target != target_) throw std::invalid_argument("The render plan target does not match the compositor");
-    auto compiled = detail::CompileRenderPasses(*frame.plan);
+  Texture Draw(const RenderPlan& plan, std::span<avkit::detail::TargetLayoutEntry> layouts) {
+    if (plan.target != target_) throw std::invalid_argument("The render plan target does not match the compositor");
+    auto compiled = detail::CompileRenderPasses(plan);
     const bool pag_transition = std::ranges::any_of(compiled.passes.offscreen_passes, [](const auto& pass) {
       return pass.pag.has_value();
     });
-    UseResources(frame.plan->resources);
+    UpdateResources(plan.resources_);
     if (!overlays_) overlays_ = std::make_unique<avkit::detail::PagOverlayRenderer>(*backend_, resources_.get());
     std::vector<Texture> images(compiled.images.size());
     for (std::size_t index = 0; index < compiled.images.size(); ++index) {
@@ -152,7 +152,8 @@ private:
       const auto& sample = *pass.pag;
       auto& transition = pag_transitions_[sample.instance.value];
       if (!transition.animation || transition.resource != sample.resource) {
-        transition = {sample.resource, std::make_unique<PagTransition>(sample.resource, Catalog(), target_.size, *backend_)};
+        transition = {sample.resource,
+                      std::make_unique<PagTransitionRenderer>(sample.resource, Catalog(), target_.size, *backend_)};
       }
       const auto render_side = [&](std::uint32_t side) {
         return RenderPassRequest(SelectPasses(request, source.offscreen_passes.at(side).draws, slots));
@@ -175,7 +176,7 @@ private:
     return *resources_;
   }
 
-  void UseResources(const std::shared_ptr<const ResourceCatalog>& resources) {
+  void UpdateResources(const std::shared_ptr<const ResourceCatalog>& resources) {
     if (resources_ == resources) return;
     overlays_.reset();
     pag_transitions_.clear();
@@ -208,7 +209,7 @@ public:
 private:
   struct Transition {
     ResourceRef resource;
-    std::unique_ptr<PagTransition> animation;
+    std::unique_ptr<PagTransitionRenderer> animation;
   };
 
   std::shared_ptr<const ResourceCatalog> resources_;
@@ -218,76 +219,100 @@ private:
   std::unordered_map<std::uint64_t, Transition> pag_transitions_;
 };
 
-std::unique_ptr<TimelineRenderer> TimelineRenderer::Open(ImageInfo target, std::stop_token stop, RenderPlatformHandles platform) {
+void RenderPlan::SetResources(const ResourceInputs& resources) {
+  resources_ = avkit::detail::ResourceAccess::Catalog(resources);
+}
+
+std::unique_ptr<Compositor> Compositor::Open(ImageInfo target, std::stop_token stop, RenderPlatformHandles platform) {
   auto backend = detail::OpenBgfxBackend(target, platform, stop);
   if (!backend) return {};
   auto impl = std::make_unique<Impl>(target, std::move(backend));
   if (stop.stop_requested()) return {};
-  return std::unique_ptr<TimelineRenderer>(new TimelineRenderer(std::move(impl)));
+  return std::unique_ptr<Compositor>(new Compositor(std::move(impl)));
 }
 
-TimelineRenderer::TimelineRenderer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Compositor::Compositor(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
-TimelineRenderer::~TimelineRenderer() = default;
+Compositor::~Compositor() = default;
 
-std::unique_ptr<TimelineSession> TimelineRenderer::OpenTimeline(std::shared_ptr<const ProjectSnapshot> project,
-    CodecProviders providers, CodecPolicy policy, SceneConfiguration scene, OnCodecFallback fallback) const {
-  return avkit::detail::TimelineSessionAccess::Open(std::move(project), std::move(providers), policy,
-      scene, std::move(fallback), impl_->backend_, impl_->target_);
-}
-
-PixelFormat TimelineRenderer::Format() const { return impl_->target_.format; }
-
-Texture TimelineRenderer::ImportTexture(const ExternalTexture& texture) {
+Texture Compositor::ImportTexture(const ExternalTexture& texture) {
   return Require(impl_->backend_->ImportTexture(texture));
 }
 
-Texture TimelineRenderer::UploadTexture(const ImagePixels& pixels) {
+Texture Compositor::UploadTexture(const ImagePixels& pixels) {
   return Require(impl_->backend_->UploadTexture(pixels));
 }
 
-Texture TimelineRenderer::Draw(const TimelineFrame& frame) {
-  return impl_->Draw(frame, {});
+Texture Compositor::Draw(const RenderPlan& plan) {
+  return impl_->Draw(plan, {});
 }
 
-Texture TimelineRenderer::Draw(const TimelineFrame& frame, std::vector<avkit::detail::TargetLayoutEntry>& layouts) {
-  return impl_->Draw(frame, layouts);
-}
-
-Result<PreviewFrameCommit, RenderError> TimelineRenderer::PreparePreview(PreviewTexture& preview,
-                                                                        const Texture& output) {
-  return preview.Prepare(*impl_->backend_, output);
-}
-
-Result<void, RenderError> TimelineRenderer::PublishPreview(PreviewTexture& preview, const Texture& output) {
+Result<void, RenderError> Compositor::PublishPreview(PreviewTexture& preview, const Texture& output) {
   return preview.Publish(*impl_->backend_, output);
 }
 
-VideoFrame TimelineRenderer::EncoderFrame(const Texture& output, const VideoEncoderConfig& config,
+VideoFrame Compositor::EncoderFrame(const Texture& output, const VideoEncoderConfig& config,
                                           MediaTimestamp pts, std::optional<MediaTimestamp> duration) {
   return impl_->EncoderFrame(output, config, pts, duration);
 }
 
-void ExportRenderedTimeline(TimelineRenderer& renderer, std::shared_ptr<const ProjectSnapshot> project,
-    const File& destination, const CodecProviders& providers, const FileExportSettings& settings,
-    const TimelineExportOptions& options) {
-  avkit::detail::ExportTimeline(std::move(project), destination, providers, settings,
-      renderer.impl_->backend_, renderer.impl_->target_,
-      [&](const TimelineFrame& frame, const VideoEncoderConfig& config, MediaTimestamp duration) {
-        avkit::detail::CheckCancelled(options.stop);
-        std::optional<VideoFrame> output;
-        const auto iteration = [&] {
-          output = renderer.EncoderFrame(renderer.Draw(frame), config, frame.pts, duration);
-          if (options.on_video_transfer) options.on_video_transfer(CodecOperation::VideoEncode, *output);
-          if (options.on_frame) options.on_frame(frame.pts);
-          return false;
-        };
-        if (options.scope) options.scope(iteration);
-        else iteration();
-        avkit::detail::CheckCancelled(options.stop);
-        if (!output) throw std::runtime_error("The export iteration did not render a frame");
-        return std::move(*output);
-      }, options);
+} // namespace huxerui::avkit::render
+
+namespace huxerui::avkit {
+
+void ExportProject(std::shared_ptr<const ProjectSnapshot> project, const File& destination,
+                   const FileExportSettings& settings, const TimelineExportOptions& options) {
+  if (!project) throw std::invalid_argument("Export needs a project snapshot");
+  detail::CheckCancelled(options.stop);
+  auto* preview = options.preview;
+  if (preview) preview->Suspend();
+  struct ResumePreview {
+    TimelinePreviewSession* preview;
+
+    ~ResumePreview() { if (preview) preview->Resume(); }
+  } resume{preview};
+  render::detail::RunRenderIteration([&] {
+    const auto& visible = settings.video.input.visible;
+    const auto size = visible.width && visible.height ? PixelSize{visible.width, visible.height} : project->canvas_size;
+    auto renderer = render::Compositor::Open({size, render::PixelFormat::Rgba8Unorm}, options.stop);
+    detail::CheckCancelled(options.stop);
+    if (!renderer) throw std::runtime_error("Cannot open the export compositor");
+    const auto compose = [&](const TimelineFrame& frame, const media::VideoEncoderConfig& config,
+                             media::MediaTimestamp duration) {
+      detail::CheckCancelled(options.stop);
+      media::VideoFrame output;
+      render::detail::RunRenderIteration([&] {
+        output = renderer->EncoderFrame(renderer->Draw(*frame.plan), config, frame.pts, duration);
+        return false;
+      });
+      detail::CheckCancelled(options.stop);
+      return output;
+    };
+    const auto& compositor = detail::CompositorAccess::GetImpl(*renderer);
+    detail::ExportTimeline(std::move(project), destination, settings,
+        compositor.backend_, compositor.target_, compose, options);
+    return false;
+  });
 }
 
-} // namespace huxerui::avkit::render
+const render::Compositor::Impl& detail::CompositorAccess::GetImpl(const render::Compositor& compositor) {
+  return *compositor.impl_;
+}
+
+render::Texture detail::CompositorAccess::Draw(render::Compositor& compositor, const render::RenderPlan& plan,
+                                               std::vector<TargetLayoutEntry>& layouts) {
+  return compositor.impl_->Draw(plan, layouts);
+}
+
+Result<render::PreviewFrameCommit, render::RenderError> detail::CompositorAccess::PreparePreview(
+    render::Compositor& compositor, render::PreviewTexture& preview, const render::Texture& output) {
+  return preview.Prepare(*compositor.impl_->backend_, output);
+}
+
+std::unique_ptr<TimelineSampler> TimelineSampler::Open(std::shared_ptr<const ProjectSnapshot> project,
+    const render::Compositor& compositor, TimelineSamplingOptions options) {
+  const auto& impl = detail::CompositorAccess::GetImpl(compositor);
+  return detail::TimelineSamplerAccess::Open(std::move(project), std::move(options), impl.backend_, impl.target_);
+}
+
+} // namespace huxerui::avkit

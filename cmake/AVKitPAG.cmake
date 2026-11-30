@@ -125,38 +125,32 @@ elseif (EMSCRIPTEN)
 endif ()
 message(STATUS "HuxerUI PAG SDK ${HuxerPAG_VERSION} for ${HuxerPAG_TARGET}")
 
-target_sources(avkit_render PRIVATE
+target_sources(huxerui_avkit PRIVATE
     src/render/pag/pag_asset.cpp
     src/render/pag/pag_frame_renderer.cpp
     src/render/pag/pag_overlay_renderer.cpp
-    src/render/pag/pag_transition.cpp
+    src/render/pag/pag_transition_renderer.cpp
 )
-target_link_libraries(avkit_render PRIVATE HuxerPAG::pag)
+target_link_libraries(huxerui_avkit PRIVATE HuxerPAG::pag)
 if (EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_compile_definitions(avkit_render PRIVATE AVKIT_PAG_INIT_RUNTIME=1)
+    set_property(SOURCE src/render/pag/pag_asset.cpp APPEND PROPERTY COMPILE_DEFINITIONS AVKIT_PAG_INIT_RUNTIME=1)
 endif ()
 
 if (APPLE)
     if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
-        target_sources(avkit_render PRIVATE platform/ios/src/pag_metal.mm)
+        target_sources(huxerui_avkit PRIVATE platform/ios/src/pag_metal.mm)
     else ()
-        target_sources(avkit_render PRIVATE platform/macos/src/pag_metal.mm)
+        target_sources(huxerui_avkit PRIVATE platform/macos/src/pag_metal.mm)
     endif ()
-    set_target_properties(avkit_render PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
-    target_compile_options(avkit_render PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-    target_link_libraries(avkit_render PRIVATE "-framework Metal")
 elseif (ANDROID)
-    target_sources(avkit_render PRIVATE platform/android/src/pag_texture.cpp)
-    target_link_libraries(avkit_render PRIVATE EGL GLESv3)
+    target_sources(huxerui_avkit PRIVATE platform/android/src/pag_texture.cpp)
 elseif (EMSCRIPTEN)
-    target_sources(avkit_render PRIVATE platform/web/src/pag_webgl.cpp platform/web/src/pag_video.cpp)
-    target_link_libraries(avkit_render PRIVATE HuxerFFmpeg::avcodec)
-    target_compile_options(avkit_render PRIVATE -fexceptions)
+    target_sources(huxerui_avkit PRIVATE platform/web/src/pag_webgl.cpp platform/web/src/pag_video.cpp)
 elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Fontconfig REQUIRED)
-    target_sources(avkit_render PRIVATE platform/linux/src/pag_fonts.cpp src/render/pag/pag_gpu_unavailable.cpp
+    target_sources(huxerui_avkit PRIVATE platform/linux/src/pag_fonts.cpp src/render/pag/pag_gpu_unavailable.cpp
         src/render/pag/pag_transition_pixels.cpp)
-    target_link_libraries(avkit_render PRIVATE Fontconfig::Fontconfig)
+    target_link_libraries(huxerui_avkit PRIVATE Fontconfig::Fontconfig)
 else ()
-    target_sources(avkit_render PRIVATE src/render/pag/pag_gpu_unavailable.cpp src/render/pag/pag_transition_pixels.cpp)
+    target_sources(huxerui_avkit PRIVATE src/render/pag/pag_gpu_unavailable.cpp src/render/pag/pag_transition_pixels.cpp)
 endif ()

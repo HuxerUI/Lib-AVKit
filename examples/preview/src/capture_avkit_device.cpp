@@ -1,11 +1,14 @@
 #include "capture_device.h"
 
-#include "capture_effects.h"
 #include "workbench_overlay.h"
 
+#include <huxerui/avkit/capture.h>
+
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace avkit_preview {
 namespace {
@@ -47,7 +50,14 @@ CaptureDevice UseCaptureDevice(State<bool> robot, State<bool> sticker) {
   const auto status = camera.Status();
 
   Lifecycle([=] {
-    effect_state = std::make_shared<CaptureEffects>(canvas, LoadWorkbenchResources(*resources), sticker.Get(), robot.Get());
+    auto capture_effects = std::make_shared<CaptureEffects>(canvas, *LoadWorkbenchResources(*resources));
+    if (sticker.Get()) {
+      Overlays overlays;
+      overlays.Add(CaptureSticker(canvas));
+      capture_effects->SetOverlays(std::move(overlays));
+    }
+    if (robot.Get()) capture_effects->SetVoiceEffect(VoiceEffect::Robot);
+    effect_state = std::move(capture_effects);
     tasks.Launch([=]() -> Task<void> {
       try {
         co_await RequestCapturePermission(application, Permission::Camera);
@@ -67,7 +77,11 @@ CaptureDevice UseCaptureDevice(State<bool> robot, State<bool> sticker) {
 
   const bool robot_enabled = robot.Get(), sticker_enabled = sticker.Get();
   Lifecycle([=] {
-    if (effects) effects->SetEnabled(sticker_enabled, robot_enabled);
+    if (!effects) return;
+    Overlays overlays;
+    if (sticker_enabled) overlays.Add(CaptureSticker(canvas));
+    effects->SetOverlays(std::move(overlays));
+    effects->SetVoiceEffect(robot_enabled ? std::optional{VoiceEffect::Robot} : std::nullopt);
   }, effects, sticker_enabled, robot_enabled);
 
   const bool ready = status.state == camera::SessionState::Running && status.preview.has_value();

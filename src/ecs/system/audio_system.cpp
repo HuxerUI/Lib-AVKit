@@ -74,25 +74,26 @@ void AudioSystem::update(entityx::EntityManager& entities, entityx::EventManager
 
   std::vector<std::int64_t> sum(std::size_t(block->samples) * channels);
   if (sources) {
-    entities.each<AudioSource, ClipTiming, AudioMix>([&](entityx::Entity clip, const AudioSource& binding,
-                                                         const ClipTiming& timing, const AudioMix& mix) {
-      const auto& placement = timing;
-      const auto begin = AtScale(placement.timeline.start, format.sample_rate).ticks;
-      const auto finish = AtScale(placement.timeline.end, format.sample_rate).ticks;
+    entities.each<MediaSource, TimeRange, SourceTiming, AudioMix>([&](entityx::Entity clip,
+        const MediaSource& media, const TimeRange& range, const SourceTiming& timing, const AudioMix& mix) {
+      if (!media.audio_track) return;
+      const auto& track = *media.audio_track;
+      const auto begin = AtScale(range.start, format.sample_rate).ticks;
+      const auto finish = AtScale(range.end, format.sample_rate).ticks;
       const auto from = std::max(start, begin), to = std::min(end, finish);
       if (from >= to || mix.muted || !mix.gain) return;
-      const auto& movie = sources->movie(binding.asset);
-      const auto source = Add(placement.source.range.start, binding.source_offset);
-      const auto source_end = Add(placement.source.range.end, binding.source_offset);
-      ValidateMediaTrack({binding.asset, binding.track, {source, source_end}}, movie, media::TrackKind::Audio);
+      const auto& movie = sources->movie(media.resource);
+      const auto source = Add(timing.trim.start, track.source_offset);
+      const auto source_end = Add(timing.trim.end, track.source_offset);
+      ValidateMediaTrack(track.track, {source, source_end}, movie, media::TrackKind::Audio);
       const auto trim = AtScale(source, movie.pcm.sample_rate).ticks;
       const auto length = AtScale(source_end, movie.pcm.sample_rate).ticks - trim;
       if (length <= 0) return;
       const ClipEnvelope envelope{begin, finish, AtScale(mix.fade_in, format.sample_rate).ticks,
                                   AtScale(mix.fade_out, format.sample_rate).ticks, mix.gain, Robot(clip)};
       auto at = from;
-      sources->audio.Read(clip, binding, movie, format, trim, length, finish - begin,
-          placement.source.reverse, from - begin, to - from, block->stop, [&](auto bytes, bool reverse) {
+      sources->audio.Read(clip, track, movie, format, trim, length, finish - begin,
+          timing.reverse, from - begin, to - from, block->stop, [&](auto bytes, bool reverse) {
         Mix(std::span(sum).subspan(std::size_t(at - start) * channels), bytes, format, at, envelope, reverse);
         at += bytes.size() / (channels * sizeof(std::int16_t));
       });

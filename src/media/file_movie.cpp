@@ -1,5 +1,5 @@
 #include <huxerui/avkit/file_movie.h>
-#include <huxerui/avkit/resource_catalog.h>
+#include "media/codec/codec_provider.h"
 #include "media/timeline_internal.h"
 
 #include "support/cancellation.h"
@@ -26,8 +26,15 @@ using detail::Add;
 using detail::AtScale;
 using detail::Before;
 using detail::CheckCancelled;
+using detail::CodecProvider;
 using detail::Difference;
+using detail::FFmpegCodecs;
+using detail::LibMediaCodecs;
+using detail::AudioDecoderSession;
+using detail::AudioEncoderSession;
 using detail::StagedOutput;
+using detail::VideoDecoderSession;
+using detail::VideoEncoderSession;
 
 #if defined(__ANDROID__) || defined(__EMSCRIPTEN__)
 constexpr auto kPlatformVideoLayout = VideoPixelFormat::Opaque;
@@ -95,17 +102,16 @@ template<class Session> struct Selection {
 };
 
 template<class Session, class Config>
-Selection<Session> OpenSelected(const CodecProviders& providers, CodecOperation operation, bool software_only,
+Selection<Session> OpenSelected(CodecOperation operation, bool software_only,
                                 Config platform, Config software, const OnCodecFallback& report) {
   Selection<Session> selection;
   selection.signal = std::make_shared<WakeSignal>();
   using OpenResult = CodecResult<std::unique_ptr<Session>>;
-  const auto open = [&](const std::shared_ptr<CodecProvider>& provider, Config& config) -> OpenResult {
-    if (!provider) return OpenResult::Failure({CodecErrorCode::Unsupported, "Codec provider is unavailable", {}});
-    auto support = provider->Probe(config);
+  const auto open = [&](const CodecProvider& provider, Config& config) -> OpenResult {
+    auto support = provider.Probe(config);
     if (!support.Succeeded()) return OpenResult::Failure(support.Error());
     config.wakeup = [signal = selection.signal] { signal->Wake(); };
-    auto opened = provider->Open(config);
+    auto opened = provider.Open(config);
     if (!opened.Succeeded()) return opened;
     if (!opened.Value() || opened.Value()->Negotiated().video != support.Value().video) {
       if (opened.Value()) opened.Value()->Close();
@@ -114,26 +120,26 @@ Selection<Session> OpenSelected(const CodecProviders& providers, CodecOperation 
     return opened;
   };
   std::optional<CodecError> cause;
-  if (!software_only && providers.platform) {
-    auto result = open(providers.platform, platform);
+  if (!software_only) {
+    auto result = open(LibMediaCodecs(), platform);
     if (result.Succeeded()) {
       selection.session = std::move(result).Value();
-      selection.provider = providers.platform->Name();
+      selection.provider = LibMediaCodecs().Name();
       return selection;
     }
     if (!Recoverable(result.Error())) throw CodecFailure{operation, false, result.Error()};
     cause = result.Error();
   }
   selection.software = true;
-  auto result = open(providers.software, software);
+  auto result = open(FFmpegCodecs(), software);
   if (!result.Succeeded()) {
     auto failure = result.Error();
     if (cause) failure.message = cause->message + ". Software fallback: " + failure.message;
     throw CodecFailure{operation, true, std::move(failure)};
   }
   selection.session = std::move(result).Value();
-  selection.provider = providers.software->Name();
-  if (cause && report) report({operation, std::string(providers.platform->Name()), selection.provider, *cause, {}});
+  selection.provider = FFmpegCodecs().Name();
+  if (cause && report) report({operation, std::string(LibMediaCodecs().Name()), selection.provider, *cause, {}});
   return selection;
 }
 
@@ -386,9 +392,9 @@ MovieAsset ImportMovieAudio(const File& file) {
 }
 
 struct MovieReader::Impl {
-  Impl(MovieAsset movie, CodecProviders codec_providers, CodecPolicy selection_policy, OnCodecFallback fallback,
+  Impl(MovieAsset movie, CodecPolicy selection_policy, OnCodecFallback fallback,
        std::optional<TrackKind> track = {})
-      : asset(std::move(movie)), providers(std::move(codec_providers)), policy(selection_policy),
+      : asset(std::move(movie)), policy(selection_policy),
         report(std::move(fallback)), selected(track) {
     if (selected && *selected != TrackKind::Video && *selected != TrackKind::Audio)
       throw std::invalid_argument("Movie decoding requires a video or audio track");
@@ -425,7 +431,7 @@ struct MovieReader::Impl {
     const auto platform_fits = SizeVideoQueues(config);
     if (!SizeVideoQueues(cpu)) throw std::runtime_error("Decoded video frames exceed the addressable queue size");
     video = std::make_unique<Pump<VideoDecoderSession>>(
-        OpenSelected<VideoDecoderSession>(providers, CodecOperation::VideoDecode, software || !platform_fits, config, cpu, report),
+        OpenSelected<VideoDecoderSession>(CodecOperation::VideoDecode, software || !platform_fits, config, cpu, report),
         CodecOperation::VideoDecode, [this] { return ReadPacket(*video_packets); });
   }
 
@@ -456,7 +462,7 @@ struct MovieReader::Impl {
     config.codec = description.codec;
     config.initialization_data = description.initialization_data;
     audio = std::make_unique<Pump<AudioDecoderSession>>(
-        OpenSelected<AudioDecoderSession>(providers, CodecOperation::AudioDecode, software || IsPcm(config.codec),
+        OpenSelected<AudioDecoderSession>(CodecOperation::AudioDecode, software || IsPcm(config.codec),
                                          config, config, report),
         CodecOperation::AudioDecode, [this] { return ReadPacket(*audio_packets, &audio_timing); });
   }
@@ -521,12 +527,12 @@ struct MovieReader::Impl {
 
   VideoFrame RetryVideoFrame(const VideoFrame& rejected, const PlatformVideoImportError& cause, std::stop_token stop) {
     CheckCancelled(stop);
-    if (!ready || !video || !providers.platform || !providers.software ||
-        rejected.Storage() != VideoStorage::Platform || !last_video || Before(*last_video, rejected.pts)) {
+    if (!ready || !video || rejected.Storage() != VideoStorage::Platform ||
+        !last_video || Before(*last_video, rejected.pts)) {
       throw cause;
     }
     const auto at = rejected.pts;
-    const auto from = video->Software() ? std::string(providers.platform->Name()) : video->Provider();
+    const auto from = video->Software() ? std::string(LibMediaCodecs().Name()) : video->Provider();
     target = at;
     last_video.reset();
     OpenVideo(at, true);
@@ -630,7 +636,6 @@ struct MovieReader::Impl {
   }
 
   MovieAsset asset;
-  CodecProviders providers;
   CodecPolicy policy;
   OnCodecFallback report;
   const std::optional<TrackKind> selected;
@@ -645,14 +650,14 @@ struct MovieReader::Impl {
   bool ready{}, video_end{}, audio_end{}, force_software_video{};
 };
 
-MovieReader::MovieReader(MovieAsset asset, CodecProviders providers, CodecPolicy policy, OnCodecFallback report)
-    : impl_(std::make_unique<Impl>(std::move(asset), std::move(providers), policy, std::move(report))) {
+MovieReader::MovieReader(MovieAsset asset, CodecPolicy policy, OnCodecFallback report)
+    : impl_(std::make_unique<Impl>(std::move(asset), policy, std::move(report))) {
   Seek({});
 }
 
-MovieReader::MovieReader(MovieAsset asset, CodecProviders providers, TrackKind track, MediaTimestamp start,
+MovieReader::MovieReader(MovieAsset asset, TrackKind track, MediaTimestamp start,
                          CodecPolicy policy, OnCodecFallback report)
-    : impl_(std::make_unique<Impl>(std::move(asset), std::move(providers), policy, std::move(report), track)) {
+    : impl_(std::make_unique<Impl>(std::move(asset), policy, std::move(report), track)) {
   Seek(start);
 }
 
@@ -684,15 +689,15 @@ VideoFrame MovieReader::RetryVideoFrame(const VideoFrame& rejected, const Platfo
   catch (const CodecFailure& failure) { throw std::runtime_error(failure.error.message); }
 }
 
-VideoFrame MovieReader::RetryDetachedVideoFrame(const MovieAsset& movie, const CodecProviders& providers,
+VideoFrame MovieReader::RetryDetachedVideoFrame(const MovieAsset& movie,
                                                const VideoFrame& rejected, const PlatformVideoImportError& cause,
                                                const OnCodecFallback& report, std::stop_token stop) {
   CheckCancelled(stop);
-  if (!providers.platform || !providers.software || rejected.Storage() != VideoStorage::Platform) throw cause;
-  MovieReader reader(movie, providers, TrackKind::Video, rejected.pts, CodecPolicy::SoftwareOnly);
+  if (rejected.Storage() != VideoStorage::Platform) throw cause;
+  MovieReader reader(movie, TrackKind::Video, rejected.pts, CodecPolicy::SoftwareOnly);
   auto replacement = CheckVideoReplacement(reader.ReadVideo(stop), rejected);
-  if (report) report({CodecOperation::VideoDecode, std::string(providers.platform->Name()),
-                      std::string(providers.software->Name()), {CodecErrorCode::Unsupported, cause.what(), {}}, rejected.pts});
+  if (report) report({CodecOperation::VideoDecode, std::string(LibMediaCodecs().Name()),
+                      std::string(FFmpegCodecs().Name()), {CodecErrorCode::Unsupported, cause.what(), {}}, rejected.pts});
   return replacement;
 }
 
@@ -724,13 +729,13 @@ std::pair<VideoEncoderConfig, VideoEncoderConfig> EncoderInputs(const FileExport
   return {std::move(platform), std::move(software)};
 }
 
-void EncodeMp4(const File& destination, const CodecProviders& providers, const FileExportSettings& settings,
+void EncodeMp4(const File& destination, const FileExportSettings& settings,
                const AudioFormat& pcm, std::uint32_t video_timescale, const ReadRecordingVideo& read_video,
                const ReadRecordingAudio& read_audio, const OnCodecFallback& report, bool software_only,
                std::stop_token stop = {}) {
   CheckCancelled(stop);
   const auto [platform, software] = EncoderInputs(settings);
-  auto selected = OpenSelected<VideoEncoderSession>(providers, CodecOperation::VideoEncode, software_only,
+  auto selected = OpenSelected<VideoEncoderSession>(CodecOperation::VideoEncode, software_only,
                                                   platform, software, report);
   const auto contract = selected.session->Negotiated().video;
   if (!contract) throw std::runtime_error("Video encoder did not negotiate frame storage and layout");
@@ -755,8 +760,13 @@ void EncodeMp4(const File& destination, const CodecProviders& providers, const F
   audio_config.bitrate = settings.audio_bitrate;
   std::optional<Pump<AudioEncoderSession>> audio;
   if (read_audio) {
-    audio.emplace(OpenSelected<AudioEncoderSession>(providers, CodecOperation::AudioEncode,
-                   software_only || settings.audio_policy == CodecPolicy::SoftwareOnly,
+#if defined(__ANDROID__)
+    // Android AAC encoders may omit the priming and padding required for an exact MP4 edit list.
+    const bool software_audio = true;
+#else
+    const bool software_audio = software_only;
+#endif
+    audio.emplace(OpenSelected<AudioEncoderSession>(CodecOperation::AudioEncode, software_audio,
                    audio_config, audio_config, report), CodecOperation::AudioEncode, read_audio);
   }
 
@@ -821,15 +831,14 @@ void EncodeMp4(const File& destination, const CodecProviders& providers, const F
 }
 
 template<class Attempt>
-void ExportWithRestart(const CodecProviders& providers, CodecPolicy policy, const OnCodecFallback& report,
-                       const Attempt& attempt) {
+void ExportWithRestart(CodecPolicy policy, const OnCodecFallback& report, const Attempt& attempt) {
   try {
     try {
       attempt(policy == CodecPolicy::SoftwareOnly);
     } catch (const CodecFailure& failure) {
-      if (failure.software || !Recoverable(failure.error) || !providers.software) throw;
-      if (report) report({failure.operation, std::string(providers.platform->Name()),
-                          std::string(providers.software->Name()), failure.error, {}});
+      if (failure.software || !Recoverable(failure.error)) throw;
+      if (report) report({failure.operation, std::string(LibMediaCodecs().Name()),
+                          std::string(FFmpegCodecs().Name()), failure.error, {}});
       attempt(true);
     }
   } catch (const CodecFailure& failure) {
@@ -844,30 +853,24 @@ FileExportSettings FileExportSettings::Sdr(PixelSize size) {
   settings.video.input = {.width = size.width, .height = size.height, .visible = {0, 0, size.width, size.height},
       .primaries = ColorPrimaries::BT709, .transfer = ColorTransfer::BT709,
       .matrix = ColorMatrix::BT709, .range = ColorRange::Limited};
-#if defined(__ANDROID__)
-  // Android AAC encoders may omit the priming and padding required for an exact MP4 edit list.
-  settings.audio_policy = CodecPolicy::SoftwareOnly;
-#endif
   return settings;
 }
 
-media::CodecResult<CodecNegotiation> ProbeVideoExport(const CodecProviders& providers, const FileExportSettings& settings) {
+media::CodecResult<CodecNegotiation> ProbeVideoExport(const FileExportSettings& settings) {
   const auto [platform, software] = EncoderInputs(settings);
-  using Probe = media::CodecResult<CodecNegotiation>;
-  if (settings.policy != CodecPolicy::SoftwareOnly && providers.platform) {
-    auto result = providers.platform->Probe(platform);
-    if (result.Succeeded() || !providers.software || !Recoverable(result.Error())) return result;
+  if (settings.policy != CodecPolicy::SoftwareOnly) {
+    auto result = LibMediaCodecs().Probe(platform);
+    if (result.Succeeded() || !Recoverable(result.Error())) return result;
   }
-  if (providers.software) return providers.software->Probe(software);
-  return Probe::Failure({CodecErrorCode::Unsupported, "No available video encoder", {}});
+  return FFmpegCodecs().Probe(software);
 }
 
-void WriteLiveMovie(const File& destination, const CodecProviders& providers, const FileExportSettings& settings,
+void WriteLiveMovie(const File& destination, const FileExportSettings& settings,
                     const AudioFormat& pcm, const ReadRecordingVideo& video, const ReadRecordingAudio& audio,
                     OnCodecFallback on_fallback) {
   if (!video || !pcm.sample_rate) throw std::invalid_argument("Live MP4 requires a video source and a valid sample clock");
   try {
-    EncodeMp4(destination, providers, settings, pcm, pcm.sample_rate, video, audio,
+    EncodeMp4(destination, settings, pcm, pcm.sample_rate, video, audio,
               on_fallback, settings.policy == CodecPolicy::SoftwareOnly);
   } catch (const CodecFailure& failure) {
     throw std::runtime_error(failure.error.message);
@@ -875,9 +878,9 @@ void WriteLiveMovie(const File& destination, const CodecProviders& providers, co
 }
 
 void detail::ExportTimeline(std::shared_ptr<const ProjectSnapshot> project, const File& destination,
-    const CodecProviders& providers, const FileExportSettings& settings,
+    const FileExportSettings& settings,
     const std::shared_ptr<render::RenderBackend>& device, render::ImageInfo target,
-    const ComposeTimelineFrame& compose, const render::TimelineExportOptions& options) {
+    const ComposeTimelineFrame& compose, const TimelineExportOptions& options) {
   const auto stop = options.stop;
   const auto& report = options.on_fallback;
   CheckCancelled(stop);
@@ -890,15 +893,16 @@ void detail::ExportTimeline(std::shared_ptr<const ProjectSnapshot> project, cons
   const auto end = project->Range().end;
   if (!numerator || !denominator || !Before({}, end))
     throw std::invalid_argument("Timeline export requires a positive duration and frame rate");
-  if (project->resources && std::ranges::any_of(project->resources->Media(), [&](const auto& entry) {
+  if (std::ranges::any_of(project->Assets(), [&](const auto& entry) {
         return entry.second->file == destination;
       }))
     throw std::invalid_argument("Timeline export requires a destination separate from its source files");
 
-  ExportWithRestart(providers, settings.policy, report, [&](bool software_only) {
+  ExportWithRestart(settings.policy, report, [&](bool software_only) {
     CheckCancelled(stop);
-    auto session = TimelineSessionAccess::Open(project, providers, settings.policy,
-        options.scene, report, device, target);
+    if (options.on_progress) options.on_progress(0.0);
+    auto session = TimelineSamplerAccess::Open(project,
+        {.module = options.module, .policy = settings.policy, .on_fallback = report}, device, target);
     const auto pcm = session->PcmFormat();
     const auto mux_end = detail::FloorOnGrid(end, pcm.sample_rate);
     const auto audio_end = mux_end.ticks;
@@ -910,19 +914,17 @@ void detail::ExportTimeline(std::shared_ptr<const ProjectSnapshot> project, cons
     if (step > std::numeric_limits<std::int64_t>::max()) throw std::invalid_argument("Unsupported export frame rate");
     const auto video_end = detail::ExactTicks(mux_end, video_scale);
     std::int64_t video_at = 0, audio_at = 0;
-    const std::function<void(const VideoFrame&)> on_decode = [&](const VideoFrame& picture) {
-      if (options.on_video_transfer) options.on_video_transfer(CodecOperation::VideoDecode, picture);
-    };
-    EncodeMp4(destination, providers, settings, pcm, video_scale,
+    EncodeMp4(destination, settings, pcm, video_scale,
         [&](const VideoEncoderConfig& bound) -> std::optional<VideoFrame> {
           if (video_at == video_end) return std::nullopt;
           const MediaTimestamp pts{video_at, video_scale};
           const MediaTimestamp duration{std::min(std::int64_t(step), video_end - video_at), video_scale};
           const auto advance = video_at ? std::optional{MediaTimestamp{static_cast<std::int64_t>(step), video_scale}} : std::nullopt;
-          auto output = compose(session->SampleVideo(pts, {}, stop, {}, advance, on_decode), bound, duration);
+          auto output = compose(TimelineSamplerAccess::SampleVideo(*session, pts, stop, advance), bound, duration);
           if (output.pts != pts || output.duration != duration)
             throw std::runtime_error("Compositor changed the timeline video timing");
           video_at += duration.ticks;
+          if (options.on_progress) options.on_progress(std::min(0.99, double(video_at) / video_end));
           return output;
         }, [&]() -> std::optional<AudioFrame> {
           if (audio_at == audio_end) return std::nullopt;
@@ -932,6 +934,7 @@ void detail::ExportTimeline(std::shared_ptr<const ProjectSnapshot> project, cons
           return output;
         }, report, software_only, stop);
   });
+  if (options.on_progress) options.on_progress(1.0);
 }
 
 } // namespace huxerui::avkit

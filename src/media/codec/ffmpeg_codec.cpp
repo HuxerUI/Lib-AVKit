@@ -1,4 +1,4 @@
-#include <huxerui/avkit/codec.h>
+#include "codec_provider.h"
 #include <huxerui/avkit/file_movie.h>
 
 #include <algorithm>
@@ -22,7 +22,7 @@ extern "C" {
 #include <libswresample/swresample.h>
 }
 
-namespace huxerui::avkit {
+namespace huxerui::avkit::detail {
 namespace {
 
 using namespace media;
@@ -705,7 +705,9 @@ public:
 
 } // namespace
 
-std::shared_ptr<CodecProvider> CreateFFmpegCodecProvider() { return std::make_shared<FFmpegProvider>(); }
+const CodecProvider& FFmpegCodecs() {
+  static const FFmpegProvider provider;
+  return provider;
+}
 
-
-} // namespace huxerui::avkit
+} // namespace huxerui::avkit::detail

@@ -3,7 +3,7 @@
 /// @file
 /// @brief File import, per-track decode cursors, and staged MP4 output.
 ///
-/// Link AVKit::Media. The file reader selects one supported SDR video track and an optional mono or stereo
+/// Link HuxerUI::AVKit. The file reader selects one supported SDR video track and an optional mono or stereo
 /// audio track. Movie ranges and decoded PTS use the file's presentation clock.
 
 #include <cstdint>
@@ -44,14 +44,6 @@ struct MovieAsset {
   /// @brief Reports whether the file has a selected audio track.
   /// @return True when the inspected asset has a selected audio track.
   bool HasAudio() const noexcept { return !audio.descriptions.empty(); }
-};
-
-/// @brief Provider candidates for independent audio and video sessions.
-struct CodecProviders {
-  /// Preferred provider under the automatic policy.
-  std::shared_ptr<CodecProvider> platform;
-  /// Software provider used by policy or on recoverable failure.
-  std::shared_ptr<CodecProvider> software;
 };
 
 /// @brief Codec operation associated with a session or fallback diagnostic.
@@ -96,21 +88,18 @@ class MovieReader {
 public:
   /// @brief Opens the movie's selected video and audio tracks at the start.
   /// @param asset Inspected movie with the tracks and their presentation ranges.
-  /// @param providers Candidate codec providers for the selected tracks.
-  /// @param policy Which providers the reader may open.
+  /// @param policy Automatic selection or software decoding for the selected tracks.
   /// @param on_fallback Optional diagnostic callback on the reading sequence.
-  MovieReader(MovieAsset asset, CodecProviders providers, CodecPolicy policy = CodecPolicy::Auto,
-              OnCodecFallback on_fallback = {});
+  explicit MovieReader(MovieAsset asset, CodecPolicy policy = CodecPolicy::Auto, OnCodecFallback on_fallback = {});
 
   /// @brief Opens a single video or audio track at the specified presentation time.
   /// Reading the unselected track throws std::logic_error.
   /// @param asset Inspected file containing the requested track.
-  /// @param providers Candidate codec providers.
   /// @param track Opens only the selected video or audio track.
   /// @param start Initial seek position on the file's presentation clock.
-  /// @param policy Which providers the reader may open.
+  /// @param policy Automatic selection or software decoding for the selected track.
   /// @param on_fallback Optional diagnostic callback on the reading sequence.
-  MovieReader(MovieAsset asset, CodecProviders providers, media::TrackKind track, media::MediaTimestamp start,
+  MovieReader(MovieAsset asset, media::TrackKind track, media::MediaTimestamp start,
               CodecPolicy policy, OnCodecFallback on_fallback = {});
 
   ~MovieReader();
@@ -155,7 +144,7 @@ private:
 
   void SetCodecFallbackHandler(OnCodecFallback report);
 
-  static media::VideoFrame RetryDetachedVideoFrame(const MovieAsset& movie, const CodecProviders& providers,
+  static media::VideoFrame RetryDetachedVideoFrame(const MovieAsset& movie,
                                                   const media::VideoFrame& rejected, const PlatformVideoImportError& cause,
                                                   const OnCodecFallback& report, std::stop_token stop);
 
@@ -165,7 +154,7 @@ private:
 
 /// @brief Requested video output, AAC bitrate in bits per second, and provider policy.
 struct FileExportSettings {
-  /// @brief Builds limited-range BT.709 settings with the exact-trim AAC policy for this platform.
+  /// @brief Builds limited-range BT.709 settings for automatic codec selection.
   /// @param size Physical extent of the encoder input.
   /// @return Standard SDR settings with the default audio bitrate.
   static FileExportSettings Sdr(PixelSize size);
@@ -174,17 +163,14 @@ struct FileExportSettings {
   media::VideoEncoderConfig video;
   /// Requested AAC bitrate in bits per second.
   std::uint32_t audio_bitrate{128000};
-  /// Provider policy for video and file decoding.
+  /// Codec selection for file decoding and encoding.
   CodecPolicy policy{CodecPolicy::Auto};
-  /// Provider policy for AAC encoding, applied independently of video.
-  CodecPolicy audio_policy{CodecPolicy::Auto};
 };
 
 /// @brief Checks a requested export's video encoder using the same candidates as MP4 writing.
-/// @param providers Platform and software candidates.
 /// @param settings Requested output format and provider policy.
 /// @return Negotiated input contract of the first available encoder.
-media::CodecResult<CodecNegotiation> ProbeVideoExport(const CodecProviders& providers, const FileExportSettings& settings);
+media::CodecResult<CodecNegotiation> ProbeVideoExport(const FileExportSettings& settings);
 
 /// @brief A compositor could not supply a frame using the negotiated platform storage.
 /// File and timeline export can reopen their source and retry using a CPU encoder input.
@@ -202,13 +188,12 @@ using ReadRecordingAudio = std::function<std::optional<media::AudioFrame>()>;
 /// An empty read seals its track. Readers may wait for capture data or throw on interruption.
 /// A codec failure after admission aborts the current staged file.
 /// @param destination Local MP4 destination for the finalized take.
-/// @param providers Candidate encoders for the negotiated video and PCM formats.
-/// @param settings Requested video configuration, audio bitrate, and provider policies.
+/// @param settings Requested video configuration, audio bitrate, and codec policy.
 /// @param pcm Format shared by the audio reader and the export clock.
 /// @param video Picture reader producing positive-duration frames with contiguous timestamps.
 /// @param audio PCM reader producing contiguous samples on the same zero-based timeline. Pass an empty reader for video only.
 /// @param on_fallback Optional diagnostics when a provider is changed before frames are admitted.
-void WriteLiveMovie(const File& destination, const CodecProviders& providers, const FileExportSettings& settings,
+void WriteLiveMovie(const File& destination, const FileExportSettings& settings,
                     const media::AudioFormat& pcm, const ReadRecordingVideo& video, const ReadRecordingAudio& audio,
                     OnCodecFallback on_fallback = {});
 

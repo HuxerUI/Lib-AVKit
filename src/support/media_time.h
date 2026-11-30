@@ -35,9 +35,14 @@ inline MediaTimestamp Difference(MediaTimestamp end, MediaTimestamp start) {
   return Add(end, {-start.ticks, start.timescale});
 }
 
-inline MediaTimestamp SourceTime(const ClipTiming& clip, MediaTimestamp time) {
-  const auto offset = Difference(time, clip.timeline.start);
-  return clip.source.reverse ? Difference(clip.source.range.end, offset) : Add(clip.source.range.start, offset);
+/// @brief Maps a project position to a source boundary at unit playback speed.
+/// @param project Authored project interval. Its start remains the origin during transitions.
+/// @param source Trim and direction on the source clock.
+/// @param time Project position, including any transition extension.
+/// @return The mapped boundary. A reverse cursor selects the picture before that boundary.
+inline MediaTimestamp SourceTime(TimeRange project, const SourceTiming& source, MediaTimestamp time) {
+  const auto offset = Difference(time, project.start);
+  return source.reverse ? Difference(source.trim.end, offset) : Add(source.trim.start, offset);
 }
 
 inline bool Before(MediaTimestamp a, MediaTimestamp b) {
