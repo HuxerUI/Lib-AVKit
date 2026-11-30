@@ -81,11 +81,16 @@ void ValidateOverlay(const ImageOverlayInstance& overlay) {
   Check(HasResourceKey(overlay.image.resource), "An image overlay needs a resource key");
 }
 
+bool Nonnegative(MediaTimestamp time) {
+  return time.timescale && time.ticks >= 0;
+}
+
 void ValidateOverlay(const PagOverlayInstance& overlay) {
   const auto& pag = overlay.pag;
   Check(HasResourceKey(pag.resource), "A PAG overlay needs a resource key");
   Check(pag.playback == AnimationPlayback::Loop || pag.playback == AnimationPlayback::HoldLast,
         "Invalid PAG playback mode");
+  Check(Nonnegative(pag.animation_offset), "Invalid PAG animation offset");
   ValidatePagReplacements(pag.replacements);
   switch (overlay.role) {
     case OverlayRole::Text:
@@ -120,6 +125,49 @@ template<class Group>
 auto FindOverlay(Group& values, InstanceId id) {
   const auto it = std::ranges::find(values, id, &Group::value_type::id);
   return it == values.end() ? nullptr : &*it;
+}
+
+template<class Snapshot>
+auto FindClipTrack(Snapshot& project, ClipId id) {
+  const auto track = std::ranges::find_if(project.tracks, [&](const auto& entry) {
+    return std::ranges::find(entry.clips, id, &TimelineClip::id) != entry.clips.end();
+  });
+  return track == project.tracks.end() ? nullptr : &*track;
+}
+
+bool ContainsRange(TimeRange outer, TimeRange inner) {
+  return !Before(inner.start, outer.start) && !Before(outer.end, inner.end);
+}
+
+bool CanCut(TimeRange range, MediaTimestamp at) {
+  return Before(range.start, at) && Before(at, range.end);
+}
+
+void AdvanceOverlay(ImageOverlayInstance&, MediaTimestamp) {}
+
+void AdvanceOverlay(PagOverlayInstance& overlay, MediaTimestamp elapsed) {
+  overlay.pag.animation_offset = Add(overlay.pag.animation_offset, elapsed);
+}
+
+std::pair<TimelineClip, TimelineClip> DivideClip(const TimelineClip& original, MediaTimestamp at) {
+  auto left = original;
+  auto right = original;
+  left.placement.timeline.end = at;
+  right.placement.timeline.start = at;
+  left.placement.source.range = MapClipToSource(original.placement, left.placement.timeline);
+  right.placement.source.range = MapClipToSource(original.placement, right.placement.timeline);
+  left.sampling_range = right.sampling_range = original.sampling_range.value_or(original.placement.source.range);
+  const auto elapsed = Difference(at, original.placement.timeline.start);
+  if (left.audio_mix.fade_out.ticks)
+    left.audio_mix.fade_out_remaining = Add(left.audio_mix.fade_out_remaining,
+                                           Difference(original.placement.timeline.end, at));
+  if (right.audio_mix.fade_in.ticks)
+    right.audio_mix.fade_in_elapsed = Add(right.audio_mix.fade_in_elapsed, elapsed);
+  if (right.background) {
+    if (auto* mask = std::get_if<AnimatedMask>(&right.background->mask))
+      mask->animation_offset = Add(mask->animation_offset, elapsed);
+  }
+  return {std::move(left), std::move(right)};
 }
 
 void ValidateTransition(const TransitionSpec& spec) {
@@ -199,6 +247,29 @@ Rect FitCanvasAspect(Rect bounds, PixelSize canvas, Size source) {
   return {bounds.x + (bounds.width - width) / 2, bounds.y + (bounds.height - height) / 2, width, height};
 }
 
+Size SourceCrop::RotatedSize(Size source) const {
+  const auto angle = std::remainder(rotation_degrees, 360.0F) * 0.017453292519943295F;
+  const auto c = std::abs(std::cos(angle)), s = std::abs(std::sin(angle));
+  return {c * source.width + s * source.height, s * source.width + c * source.height};
+}
+
+Affine2D SourceCrop::DrawToSource(Size source) const {
+  auto aperture = detail::UvRect(area);
+  if (mirrored) {
+    aperture.translate_x += aperture.m11;
+    aperture.m11 = -aperture.m11;
+  }
+  if (rotation_degrees == 0) return aperture;
+  const auto extent = RotatedSize(source);
+  const auto angle = std::remainder(rotation_degrees, 360.0F) * 0.017453292519943295F;
+  const auto c = std::cos(angle), s = std::sin(angle);
+  Affine2D oriented{c * extent.width / source.width, -s * extent.width / source.height,
+                    s * extent.height / source.width, c * extent.height / source.height};
+  oriented.translate_x = (1 - oriented.m11 - oriented.m21) / 2;
+  oriented.translate_y = (1 - oriented.m12 - oriented.m22) / 2;
+  return detail::Compose(oriented, aperture);
+}
+
 TimeRange MapClipToSource(const ClipTiming& clip, TimeRange project) {
   return MapInterval(project, clip.timeline, clip.source.range, clip.source.reverse);
 }
@@ -274,6 +345,12 @@ void ValidateProject(const ProjectSnapshot& snapshot) {
       Check(source_track.kind == track.kind && !Before(source.range.start, source_track.presentation.start) &&
                 (asset.still_image || !Before(source_track.presentation.end, source.range.end)),
             "Clip exceeds its compatible source track");
+      if (const auto& sampling = clip.sampling_range) {
+        ValidateRange(*sampling);
+        Check(ContainsRange(*sampling, source.range) && !Before(sampling->start, source_track.presentation.start) &&
+                  (asset.still_image || !Before(source_track.presentation.end, sampling->end)),
+              "Clip sampling range must cover the trim and fit the source track");
+      }
       Check(Difference(timeline.end, timeline.start) == Difference(source.range.end, source.range.start),
             "This timeline supports source playback at 1x");
       ValidateRect(clip.destination);
@@ -282,7 +359,8 @@ void ValidateProject(const ProjectSnapshot& snapshot) {
       Check(track.kind == TrackKind::Video || !clip.fill, "Only visual clips have a picture fit mode");
       const auto& mix = clip.audio_mix;
       Check(std::isfinite(mix.gain) && mix.gain >= 0 && mix.gain <= 2 &&
-            mix.fade_in.timescale && mix.fade_in.ticks >= 0 && mix.fade_out.timescale && mix.fade_out.ticks >= 0,
+            Nonnegative(mix.fade_in) && Nonnegative(mix.fade_out) &&
+            Nonnegative(mix.fade_in_elapsed) && Nonnegative(mix.fade_out_remaining),
             "Invalid audio clip mix");
       Check(track.kind == TrackKind::Audio || (!clip.audio_of && mix == AudioMix{}), "Audio settings require an audio clip");
       if (clip.voice_effect)
@@ -297,9 +375,19 @@ void ValidateProject(const ProjectSnapshot& snapshot) {
               "Original sound must follow its video clip");
       }
       Check(track.kind == TrackKind::Video || clip.stickers.Empty(), "Stickers require a visual clip");
-      if (clip.source_crop)
-        Check(track.kind == TrackKind::Video && detail::IsUnitRect(clip.source_crop->area),
-              "Source cropping requires a visual clip and a normalized crop");
+      if (const auto& crop = clip.source_crop) {
+        Check(track.kind == TrackKind::Video && detail::IsUnitRect(crop->area) && std::isfinite(crop->rotation_degrees),
+              "Source cropping requires a visual clip, a normalized aperture, and a finite angle");
+        if (crop->rotation_degrees && source_track.display_size) {
+          const auto size = *source_track.display_size;
+          const auto sample = crop->DrawToSource({float(size.width), float(size.height)});
+          for (const Point corner : {Point{0, 0}, Point{1, 0}, Point{0, 1}, Point{1, 1}}) {
+            const auto uv = sample.Apply(corner);
+            Check(uv.x >= -0.0001F && uv.x <= 1.0001F && uv.y >= -0.0001F && uv.y <= 1.0001F,
+                  "The crop aperture must be inside the rotated source");
+          }
+        }
+      }
       if (clip.background) {
         const auto& effect = *clip.background;
         Check(track.kind == TrackKind::Video, "Background replacement requires a visual clip");
@@ -310,7 +398,8 @@ void ValidateProject(const ProjectSnapshot& snapshot) {
                 (mask->image.channel == MaskChannel::Grayscale || mask->image.channel == MaskChannel::Alpha),
                 "Static mask needs a resource key and a valid coverage channel");
         if (const auto* mask = std::get_if<AnimatedMask>(&effect.mask)) {
-          Check(HasResourceKey(mask->resource) && (mask->playback == AnimationPlayback::HoldLast || mask->playback == AnimationPlayback::Loop),
+          Check(HasResourceKey(mask->resource) && Nonnegative(mask->animation_offset) &&
+                    (mask->playback == AnimationPlayback::HoldLast || mask->playback == AnimationPlayback::Loop),
                 "Animated mask needs a resource key and a valid playback mode");
         }
       }
@@ -338,6 +427,54 @@ TimeRange ProjectSnapshot::Range() const {
     if (Before(end, overlay.params.range.end)) end = overlay.params.range.end;
   });
   return {{}, end};
+}
+
+bool ProjectSnapshot::CanSplit(EditTarget target, MediaTimestamp at) const {
+  if (!Nonnegative(at)) return false;
+  if (const auto overlay = target.AsOverlay()) {
+    const auto* params = overlays.FindParams(*overlay);
+    return params && CanCut(params->range, at);
+  }
+  auto id = *target.AsClip();
+  const auto* track = FindClipTrack(*this, id);
+  if (!track) return false;
+  const auto& clip = Find(track->clips, id, "Unknown clip identifier");
+  if (!CanCut(clip.placement.timeline, at)) return false;
+  id = clip.audio_of.value_or(id);
+  for (const auto& transition : transitions) {
+    if (transition.from != id && transition.to != id) continue;
+    const auto other = transition.from == id ? transition.to : transition.from;
+    const auto* neighbor = FindClipTrack(*this, other);
+    if (!neighbor) return false;
+    const auto range = Find(neighbor->clips, other, "Unknown transition clip").placement.timeline;
+    if (transition.from == id ? Before(range.start, at) : Before(at, range.end)) return false;
+  }
+  return true;
+}
+
+std::shared_ptr<const ProjectSnapshot> ProjectSnapshot::ClipPreview(ClipId id) const {
+  const auto* track = FindClipTrack(*this, id);
+  Check(track && track->kind == TrackKind::Video, "Source preview requires a visual clip");
+  const auto& clip = Find(track->clips, id, "Unknown clip identifier");
+  const TimeRange range{{}, Difference(clip.placement.timeline.end, clip.placement.timeline.start)};
+  auto snapshot = std::make_shared<ProjectSnapshot>();
+  snapshot->canvas_size = canvas_size;
+  snapshot->revision = revision;
+  snapshot->next_id = next_id;
+  snapshot->resources_ = resources_;
+  snapshot->tracks.push_back({track->id, TrackKind::Video, {{id, {clip.placement.source, range}}}});
+  auto& visual = snapshot->tracks.front().clips.front();
+  visual.source_crop = SourceCrop{};
+  visual.voice_effect = clip.voice_effect;
+  for (const auto& audio : tracks) {
+    if (audio.kind != TrackKind::Audio) continue;
+    const auto sound = std::ranges::find(audio.clips, std::optional{id}, &TimelineClip::audio_of);
+    if (sound == audio.clips.end()) continue;
+    auto& copy = snapshot->tracks.emplace_back(audio.id, audio.kind, std::vector<TimelineClip>{*sound});
+    copy.clips.front().placement.timeline = range;
+    break;
+  }
+  return snapshot;
 }
 
 std::vector<ResourceRef> ProjectSnapshot::MissingAssets() const {
@@ -405,10 +542,7 @@ ClipId ProjectEdit::InsertClip(TrackId track, ClipTiming placement) {
 }
 
 TimelineClip& ProjectEdit::Clip(ClipId clip) {
-  for (auto& track : draft_.tracks) {
-    const auto found = std::ranges::find(track.clips, clip, &TimelineClip::id);
-    if (found != track.clips.end()) return *found;
-  }
+  if (auto* track = FindClipTrack(draft_, clip)) return Find(track->clips, clip, "Unknown clip identifier");
   throw std::invalid_argument("Unknown clip identifier");
 }
 
@@ -434,8 +568,13 @@ void ProjectEdit::SetClip(ClipId clip, ClipTiming placement) {
       auto& range = audio.placement.source.range;
       range.start = detail::Add(range.start, Difference(placement.source.range.start, previous.start));
       range.end = detail::Add(range.end, Difference(placement.source.range.end, previous.end));
+      if (audio.sampling_range && !ContainsRange(*audio.sampling_range, range)) audio.sampling_range.reset();
     }
   }
+  if (picture.sampling_range &&
+      (picture.placement.source.asset != placement.source.asset || picture.placement.source.track != placement.source.track ||
+       !ContainsRange(*picture.sampling_range, placement.source.range)))
+    picture.sampling_range.reset();
   picture.placement = placement;
 }
 
@@ -457,6 +596,88 @@ void ProjectEdit::RippleTrim(ClipId id, ClipTiming placement) {
       }
     }
   }
+}
+
+EditTarget ProjectEdit::Split(EditTarget target, MediaTimestamp at) {
+  Check(draft_.CanSplit(target, at), "Split inside the selected item and outside transition overlaps");
+  if (const auto id = target.AsOverlay()) {
+    const InstanceId right_id{AllocateId()};
+    Overlays divided;
+    draft_.overlays.ForEach([&](const auto& overlay) {
+      if (overlay.id != *id) {
+        divided.Add(overlay);
+        return;
+      }
+      auto left = overlay;
+      auto right = overlay;
+      left.params.range.end = at;
+      right.id = right_id;
+      right.params.range.start = at;
+      AdvanceOverlay(right, Difference(at, overlay.params.range.start));
+      divided.Add(std::move(left));
+      divided.Add(std::move(right));
+    });
+    draft_.overlays = std::move(divided);
+    return EditTarget::ForOverlay(right_id);
+  }
+
+  const auto selected = *target.AsClip();
+  const auto owner = Clip(selected).audio_of;
+  const auto id = owner.value_or(selected);
+  auto& track = *FindClipTrack(draft_, id);
+  const auto index = std::ranges::find(track.clips, id, &TimelineClip::id) - track.clips.begin();
+  const auto& original = track.clips[index];
+  const auto elapsed = Difference(at, original.placement.timeline.start);
+  auto [left, right] = DivideClip(original, at);
+  const ClipId right_id{AllocateId()};
+  right.id = right_id;
+  left.stickers = Overlays{};
+  right.stickers = Overlays{};
+  original.stickers.ForEach([&](const auto& sticker) {
+    const auto range = sticker.params.range;
+    const bool spans_clip = range == TimeRange{};
+    const bool has_left = spans_clip || Before(range.start, elapsed);
+    if (has_left) {
+      auto first = sticker;
+      if (!spans_clip) first.params.range.end = std::min(range.end, elapsed, Before);
+      left.stickers.Add(std::move(first));
+    }
+    if (spans_clip || Before(elapsed, range.end)) {
+      auto second = sticker;
+      if (has_left) second.id = {AllocateId()};
+      if (!spans_clip) second.params.range = {Difference(std::max(range.start, elapsed, Before), elapsed),
+                                              Difference(range.end, elapsed)};
+      if (has_left) AdvanceOverlay(second, spans_clip ? elapsed : Difference(elapsed, range.start));
+      right.stickers.Add(std::move(second));
+    }
+  });
+
+  const auto install = [](TimelineTrack& dest, auto at_index, TimelineClip first, TimelineClip second) {
+    dest.clips[at_index] = std::move(first);
+    dest.clips.insert(dest.clips.begin() + at_index + 1, std::move(second));
+  };
+  track.clips.reserve(track.clips.size() + 1);
+  auto result = right_id;
+  if (track.kind == TrackKind::Video) {
+    for (auto& audio : draft_.tracks) {
+      if (audio.kind != TrackKind::Audio) continue;
+      const auto linked = std::ranges::find(audio.clips, std::optional{id}, &TimelineClip::audio_of);
+      if (linked == audio.clips.end()) continue;
+      const auto at_index = linked - audio.clips.begin();
+      auto [first, second] = DivideClip(*linked, at);
+      second.id = {AllocateId()};
+      second.audio_of = right_id;
+      if (owner) result = second.id;
+      audio.clips.reserve(audio.clips.size() + 1);
+      install(audio, at_index, std::move(first), std::move(second));
+      break;
+    }
+  }
+  install(track, index, std::move(left), std::move(right));
+  for (auto& transition : draft_.transitions) {
+    if (transition.from == id) transition.from = right_id;
+  }
+  return EditTarget::ForClip(result);
 }
 
 void ProjectEdit::SetLayout(ClipId clip, Rect destination) { Clip(clip).destination = destination; }

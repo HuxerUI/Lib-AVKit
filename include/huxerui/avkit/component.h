@@ -119,6 +119,8 @@ struct AnimatedMask {
   AnimationPlayback playback{AnimationPlayback::HoldLast};
   /// Inverts coverage inside the valid mask region.
   bool inverted{};
+  /// Elapsed animation time at the start of the clip.
+  media::MediaTimestamp animation_offset{};
 
   bool operator==(const AnimatedMask&) const = default;
 };
@@ -227,6 +229,8 @@ struct SourceTiming {
   TimeRange trim;
   /// Traverses the trim from its exclusive end toward its start as project time advances.
   bool reverse{};
+  /// Original source window retained after splitting for continuous analysis.
+  std::optional<TimeRange> sampling_range;
 
   bool operator==(const SourceTiming&) const = default;
 };
@@ -239,12 +243,22 @@ struct ClipFit {
   bool match_source_aspect{};
 };
 
-/// @brief Explicit crop and horizontal mirroring in oriented source coordinates.
+/// @brief Selects a rectangular aperture in the oriented source after an optional rotation.
 struct SourceCrop {
-  /// Crop in normalized oriented source coordinates, before mirroring.
+  /// Aperture normalized to the bounding rectangle of the rotated source, before mirroring.
   Rect area{0, 0, 1, 1};
   /// Reflects sampling horizontally within the crop.
   bool mirrored{};
+  /// Clockwise rotation around the display center, in degrees, after applying source orientation.
+  float rotation_degrees{};
+
+  /// @brief Computes the bounding extent of the rotated source in display units.
+  /// @param source Positive media display size after applying source orientation and pixel aspect ratio.
+  Size RotatedSize(Size source) const;
+
+  /// @brief Maps the unit crop aperture to oriented source UVs in [0, 1] for a covered aperture.
+  /// @param source Positive media display size, using the same coordinate basis as RotatedSize.
+  Affine2D DrawToSource(Size source) const;
 
   bool operator==(const SourceCrop&) const = default;
 };
@@ -268,6 +282,8 @@ struct PagOverlay {
   PagReplacements replacements;
   /// How local sample time behaves past the composition's duration.
   AnimationPlayback playback{AnimationPlayback::Loop};
+  /// Elapsed animation time at the start of this instance.
+  media::MediaTimestamp animation_offset{};
 
   bool operator==(const PagOverlay&) const = default;
 };
@@ -309,6 +325,8 @@ struct AudioTrack {
   std::uint32_t track;
   /// Signed offset from SourceTiming::trim to the audio trim. Zero for independent audio clips.
   media::MediaTimestamp source_offset{};
+  /// Original audio trim retained after splitting for continuous PCM resampling.
+  std::optional<TimeRange> sampling_range;
 
   bool operator==(const AudioTrack&) const = default;
 };
@@ -332,6 +350,10 @@ struct AudioMix {
   bool muted{};
   /// Durations of the linear fades at the clip start and end.
   media::MediaTimestamp fade_in, fade_out;
+  /// Portion of the fade-in clock before the visible clip.
+  media::MediaTimestamp fade_in_elapsed{};
+  /// Portion of the fade-out clock after the visible clip.
+  media::MediaTimestamp fade_out_remaining{};
 
   bool operator==(const AudioMix&) const = default;
 };

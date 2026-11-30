@@ -117,7 +117,7 @@ void CoverageSystem::update(entityx::EntityManager& entities, entityx::EventMana
   for (auto entity : entities.entities_with_components<BackgroundReplacement, AnimatedMask, ClipSourceMapping,
                                                        ClipLocalTime>()) {
     const auto& mask = *entity.component<const AnimatedMask>();
-    const auto elapsed = entity.component<const ClipLocalTime>()->elapsed;
+    const auto elapsed = Add(entity.component<const ClipLocalTime>()->elapsed, mask.animation_offset);
     const auto& sequence = catalog.Get<MaskSequenceData>(mask.resource);
     const auto index = ClipMaskFrameIndex(elapsed, sequence.frame_interval, static_cast<std::uint32_t>(sequence.frames.size()),
                                          mask.playback);

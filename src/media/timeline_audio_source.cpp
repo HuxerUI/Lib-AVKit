@@ -36,11 +36,11 @@ struct TimelineAudioSource::Impl {
   std::map<entityx::Entity, AudioPlayback> clips;
 
   void ReadPcm(const MovieAsset& movie, AudioCursor& cursor, std::int64_t source, std::int64_t count,
-               std::stop_token stop, const auto& consume) {
+               CodecPolicy selection, std::stop_token stop, const auto& consume) {
     const auto stride = movie.pcm.ChannelCount() * sizeof(std::int16_t);
     if (!cursor.reader)
       cursor.reader = std::make_unique<MovieReader>(movie, TrackKind::Audio,
-          MediaTimestamp{source, movie.pcm.sample_rate}, policy, report);
+          MediaTimestamp{source, movie.pcm.sample_rate}, selection, report);
     for (auto remaining = count; remaining > 0;) {
       if (!cursor.frame || source - cursor.frame->pts.ticks >= cursor.frame->sample_count)
         cursor.frame = cursor.reader->ReadAudio(stop);
@@ -59,7 +59,13 @@ struct TimelineAudioSource::Impl {
   void ReadReverse(const MovieAsset& movie, AudioPlayback& playback, std::int64_t trim, std::int64_t length,
                    std::int64_t offset, std::int64_t count, std::stop_token stop, const ConsumePcm& consume) {
     const auto channels = movie.pcm.ChannelCount();
-    const std::int64_t window = movie.pcm.sample_rate / 4;
+    // A second of PCM keeps decoder startup away from most preview refills.
+    const std::int64_t window = movie.pcm.sample_rate;
+    auto selection = policy;
+#if defined(__ANDROID__)
+    // Reverse AAC repeatedly opens short source windows. Decode them in process to avoid MediaCodec startup latency.
+    if (movie.audio.descriptions.front().codec == CodecId::Aac) selection = CodecPolicy::SoftwareOnly;
+#endif
     auto source = trim + length - offset - 1;
     for (auto remaining = count; remaining > 0;) {
       // Anchor decode windows to the trim so a seek uses the same compressed-audio preroll as playback.
@@ -69,7 +75,7 @@ struct TimelineAudioSource::Impl {
         std::vector<std::int16_t> pcm(std::size_t(window_length) * channels);
         AudioCursor cursor;
         auto* destination = pcm.data();
-        ReadPcm(movie, cursor, begin, window_length, stop, [&](auto bytes) {
+        ReadPcm(movie, cursor, begin, window_length, selection, stop, [&](auto bytes) {
           std::memcpy(destination, bytes.data(), bytes.size());
           destination += bytes.size() / sizeof(std::int16_t);
         });
@@ -129,7 +135,7 @@ struct TimelineAudioSource::Impl {
       } else {
         const auto at = trim + next;
         if (playback.cursor.reader && playback.cursor.next != at) playback.cursor = {};
-        ReadPcm(movie, playback.cursor, at, last - next + 1, stop, [&](auto bytes) { append(bytes, false); });
+        ReadPcm(movie, playback.cursor, at, last - next + 1, policy, stop, [&](auto bytes) { append(bytes, false); });
       }
     }
 
@@ -172,7 +178,7 @@ void TimelineAudioSource::Read(entityx::Entity clip, const AudioTrack& track, co
   } else {
     const auto source = trim + offset;
     if (playback.cursor.reader && playback.cursor.next != source) playback.cursor = {};
-    impl_->ReadPcm(movie, playback.cursor, source, count, stop, [&](auto bytes) { consume(bytes, false); });
+    impl_->ReadPcm(movie, playback.cursor, source, count, impl_->policy, stop, [&](auto bytes) { consume(bytes, false); });
   }
   if (offset + count == output_length) impl_->clips.erase(entry);
   else playback.used = true;

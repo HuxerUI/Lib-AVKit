@@ -244,6 +244,9 @@ struct TimelineClip {
   float rotation_degrees{}; ///< Clockwise about the center of the destination in canvas pixels.
   std::optional<VoiceEffect> voice_effect; ///< Belongs to this clip's own or linked original audio.
 
+  /// Original source trim retained for sampling after a split. The clip still occupies its own placement interval.
+  std::optional<TimeRange> sampling_range;
+
   bool operator==(const TimelineClip&) const = default;
 };
 
@@ -276,6 +279,18 @@ struct ProjectSnapshot {
   /// @brief Returns the full project interval, including overlays beyond the last clip.
   /// @return [0, end), where end is the latest clip or overlay end. An empty project has zero duration.
   TimeRange Range() const;
+
+  /// @brief Reports whether the target covers an interior split point outside any clip overlap.
+  /// @param target Canvas overlay, visual clip, or audio clip to split.
+  /// @param at Requested cut on the project clock.
+  bool CanSplit(EditTarget target, media::MediaTimestamp at) const;
+
+  /// @brief Isolates one visual clip and its linked sound for a source preview on the existing canvas.
+  /// The copy uses the clip's trim and direction, starts at zero and displays the complete source picture.
+  /// @param id Stable ID of the visual clip in this snapshot.
+  /// @return Independent preview snapshot retaining the original media catalog and clip ID.
+  /// @throws std::invalid_argument If the requested ID does not identify a visual clip.
+  std::shared_ptr<const ProjectSnapshot> ClipPreview(ClipId id) const;
 
   /// @brief Returns keys of media whose source files are unavailable.
   std::vector<ResourceRef> MissingAssets() const;
@@ -353,6 +368,14 @@ public:
   /// @param placement New trim and project placement.
   void RippleTrim(ClipId clip, ClipTiming placement);
 
+  /// @brief Divides the target at a project timestamp and keeps the left instance ID.
+  /// Linked picture and sound are divided together. Overlay order and continued effect timing are preserved.
+  /// @param target Canvas overlay or timeline clip. Linked audio uses its picture's selection and overlap.
+  /// @param at Interior boundary on the project clock, outside any overlapping transition clips.
+  /// @return Target of the new right segment, of the same type as the requested target.
+  /// @throws std::invalid_argument If CanSplit rejects the target or timestamp.
+  EditTarget Split(EditTarget target, media::MediaTimestamp at);
+
   /// @brief Sets normalized canvas bounds for a clip.
   /// @param clip Video clip to position.
   /// @param destination Normalized canvas rectangle with positive extent. The canvas clips overflow.
@@ -384,7 +407,7 @@ public:
 
   /// @brief Sets the mix parameters for an audio clip.
   /// @param audio ID of the audio clip, including a clip that stores linked original sound.
-  /// @param mix Gain, mute state, and fades. Each fade must fit within the clip duration.
+  /// @param mix Gain, mute state, and fades. Preserve the fade offsets to retain the envelope after splitting.
   void SetAudioMix(ClipId audio, AudioMix mix);
 
   /// @brief Sets the voice effect on an independent audio clip or the owner of linked audio.
@@ -424,9 +447,9 @@ public:
   /// @param background Replacement color and mask source. Pass empty to clear the effect.
   void SetBackground(ClipId clip, std::optional<BackgroundReplacementSpec> background);
 
-  /// @brief Sets an explicit oriented source crop and horizontal mirroring for a video clip.
-  /// @param clip Video clip whose source geometry changes.
-  /// @param crop Normalized crop and mirror state before placement. Pass empty to clear the explicit crop.
+  /// @brief Sets the source aperture, rotation, and mirroring before fitting a visual clip to its layer.
+  /// @param clip Video or still-image clip whose source geometry changes.
+  /// @param crop Crop in oriented source coordinates. Pass empty to reset source geometry.
   void SetSourceCrop(ClipId clip, std::optional<SourceCrop> crop);
 
   /// @brief Changes the resource of a packaged mask while preserving its channel, playback, and inversion.

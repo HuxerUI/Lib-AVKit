@@ -147,10 +147,11 @@ struct TimelinePreviewSession::Impl {
     InvalidatePresentation();
   }
 
-  void ApplyProject(std::shared_ptr<const ProjectSnapshot> project) {
+  void ApplyProject(std::shared_ptr<const ProjectSnapshot> project, std::optional<MediaTimestamp> at) {
     std::scoped_lock lock(mutex);
-    if (closed || requested.project == project) return;
+    if (closed || (requested.project == project && !at)) return;
     requested.project = std::move(project);
+    if (at) requested.at = *at;
     requested.transform.reset();
     Schedule();
   }
@@ -401,15 +402,15 @@ TimelinePreviewSession::TimelinePreviewSession(std::shared_ptr<const ProjectSnap
   const auto start = options.start;
   if (!start.timescale) throw std::invalid_argument("Invalid initial preview time");
   impl_ = std::make_unique<Impl>(texture_size, std::move(present), std::move(options));
-  impl_->Seek(start);
-  impl_->ApplyProject(std::move(project));
+  impl_->ApplyProject(std::move(project), start);
 }
 
 TimelinePreviewSession::~TimelinePreviewSession() = default;
 
-void TimelinePreviewSession::ApplyProject(std::shared_ptr<const ProjectSnapshot> project) {
+void TimelinePreviewSession::ApplyProject(std::shared_ptr<const ProjectSnapshot> project, std::optional<MediaTimestamp> at) {
   if (!project) throw std::invalid_argument("Preview needs a project");
-  impl_->ApplyProject(std::move(project));
+  if (at && !at->timescale) throw std::invalid_argument("Invalid initial preview time");
+  impl_->ApplyProject(std::move(project), at);
 }
 
 void TimelinePreviewSession::Seek(MediaTimestamp at) {

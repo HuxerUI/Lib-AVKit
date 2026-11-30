@@ -16,14 +16,14 @@ using media::AudioFormat;
 
 struct ClipEnvelope {
   std::int64_t begin, end;
-  std::int64_t fade_in, fade_out;
+  std::int64_t fade_in, fade_out, voice_begin;
   float gain;
   bool robot;
 
   double Volume(std::int64_t frame, std::uint32_t rate) const {
     const auto in = fade_in ? std::min(1.0, double(frame - begin) / fade_in) : 1.0;
     const auto out = fade_out ? std::min(1.0, double(end - frame - 1) / fade_out) : 1.0;
-    const auto effect = robot ? RobotVoiceGain(frame - begin, rate) : 1.0;
+    const auto effect = robot ? RobotVoiceGain(frame - voice_begin, rate) : 1.0;
     return gain * std::min(in, out) * effect;
   }
 };
@@ -83,17 +83,26 @@ void AudioSystem::update(entityx::EntityManager& entities, entityx::EventManager
       const auto from = std::max(start, begin), to = std::min(end, finish);
       if (from >= to || mix.muted || !mix.gain) return;
       const auto& movie = sources->movie(media.resource);
-      const auto source = Add(timing.trim.start, track.source_offset);
-      const auto source_end = Add(timing.trim.end, track.source_offset);
-      ValidateMediaTrack(track.track, {source, source_end}, movie, media::TrackKind::Audio);
-      const auto trim = AtScale(source, movie.pcm.sample_rate).ticks;
-      const auto length = AtScale(source_end, movie.pcm.sample_rate).ticks - trim;
+      const TimeRange source{Add(timing.trim.start, track.source_offset), Add(timing.trim.end, track.source_offset)};
+      const auto sampling = track.sampling_range.value_or(source);
+      ValidateMediaTrack(track.track, sampling, movie, media::TrackKind::Audio);
+      const auto trim = AtScale(sampling.start, movie.pcm.sample_rate).ticks;
+      const auto length = AtScale(sampling.end, movie.pcm.sample_rate).ticks - trim;
       if (length <= 0) return;
-      const ClipEnvelope envelope{begin, finish, AtScale(mix.fade_in, format.sample_rate).ticks,
-                                  AtScale(mix.fade_out, format.sample_rate).ticks, mix.gain, Robot(clip)};
+
+      // Keep resampling and voice phase on the original clock when a cut changes the visible bounds.
+      const auto skipped = timing.reverse ? Difference(sampling.end, source.end) : Difference(source.start, sampling.start);
+      const auto sample_start = Difference(range.start, skipped);
+      const auto sample_end = Add(sample_start, Difference(sampling.end, sampling.start));
+      const auto sample_begin = AtScale(sample_start, format.sample_rate).ticks;
+      const auto sample_finish = AtScale(sample_end, format.sample_rate).ticks;
+      const auto fade_begin = AtScale(Difference(range.start, mix.fade_in_elapsed), format.sample_rate).ticks;
+      const auto fade_end = AtScale(Add(range.end, mix.fade_out_remaining), format.sample_rate).ticks;
+      const ClipEnvelope envelope{fade_begin, fade_end, AtScale(mix.fade_in, format.sample_rate).ticks,
+                                  AtScale(mix.fade_out, format.sample_rate).ticks, sample_begin, mix.gain, Robot(clip)};
       auto at = from;
-      sources->audio.Read(clip, track, movie, format, trim, length, finish - begin,
-          timing.reverse, from - begin, to - from, block->stop, [&](auto bytes, bool reverse) {
+      sources->audio.Read(clip, track, movie, format, trim, length, sample_finish - sample_begin,
+          timing.reverse, from - sample_begin, to - from, block->stop, [&](auto bytes, bool reverse) {
         Mix(std::span(sum).subspan(std::size_t(at - start) * channels), bytes, format, at, envelope, reverse);
         at += bytes.size() / (channels * sizeof(std::int16_t));
       });
@@ -105,7 +114,7 @@ void AudioSystem::update(entityx::EntityManager& entities, entityx::EventManager
     const auto& frame = pcm.frame;
     if (frame.pts != block->start || frame.sample_count != block->samples || frame.format != format)
       throw std::invalid_argument("Live PCM must match the current audio block");
-    Mix(sum, frame.planes.front().AsBytes(), format, start, {0, end, 0, 0, 1.0F, Robot(input)}, false);
+    Mix(sum, frame.planes.front().AsBytes(), format, start, {0, end, 0, 0, 0, 1.0F, Robot(input)}, false);
   });
   auto samples = std::make_shared<std::vector<std::int16_t>>(sum.size());
   std::ranges::transform(sum, samples->begin(), [](const auto value) {

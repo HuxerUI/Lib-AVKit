@@ -166,6 +166,19 @@ void ReadResources(std::istream& input, ResourceCatalog& resources) {
   }
 }
 
+bool ReadExtension(std::istream& input) {
+  input >> std::ws;
+  if (input.peek() != '@') return false;
+  input.get();
+  return true;
+}
+
+void PutAnimationOffset(std::ostream& output, media::MediaTimestamp offset) {
+  if (!offset.ticks) return;
+  output << " @ ";
+  Put(output, offset);
+}
+
 void PutBackground(std::ostream& output, const BackgroundReplacementSpec& effect) {
   Put(output, effect.color);
   if (const auto* model = std::get_if<PortraitSegmentation>(&effect.mask)) {
@@ -179,6 +192,7 @@ void PutBackground(std::ostream& output, const BackgroundReplacementSpec& effect
     output << " a ";
     Put(output, animation.resource);
     output << ' ' << (animation.playback == AnimationPlayback::Loop ? 'l' : 'h') << ' ' << animation.inverted;
+    PutAnimationOffset(output, animation.animation_offset);
   }
 }
 
@@ -198,8 +212,10 @@ BackgroundReplacementSpec ReadBackground(std::istream& input) {
       auto resource = ReadResource(input);
       const auto playback = Read<char>(input);
       if (playback != 'h' && playback != 'l') throw std::runtime_error("Invalid animated mask playback mode");
-      effect.mask = AnimatedMask{std::move(resource), playback == 'l' ? AnimationPlayback::Loop : AnimationPlayback::HoldLast,
-                                 Read<bool>(input)};
+      AnimatedMask mask{std::move(resource), playback == 'l' ? AnimationPlayback::Loop : AnimationPlayback::HoldLast,
+                        Read<bool>(input)};
+      if (ReadExtension(input)) mask.animation_offset = ReadTime(input);
+      effect.mask = std::move(mask);
       break;
     }
     default: throw std::runtime_error("Invalid background mask source");
@@ -254,6 +270,7 @@ void PutOverlayContent(std::ostream& output, const PagOverlayInstance& overlay) 
   Put(output, overlay.pag.resource);
   output << ' ' << (overlay.pag.playback == AnimationPlayback::Loop ? 'l' : 'h');
   PutReplacements(output, overlay.pag.replacements);
+  PutAnimationOffset(output, overlay.pag.animation_offset);
 }
 
 template<class Overlay>
@@ -303,8 +320,10 @@ void ReadOverlay(std::istream& input, Overlays& overlays) {
   auto resource = ReadResource(input);
   const auto playback = Read<char>(input);
   if (playback != 'l' && playback != 'h') throw std::runtime_error("Invalid overlay animation playback mode");
-  overlays.Add(PagOverlayInstance{id, std::move(params),
-      {std::move(resource), ReadReplacements(input), playback == 'l' ? AnimationPlayback::Loop : AnimationPlayback::HoldLast}, role});
+  PagOverlay pag{std::move(resource), ReadReplacements(input),
+                 playback == 'l' ? AnimationPlayback::Loop : AnimationPlayback::HoldLast};
+  if (ReadExtension(input)) pag.animation_offset = ReadTime(input);
+  overlays.Add(PagOverlayInstance{id, std::move(params), std::move(pag), role});
 }
 
 void RequireIo(IoResult<void> result) {
@@ -358,6 +377,7 @@ void Project::Save(const File& destination) const {
         output << ' ';
         Put(output, crop->area);
         output << ' ' << crop->mirrored;
+        if (crop->rotation_degrees) output << " @ " << crop->rotation_degrees;
       }
       output << ' ' << clip.audio_of.value_or(ClipId{}).value << ' ' << clip.audio_mix.gain << ' '
              << clip.audio_mix.muted << ' ';
@@ -365,7 +385,18 @@ void Project::Save(const File& destination) const {
       output << ' ';
       Put(output, clip.audio_mix.fade_out);
       output << ' ' << clip.fill << ' ' << clip.rotation_degrees << ' '
-             << (clip.voice_effect ? static_cast<int>(*clip.voice_effect) : 0) << '\n';
+             << (clip.voice_effect ? static_cast<int>(*clip.voice_effect) : 0);
+      if (clip.sampling_range || clip.audio_mix.fade_in_elapsed.ticks || clip.audio_mix.fade_out_remaining.ticks) {
+        output << " @ " << clip.sampling_range.has_value() << ' ';
+        if (clip.sampling_range) {
+          Put(output, *clip.sampling_range);
+          output << ' ';
+        }
+        Put(output, clip.audio_mix.fade_in_elapsed);
+        output << ' ';
+        Put(output, clip.audio_mix.fade_out_remaining);
+      }
+      output << '\n';
       clip.stickers.ForEach([&](const auto& sticker) {
         output << "sticker ";
         PutOverlay(output, sticker);
@@ -453,7 +484,11 @@ Project Project::Open(const File& source, const ResourceInputs& inputs) {
       const auto sticker_count = Read<std::size_t>(input);
       clip.placement.source.reverse = Read<bool>(input);
       if (Read<bool>(input)) clip.background = ReadBackground(input);
-      if (Read<bool>(input)) clip.source_crop = SourceCrop{ReadRect(input), Read<bool>(input)};
+      if (Read<bool>(input)) {
+        SourceCrop crop{ReadRect(input), Read<bool>(input)};
+        if (ReadExtension(input)) crop.rotation_degrees = Read<float>(input);
+        clip.source_crop = crop;
+      }
       const auto owner = Read<std::uint64_t>(input);
       if (owner) clip.audio_of = ClipId{owner};
       clip.audio_mix = {Read<float>(input), Read<bool>(input), ReadTime(input), ReadTime(input)};
@@ -462,6 +497,11 @@ Project Project::Open(const File& source, const ResourceInputs& inputs) {
       const auto voice = Read<int>(input);
       if (voice == static_cast<int>(VoiceEffect::Robot)) clip.voice_effect = VoiceEffect::Robot;
       else if (voice != 0) throw std::runtime_error("Invalid voice effect");
+      if (ReadExtension(input)) {
+        if (Read<bool>(input)) clip.sampling_range = ReadRange(input);
+        clip.audio_mix.fade_in_elapsed = ReadTime(input);
+        clip.audio_mix.fade_out_remaining = ReadTime(input);
+      }
       for (auto stickers = sticker_count; stickers; --stickers) {
         Tag(input, "sticker");
         ReadOverlay(input, clip.stickers);

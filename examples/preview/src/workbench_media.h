@@ -52,11 +52,29 @@ struct EditorTransport {
   huxerui::State<bool> scrubbing;
 };
 
+struct CropPage {
+  huxerui::avkit::ClipId clip;
+  std::shared_ptr<const huxerui::avkit::ProjectSnapshot> preview;
+  huxerui::Size source_size;
+  std::optional<huxerui::avkit::SourceCrop> initial;
+  bool still_image{};
+
+  bool operator==(const CropPage&) const = default;
+};
+
 struct EditorMonitorViews {
   std::function<huxerui::View(const WorkbenchFrame&, bool current)> preview_controls;
   huxerui::View media;
   huxerui::View inspector;
+  std::optional<CropPage> crop;
+  std::function<void(std::optional<huxerui::avkit::SourceCrop>)> commit_crop;
+  std::function<void()> cancel_crop;
 };
+
+[[huxerui::composable]] huxerui::View WorkbenchCropEditor(const CropPage& page, EditorTransport transport,
+    std::optional<huxerui::avkit::PreviewFrame> frame, const huxerui::avkit::TimelinePreviewStatus& status,
+    bool wide, std::function<void()> toggle_play, std::function<void()> pause,
+    std::function<void(std::optional<huxerui::avkit::SourceCrop>)> commit, std::function<void()> cancel);
 
 std::shared_ptr<const StripResult> UseEditorStrip(
     std::shared_ptr<const huxerui::avkit::ProjectSnapshot> project, StripViewport visible);

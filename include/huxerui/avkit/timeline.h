@@ -230,7 +230,8 @@ public:
 
   /// @brief Installs a project revision and refreshes its current position and play state.
   /// @param project Immutable revision to display. The current position is clamped to its range.
-  void ApplyProject(std::shared_ptr<const ProjectSnapshot> project);
+  /// @param at Optional position on the incoming project's clock. Empty retains the current position.
+  void ApplyProject(std::shared_ptr<const ProjectSnapshot> project, std::optional<media::MediaTimestamp> at = {});
 
   /// @brief Moves the playhead while preserving the requested play state.
   /// Clears the temporary transform from the previous position.

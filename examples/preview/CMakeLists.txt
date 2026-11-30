@@ -56,6 +56,11 @@ huxerui_use_library(example_av_kit
         PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.."
 )
 
+huxerui_use_library(example_av_kit
+        TARGET HuxerUI::Haptics
+        PATH "${CMAKE_CURRENT_SOURCE_DIR}/../../../Lib-Haptics"
+)
+
 if (HUXERUI_LIBRARY_GRAPH_ONLY)
     return()
 endif ()
@@ -82,6 +87,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR ANDROID)
     target_sources(example_av_kit PRIVATE
             src/timeline_resources.cpp
             src/timeline_strip.cpp
+            src/workbench_crop.cpp
             src/workbench_monitor.cpp
             src/workbench_overlay.cpp
     )

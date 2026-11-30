@@ -7,6 +7,7 @@ namespace avkit_preview {
 
 struct StripViewport {
   huxerui::avkit::TimeRange range;
+  /// A zero waveform interval requests thumbnails only.
   huxerui::media::MediaTimestamp thumbnail_step, bucket_step;
 
   bool operator==(const StripViewport&) const = default;

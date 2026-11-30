@@ -4,6 +4,7 @@
 
 #include <huxerui/avkit/resources.h>
 #include <huxerui/data.h>
+#include <huxerui/haptics.h>
 
 #include <algorithm>
 #include <array>
@@ -516,9 +517,14 @@ private:
       next.bounds = FrameFromArtwork(placed, next.artwork);
     }
     if (current_ == next) return;
+    const bool new_axis_snap = (next.guides.x && next.guides.x != current_->guides.x) ||
+                               (next.guides.y && next.guides.y != current_->guides.y);
+    const bool new_angle_snap = next.guides.angle_snapped &&
+        (!current_->guides.angle_snapped || std::remainder(next.degrees - current_->degrees, 360.0F) != 0.0F);
     current_ = next;
     changed_ = true;
     update_(*initial_, next, TrimPhase::Move);
+    if (new_axis_snap || new_angle_snap) haptics::Play(haptics::Feedback::Snap);
   }
 
   void Clear() {
@@ -1288,6 +1294,8 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   const auto fade_out_draft = UseState(0.0F);
   const auto robot_draft = UseState(false);
   const auto transport = EditorTransport{UseState(0.0), UseState(std::optional<double>{}), UseState(false)};
+  const auto crop_transport = EditorTransport{UseState(0.0), UseState(std::optional<double>{}), UseState(false)};
+  const auto crop_page = UseState(std::optional<CropPage>{});
   const auto timeline_left = UseState(0.0);
   const auto timeline_zoom = UseState(0.0);
   const auto track_scroll = UseState(0.0F);
@@ -1643,8 +1651,18 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     const auto apply = [=](bool detach) {
       edit([&](Project& value) {
         value.Edit([&](ProjectEdit& draft) {
-          draft.SetAudioMix(clip.id, {gain_draft.Get(), mute_draft.Get(),
-              {std::llround(fade_in_draft.Get() * 1000), 1000}, {std::llround(fade_out_draft.Get() * 1000), 1000}});
+          auto mix = clip.audio_mix;
+          mix.gain = gain_draft.Get();
+          mix.muted = mute_draft.Get();
+          if (fade_in_draft.Get() != static_cast<float>(Seconds(mix.fade_in))) {
+            mix.fade_in = {std::llround(fade_in_draft.Get() * 1000), 1000};
+            mix.fade_in_elapsed = {};
+          }
+          if (fade_out_draft.Get() != static_cast<float>(Seconds(mix.fade_out))) {
+            mix.fade_out = {std::llround(fade_out_draft.Get() * 1000), 1000};
+            mix.fade_out_remaining = {};
+          }
+          draft.SetAudioMix(clip.id, mix);
           draft.SetVoiceEffect(clip.id, robot_draft.Get() ? std::optional{VoiceEffect::Robot} : std::nullopt);
           if (detach) draft.BindAudio(clip.id, std::nullopt);
         });
@@ -2257,9 +2275,10 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       break;
   }
   const bool dock_open = bool(dock);
-  const auto up = [current, dock_open, back, allowed, close_panel, select_target, enter] {
+  const auto up = [current, dock_open, back, allowed, close_panel, select_target, enter, crop_page] {
     if (!allowed) return;
-    if (dock_open) close_panel();
+    if (crop_page.Get()) crop_page = std::nullopt;
+    else if (dock_open) close_panel();
     else if (current == EditorTools::Main) back();
     else if (current == EditorTools::Clip || current == EditorTools::Overlay) select_target({});
     else enter(EditorTools::Main);
@@ -2301,14 +2320,74 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     monitor_views.inspector = (dock_open ? std::move(dock) : View(ScrollView(std::move(inspector))))
         .With(Frame{.width = 288.0F}, Background(theme.colors.surface_container_low));
   }
-  auto monitor = EditorMonitor(context, project, transport, wide, back, project_menu, std::move(monitor_views), presented, preview_drag);
+  const auto split_target = selection ? std::optional{EditTarget::ForClip(selection->id)}
+      : overlay_selection ? std::optional{EditTarget::ForOverlay(*overlay_id)} : std::nullopt;
+  const media::MediaTimestamp split_at{std::llround(position * 24), 24};
+  const bool can_split = project && split_target && project->CanSplit(*split_target, split_at);
+  const auto split = [=] {
+    if (!can_split) return;
+    std::optional<EditTarget> right;
+    edit([&](Project& value) {
+      std::optional<EditTarget> result;
+      value.Edit([&](ProjectEdit& draft) { result = draft.Split(*split_target, split_at); });
+      right = result;
+      return true;
+    });
+    if (right) {
+      select_target(right);
+      move_to(Seconds(split_at));
+    }
+  };
+  const auto crop_size = project && selection && selected_kind == media::TrackKind::Video
+      ? WorkbenchVideoSize(*project, *selection) : std::nullopt;
+  const auto open_crop = [=] {
+    if (!crop_size || !selection || !project || context.busy.Get()) return;
+    try {
+      context.message = std::string{};
+      const auto preview = project->ClipPreview(selection->id);
+      const auto start = Seconds(selection->placement.timeline.start);
+      const auto end = Seconds(selection->placement.timeline.end);
+      crop_transport.position = position >= start && position < end ? position - start : 0.0;
+      crop_transport.seek = std::nullopt;
+      crop_transport.scrubbing = false;
+      const auto asset = project->FindAsset(selection->placement.source.asset);
+      close_panel();
+      crop_page = CropPage{selection->id, preview, {float(crop_size->width), float(crop_size->height)},
+                           selection->source_crop, asset && asset->still_image};
+    } catch (const std::exception& error) {
+      context.message = std::string(error.what());
+    }
+  };
+  monitor_views.crop = crop_page.Get();
+  const bool cropping = monitor_views.crop.has_value();
+  if (const auto& page = monitor_views.crop) {
+    monitor_views.commit_crop = [edit, crop_page, clip = page->clip, initial = page->initial](auto crop) {
+      if (crop.value_or(SourceCrop{}) == initial.value_or(SourceCrop{})) {
+        crop_page = std::nullopt;
+        return;
+      }
+      edit([&](Project& value) {
+        value.Edit([&](ProjectEdit& draft) { draft.SetSourceCrop(clip, crop); });
+        crop_page = std::nullopt;
+        return true;
+      });
+    };
+    monitor_views.cancel_crop = [crop_page] { crop_page = std::nullopt; };
+  }
+  auto monitor = EditorMonitor(context, project, cropping ? crop_transport : transport, wide, back, project_menu,
+                               std::move(monitor_views), presented, preview_drag);
   if (wide) {
+    if (cropping) return Column{std::move(monitor).With(Grow())}
+        .With(Background(theme.colors.surface), CrossAlign(CrossAxisAlignment::Stretch))
+        .On<ViewEvents::BackRequested>(up);
     auto controls = current == EditorTools::Canvas ? View(Row{
       WorkbenchBack("返回上一级", theme, up, allowed), canvas_options().With(Grow()),
     }.With(Frame{.width = 344.0F}, CrossAlign(CrossAxisAlignment::Center))) : View(Row{
       tools("添加文字", add_text, has_media),
       tools("导入 SRT", import_captions, has_media && context.picker->CanOpenFiles()),
       tools("贴纸", sticker_catalog, has_media),
+      split_target ? tools("分割", split, can_split) : View{},
+      crop_size ? tools("裁剪", open_crop, true) : View{},
       tools("画布", canvas_menu, has_media),
     }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Center)));
     return Column {
@@ -2335,6 +2414,8 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       actions.push_back(utility(app::images::icons_canvas, "画布", canvas_menu, has_media));
       break;
     case EditorTools::Clip:
+      actions.push_back(utility(app::images::icons_split, "分割", split, can_split));
+      if (crop_size) actions.push_back(utility(app::images::icons_crop, "裁剪", open_crop, true));
       actions.push_back(utility(app::images::icons_reverse, selection->placement.source.reverse ? "正放" : "倒放", reverse, true));
       if (selected_kind == media::TrackKind::Video)
         actions.push_back(utility(app::images::icons_layout, inset ? "位置" : "画面", layout, can_layout));
@@ -2360,6 +2441,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       actions.push_back(utility(app::images::icons_add, "添加画中画", add_inset, has_media && can_pick));
       break;
     case EditorTools::Overlay:
+      actions.push_back(utility(app::images::icons_split, "分割", split, can_split));
       actions.push_back(utility(app::images::icons_duplicate, "复制", [canvas_action] {
         canvas_action(CanvasCorner::Duplicate);
       }, overlay_selection.has_value()));
@@ -2387,9 +2469,10 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   return View(Stack{
     Column{
       std::move(monitor).With(Grow()),
-      std::move(bottom).With(Frame{.height = pinned_height + auxiliary_visible + toolbar_height}, ClipChildren{}),
+      cropping ? View{} : std::move(bottom).With(
+          Frame{.height = pinned_height + auxiliary_visible + toolbar_height}, ClipChildren{}),
     }.With(Background(theme.colors.surface), CrossAlign(CrossAxisAlignment::Stretch)),
-    dock_open ? View(Stack{
+    dock_open && !cropping ? View(Stack{
       std::move(dock).With(Frame{.min_height = toolbar_height}, AvoidKeyboard{}),
     }.With(Align(HorizontalAlignment::Stretch, VerticalAlignment::End))) : View{},
   }.With(Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch))).On<ViewEvents::BackRequested>(up);

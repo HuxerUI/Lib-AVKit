@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "ecs/scene_events.h"
+#include "media/timeline_internal.h"
 #include "media/video_texture.h"
 #include "support/cancellation.h"
 #include "support/geometry.h"
@@ -27,37 +28,64 @@ bool Contains(TimeRange range, MediaTimestamp time) {
   return !Before(time, range.start) && Before(time, range.end);
 }
 
+constexpr std::size_t kVideoCacheByteLimit = 64 * 1024 * 1024;
+
+MediaTimestamp PreviewGridAtOrAfter(MediaTimestamp time) {
+  const auto floor = FloorOnGrid(time, kTimelinePreviewRate);
+  return Before(floor, time) ? Add(floor, {1, kTimelinePreviewRate}) : floor;
+}
+
+#if defined(__ANDROID__)
+std::optional<VideoFrame> CopyOpaquePicture(const VideoFrame& picture) {
+  auto coded = picture;
+  const auto width = coded.format.width, height = coded.format.height;
+  coded.format.visible = {0, 0, width, height};
+  coded.format.rotation = VideoRotation::None;
+  coded.format.aspect_width = coded.format.aspect_height = 1;
+  // Lib-Media publishes an independent GLES image, releasing the decoder's image slot.
+  auto texture = MakeExternalTexture(coded, {width, height});
+  if (!texture.Succeeded()) return std::nullopt;
+  auto frame = MakeVideoFrame(std::move(texture).Value(), picture.format, picture.pts, picture.duration);
+  if (!frame.Succeeded()) return std::nullopt;
+  return std::move(frame).Value();
+}
+#endif
+
 struct VideoFrameCache {
   struct Entry {
     VideoFrame picture;
     std::size_t bytes;
   };
 
-  bool Append(VideoFrame picture) {
-    constexpr std::size_t kCpuByteLimit = 64 * 1024 * 1024;
+  bool Append(VideoFrame picture, std::size_t snapshot_bytes = 0) {
     constexpr std::size_t kCpuFrameLimit = 64, kPlatformFrameLimit = 8;
+    // Opaque Android pictures hold an acquired image from a four-slot reader.
+    // Keep one slot available for the decoder before evicting the oldest picture.
+    constexpr std::size_t kOpaqueFrameLimit = 3;
     const auto storage = picture.Storage();
     const bool cpu = storage == VideoStorage::Cpu;
-    const auto limit = cpu ? kCpuFrameLimit : kPlatformFrameLimit;
-    std::size_t bytes = 0;
+    const auto platform_limit = picture.format.pixel_format == VideoPixelFormat::Opaque
+        ? kOpaqueFrameLimit : kPlatformFrameLimit;
+    const auto limit = cpu || snapshot_bytes ? kCpuFrameLimit : platform_limit;
+    std::size_t bytes = snapshot_bytes;
     for (const auto& plane : picture.planes) {
       const auto size = plane.data.AsBytes().size();
-      if (size > kCpuByteLimit - bytes) {
-        bytes = kCpuByteLimit + 1;
+      if (size > kVideoCacheByteLimit - bytes) {
+        bytes = kVideoCacheByteLimit + 1;
         break;
       }
       bytes += size;
     }
     const auto previous_size = entries.size();
     while (!entries.empty() && (entries.back().picture.Storage() != storage || entries.size() >= limit ||
-                                retained_bytes > kCpuByteLimit || bytes > kCpuByteLimit - retained_bytes)) {
+                                retained_bytes > kVideoCacheByteLimit || bytes > kVideoCacheByteLimit - retained_bytes)) {
       retained_bytes -= entries.front().bytes;
       entries.pop_front();
     }
     const bool evicted = previous_size != entries.size();
     // Own cached CPU planes so reverse playback cannot exhaust a decoder's output pool.
     // A picture larger than the byte budget is kept alone without copying it.
-    if (cpu && bytes <= kCpuByteLimit) {
+    if (cpu && bytes <= kVideoCacheByteLimit) {
       for (auto& plane : picture.planes) {
         const auto data = plane.data.AsBytes();
         const auto owned = std::make_shared<Bytes>(data.begin(), data.end());
@@ -85,11 +113,6 @@ struct VideoCursor {
       return Before(picture.pts, source) && !Before(Add(picture.pts, *picture.duration), source);
     });
     return entry == reverse.entries.end() ? nullptr : &entry->picture;
-  }
-
-  bool HasReverseCpuFrame(MediaTimestamp source) {
-    const auto* frame = CachedReverse(source);
-    return frame && frame->Storage() == VideoStorage::Cpu;
   }
 
   VideoFrame* CachedForward(MediaTimestamp source) {
@@ -129,7 +152,9 @@ struct VideoPrerollJob {
   const MovieAsset* movie;
   MediaTimestamp trim;
   MediaTimestamp source;
-  MediaTimestamp entry;
+  MediaTimestamp deadline;
+  /// Project time corresponding to source time zero for a reverse preview window.
+  std::optional<MediaTimestamp> preview_origin;
   CodecPolicy policy;
   bool reverse;
   std::stop_token caller;
@@ -156,6 +181,7 @@ struct VideoPlayback {
 
 struct VideoPrerollSlot {
   VideoPlayback* clip{};
+  bool continuation{};
 #if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
   std::shared_ptr<VideoPrerollJob> job;
 #endif
@@ -213,7 +239,8 @@ struct TimelineVideoSource::Impl {
 
   void PrepareFrame(MediaTimestamp at, entityx::EventManager& events) {
     for (auto& slot : prerolls) {
-      if (slot.clip && !Before(at, PictureStart(*slot.clip))) CancelPreroll(slot);
+      if (slot.clip && (slot.continuation ? !NeedsPicture(*slot.clip, at) : !Before(at, PictureStart(*slot.clip))))
+        CancelPreroll(slot);
     }
     for (auto& [entity, clip] : pictures) {
       clip.ClearFrame();
@@ -289,16 +316,42 @@ struct TimelineVideoSource::Impl {
   }
 
   VideoCursor ReadReverseWindow(const MovieAsset& movie, MediaTimestamp trim, MediaTimestamp source,
-                                CodecPolicy video_policy, const OnCodecFallback& on_fallback, std::stop_token stop) {
+                                CodecPolicy video_policy, const OnCodecFallback& on_fallback, std::stop_token stop,
+                                std::optional<MediaTimestamp> preview_origin = {}) {
     VideoCursor cursor;
-    const auto earliest = Difference(source, {1, 4});
+    MediaTimestamp window{1, 4};
+#if defined(__ANDROID__)
+    const auto& description = movie.video.descriptions.front();
+    // Enlarge the window only when enough independent GPU images fit in the cache.
+    const auto coded_bytes = std::uint64_t(*description.coded_width) * *description.coded_height * 4;
+    bool snapshot = video_policy == CodecPolicy::Auto && coded_bytes <= kVideoCacheByteLimit / 8;
+    if (snapshot) window = {preview_origin ? 2 : 1, 1};
+#endif
+    const auto earliest = Difference(source, window);
     auto begin = std::max(trim, earliest, Before);
-    cursor.reader = std::make_unique<MovieReader>(movie, TrackKind::Video, begin, video_policy, on_fallback);
+    // The window retains its frames independently of the decoder that fills it.
+    MovieReader reader(movie, TrackKind::Video, begin, video_policy, on_fallback);
     bool evicted = false;
-    while (auto picture = cursor.reader->ReadVideoInternal(stop, trim)) {
+    while (auto picture = reader.ReadVideoInternal(stop, trim)) {
       if (!Before(picture->pts, source)) break;
       const auto end = Add(picture->pts, *picture->duration);
-      if (cursor.reverse.Append(std::move(*picture))) evicted = true;
+      if (preview_origin) {
+        const auto first_sample = PreviewGridAtOrAfter(Difference(*preview_origin, end));
+        if (!Before(first_sample, Difference(*preview_origin, picture->pts))) continue;
+      }
+      std::size_t snapshot_bytes = 0;
+#if defined(__ANDROID__)
+      if (snapshot && picture->Storage() == VideoStorage::Platform) {
+        const auto bytes = std::uint64_t(picture->format.width) * picture->format.height * 4;
+        if (auto copied = CopyOpaquePicture(*picture)) {
+          picture = std::move(copied);
+          snapshot_bytes = static_cast<std::size_t>(bytes);
+        } else {
+          snapshot = false;
+        }
+      }
+#endif
+      if (cursor.reverse.Append(std::move(*picture), snapshot_bytes)) evicted = true;
       if (!Before(end, source)) break;
     }
     if (!cursor.reverse.entries.empty()) {
@@ -312,6 +365,16 @@ struct TimelineVideoSource::Impl {
   VideoFrame* ReversePicture(VideoPlayback& clip, MediaTimestamp source, std::stop_token stop) {
     auto& cursor = clip.cursor;
     if (!cursor.CoversReverse(source)) {
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+      if (auto slot = FindPreroll(&clip); slot != prerolls.end() && slot->continuation) {
+        auto ready = TakePreroll(*slot);
+        CancelPreroll(*slot);
+        if (ready && ready->CachedReverse(source)) {
+          cursor = std::move(*ready);
+          return cursor.CachedReverse(source);
+        }
+      }
+#endif
       cursor = {};
       cursor = ReadReverseWindow(*clip.source.movie, clip.source.timing.trim.start, source,
                                  clip.software_video ? CodecPolicy::SoftwareOnly : policy, report, stop);
@@ -332,21 +395,28 @@ struct TimelineVideoSource::Impl {
     }
 #endif
     slot.clip = nullptr;
+    slot.continuation = false;
   }
+
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+  std::optional<VideoCursor> TakePreroll(VideoPrerollSlot& slot) {
+    std::optional<VideoPrerollJob::Result> result;
+    {
+      std::lock_guard lock(preroll_mutex);
+      result = std::exchange(slot.job->result, std::nullopt);
+    }
+    if (!result || slot.job->caller.stop_requested()) return std::nullopt;
+    if (result->cursor.reader) result->cursor.reader->SetCodecFallbackHandler(report);
+    if (report) for (const auto& fallback : result->fallbacks) report(fallback);
+    return std::move(result->cursor);
+  }
+#endif
 
   void CollectPreroll() {
 #if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
     for (auto& slot : prerolls) {
-      if (!slot.job) continue;
-      std::optional<VideoPrerollJob::Result> result;
-      {
-        std::lock_guard lock(preroll_mutex);
-        result = std::exchange(slot.job->result, std::nullopt);
-      }
-      if (!result || slot.job->caller.stop_requested()) continue;
-      if (result->cursor.reader) result->cursor.reader->SetCodecFallbackHandler(report);
-      slot.clip->cursor = std::move(result->cursor);
-      if (report) for (const auto& fallback : result->fallbacks) report(fallback);
+      if (!slot.job || slot.continuation) continue;
+      if (auto ready = TakePreroll(slot)) slot.clip->cursor = std::move(*ready);
     }
 #endif
   }
@@ -362,8 +432,8 @@ struct TimelineVideoSource::Impl {
       const auto collect_fallback = [&](const auto& fallback) { result.fallbacks.push_back(fallback); };
       auto& cursor = result.cursor;
       if (job.reverse) {
-        cursor = ReadReverseWindow(*job.movie, job.trim, job.source, job.policy, collect_fallback, token);
-        cursor.reader.reset();
+        cursor = ReadReverseWindow(*job.movie, job.trim, job.source, job.policy, collect_fallback, token,
+                                   job.preview_origin);
         if (!cursor.CachedReverse(job.source)) return;
       } else {
         cursor.reader = std::make_unique<MovieReader>(*job.movie, TrackKind::Video, job.source,
@@ -396,7 +466,8 @@ struct TimelineVideoSource::Impl {
   }
 #endif
 
-  void QueuePreroll(VideoPrerollSlot& slot, std::stop_token stop) {
+  void QueuePreroll(VideoPrerollSlot& slot, MediaTimestamp source, MediaTimestamp deadline, std::stop_token stop,
+                    std::optional<MediaTimestamp> preview_origin = {}) {
 #if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
     if (slot.job && !slot.job->caller.stop_requested()) return;
     auto& clip = *slot.clip;
@@ -406,16 +477,20 @@ struct TimelineVideoSource::Impl {
 #else
     const auto video_policy = clip.software_video ? CodecPolicy::SoftwareOnly : policy;
 #endif
-    if (slot.job) CancelPreroll(slot);
+    if (slot.job) {
+      const bool continuation = slot.continuation;
+      CancelPreroll(slot);
+      slot.continuation = continuation;
+    }
     slot.clip = &clip;
     auto& worker = preroll_workers[&slot - prerolls.data()];
     if (!worker.joinable()) worker = std::jthread([this](auto token) { RunPreroll(token); });
     slot.job = std::make_shared<VideoPrerollJob>(VideoPrerollJob{clip.source.movie, clip.source.timing.trim.start,
-        EntrySource(clip), PictureStart(clip), video_policy, clip.source.timing.reverse, stop});
+        source, deadline, preview_origin, video_policy, clip.source.timing.reverse, stop});
     {
       std::lock_guard lock(preroll_mutex);
-      const auto position = std::ranges::upper_bound(queued_preroll, slot.job->entry, Before,
-          [](const auto& job) { return job->entry; });
+      const auto position = std::ranges::upper_bound(queued_preroll, slot.job->deadline, Before,
+          [](const auto& job) { return job->deadline; });
       queued_preroll.insert(position, slot.job);
     }
     preroll_ready.notify_one();
@@ -425,6 +500,7 @@ struct TimelineVideoSource::Impl {
   bool Preroll(MediaTimestamp start, std::span<const entityx::Entity> entries, std::stop_token stop) {
     for (auto& slot : prerolls) {
       if (!slot.clip || std::ranges::find(entries, slot.clip->source.clip) != entries.end()) continue;
+      if (slot.continuation && NeedsPicture(*slot.clip, start)) continue;
       if (!NeedsPicture(*slot.clip, start)) slot.clip->cursor = {};
       CancelPreroll(slot);
     }
@@ -433,11 +509,39 @@ struct TimelineVideoSource::Impl {
       auto& clip = pictures.at(entity);
       auto slot = FindPreroll(&clip);
       if (slot == prerolls.end()) slot = FindPreroll(nullptr);
+      if (slot == prerolls.end()) {
+        slot = std::ranges::find(prerolls, true, &VideoPrerollSlot::continuation);
+        CancelPreroll(*slot);
+      }
       slot->clip = &clip;
       if (CachedEntry(clip)) continue;
       ready = false;
-      QueuePreroll(*slot, stop);
+      QueuePreroll(*slot, EntrySource(clip), PictureStart(clip), stop);
     }
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+    // A continuation uses a spare worker and keeps its result until that source interval is needed.
+    for (auto& [entity, clip] : pictures) {
+      auto slot = FindPreroll(nullptr);
+      if (slot == prerolls.end()) break;
+      if (!NeedsPicture(clip, start) || FindPreroll(&clip) != prerolls.end() || !clip.cursor.reverse_window) continue;
+      const auto edge = clip.cursor.reverse_window->start;
+      if (!Before(clip.source.timing.trim.start, edge)) continue;
+      const auto source = SourceTime(clip.source.project_range, clip.source.timing, start);
+      auto deadline = Add(start, Difference(source, edge));
+      auto next = edge;
+      std::optional<MediaTimestamp> preview_origin;
+#if defined(__ANDROID__)
+      // Cache only the decoded frames that intersect a preview tick. Seek and export keep exact sampling.
+      deadline = PreviewGridAtOrAfter(deadline);
+      next = SourceTime(clip.source.project_range, clip.source.timing, deadline);
+      if (!Before(clip.source.timing.trim.start, next) || !NeedsPicture(clip, deadline)) continue;
+      preview_origin = Add(start, source);
+#endif
+      slot->clip = &clip;
+      slot->continuation = true;
+      QueuePreroll(*slot, next, deadline, stop, preview_origin);
+    }
+#endif
     return ready;
   }
 
@@ -448,6 +552,7 @@ struct TimelineVideoSource::Impl {
         : MovieReader::RetryDetachedVideoFrame(*clip.source.movie, rejected, error, report, stop);
     clip.software_video = true;
     if (clip.source.timing.reverse) {
+      if (auto slot = FindPreroll(&clip); slot != prerolls.end()) CancelPreroll(*slot);
       cursor.reverse = {};
       cursor.reverse_window = TimeRange{replacement.pts, Add(replacement.pts, *replacement.duration)};
       cursor.reverse.Append(std::move(replacement));
@@ -495,17 +600,17 @@ struct TimelineVideoSource::Impl {
     const auto binding = pictures.find(entity);
     if (binding == pictures.end()) return std::nullopt;
     auto& clip = binding->second;
+    const auto& timing = clip.source.timing;
+    const auto reference = timing.sampling_range.value_or(timing.trim);
     return SourceTracking::Input{
       [this, &clip, stop](const auto& target, const auto& window) { return AnalysisImages(clip, target, window, stop); },
-      [this, &clip, &image, stop]() -> std::optional<VideoFrame> {
-        const auto first = clip.source.timing.trim.start;
+      [this, &clip, &image, first = reference.start, stop]() -> std::optional<VideoFrame> {
         if (Contains({image.pts, Add(image.pts, *image.duration)}, first)) return std::nullopt;
         return Open(*clip.source.movie, first, clip.software_video)->ReadVideo(stop);
       },
-      [this, &clip] {
-        const auto trim = clip.source.timing.trim;
-        auto reader = std::shared_ptr<MovieReader>(Open(*clip.source.movie, trim.start, clip.software_video));
-        return [reader = std::move(reader), end = trim.end](std::stop_token token) mutable -> std::optional<VideoFrame> {
+      [this, &clip, reference] {
+        auto reader = std::shared_ptr<MovieReader>(Open(*clip.source.movie, reference.start, clip.software_video));
+        return [reader = std::move(reader), end = reference.end](std::stop_token token) mutable -> std::optional<VideoFrame> {
           if (!reader) return std::nullopt;
           auto frame = reader->ReadVideo(token);
           if (!frame || !Before(Add(frame->pts, *frame->duration), end)) reader.reset();
@@ -521,11 +626,11 @@ struct TimelineVideoSource::Impl {
     for (auto& [entity, clip] : pictures) {
       clip.ClearFrame();
       if (FindPreroll(&clip) != prerolls.end()) {
-        if (clip.cursor.HasReverseCpuFrame(EntrySource(clip))) clip.cursor.reader.reset();
+        if (!CachedEntry(clip)) clip.cursor = {};
       } else if (seek && NeedsPicture(clip, *seek)) {
         const auto source = SourceTime(clip.source.project_range, clip.source.timing, *seek);
-        const auto reuse = clip.source.timing.reverse ? clip.cursor.HasReverseCpuFrame(source)
-                                                               : clip.cursor.CanSeekForward(source);
+        const auto reuse = clip.source.timing.reverse ? clip.cursor.CachedReverse(source) != nullptr
+                                                     : clip.cursor.CanSeekForward(source);
         if (!reuse) clip.cursor = {};
       } else {
         clip.cursor = {};

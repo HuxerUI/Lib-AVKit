@@ -1,6 +1,7 @@
 #include "pag_system.h"
 
 #include "ecs/scene_evaluation.h"
+#include "support/media_time.h"
 #include "project/resource_internal.h"
 
 #include <algorithm>
@@ -27,7 +28,7 @@ void PagSystem::update(entityx::EntityManager& entities, entityx::EventManager&,
       extent = transform->scale;
     }
     const auto id = layer.component<InstanceId>();
-    layer.assign<PagLayerSample>(id ? std::optional{*id} : std::nullopt, time.elapsed, overlay, extent, std::move(slots));
+    layer.assign<PagLayerSample>(id ? std::optional{*id} : std::nullopt, Add(time.elapsed, overlay.animation_offset), overlay, extent, std::move(slots));
   });
 }
 

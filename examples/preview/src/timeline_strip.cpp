@@ -227,7 +227,7 @@ struct StripWorker::Impl {
         result->error = error.what();
         result->thumbnails.clear();
       }
-      if (!request.stop_requested()) {
+      if (!request.stop_requested() && work->viewport.bucket_step.ticks) {
         try { ReadStrip(waveforms, TrackKind::Audio, *work->project, *result, request); }
         catch (const std::exception& error) {
           if (result->error.empty()) result->error = error.what();
@@ -264,8 +264,9 @@ StripWorker::~StripWorker() = default;
 
 std::uint64_t StripWorker::Schedule(std::shared_ptr<const ProjectSnapshot> project, StripViewport viewport,
                                     Publish publish, Publish progress) {
-  if (!project || !Before(viewport.range.start, viewport.range.end) || !Before({}, viewport.thumbnail_step) || !Before({}, viewport.bucket_step))
-    throw std::invalid_argument("Timeline strip needs a visible interval and positive sampling steps");
+  if (!project || !Before(viewport.range.start, viewport.range.end) || !Before({}, viewport.thumbnail_step) ||
+      !viewport.bucket_step.timescale || viewport.bucket_step.ticks < 0)
+    throw std::invalid_argument("Timeline strip needs a visible interval, a positive thumbnail step, and a nonnegative waveform step");
   std::scoped_lock lock(impl_->mutex);
   impl_->active.request_stop();
   impl_->pending = Impl::Work{++impl_->generation, std::move(project), viewport, std::move(publish), std::move(progress)};

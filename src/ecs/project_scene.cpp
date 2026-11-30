@@ -63,7 +63,7 @@ private:
       layer.assign<StillImageSource>(source.asset);
     } else {
       layer.assign<MediaSource>(source.asset, source.track);
-      layer.assign<SourceTiming>(source.range, source.reverse);
+      layer.assign<SourceTiming>(source.range, source.reverse, clip.sampling_range);
     }
     if (const auto& background = clip.background) {
       layer.assign<BackgroundReplacement>(background->color);
@@ -123,7 +123,7 @@ private:
       entity.assign<SourceTiming>(source.range, source.reverse);
       if (clip.voice_effect) entity.assign<VoiceEffect>(*clip.voice_effect);
     }
-    entity.component<MediaSource>()->audio_track = AudioTrack{source.track, offset};
+    entity.component<MediaSource>()->audio_track = AudioTrack{source.track, offset, clip.sampling_range};
     entity.assign<AudioMix>(clip.audio_mix);
   }
 

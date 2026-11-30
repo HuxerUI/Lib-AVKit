@@ -233,11 +233,11 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
   }, preview_texture_size);
   const auto session = player.Get();
   const auto active = preview_texture_size && *preview_texture_size == session.size ? session.session : nullptr;
-  const auto picture = project;
-  Lifecycle([active, picture] {
+  const auto picture = views.crop ? views.crop->preview : project;
+  Lifecycle([active, picture, timeline] {
     if (!active || !picture) return;
     active->Pause();
-    active->ApplyProject(picture);
+    active->ApplyProject(picture, ProjectTime(timeline.position.Get()));
   }, active, picture);
   const auto drag = preview_drag();
   Lifecycle([active, pending = session.pending, drag] {
@@ -273,7 +273,7 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
       }
     });
     return [poll] { poll.Cancel(); };
-  }, active);
+  }, active, picture);
   const auto duration = has_media ? Seconds(project->Range().end) : 0.0;
   const auto status = playback.Get();
   const auto shown = presented.Get();
@@ -448,6 +448,13 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
       });
     });
   };
+  if (views.crop) {
+    auto frame = shown && shown->preview.project == picture ? std::optional{shown->preview} : std::nullopt;
+    auto crop_status = status;
+    if (crop_status.error.empty()) crop_status.error = context.message.Get();
+    return WorkbenchCropEditor(*views.crop, timeline, std::move(frame), crop_status, wide, play,
+        [active] { if (active) active->Pause(); }, std::move(views.commit_crop), std::move(views.cancel_crop));
+  }
   const auto feedback = export_view ? std::string{} : !status.error.empty() ? status.error :
       context.busy.Get() ? "正在处理…" : context.message.Get();
   auto stage = Column{
