@@ -4,6 +4,7 @@
 #include "camera_layout_system.h"
 #include "clip_sampling_system.h"
 #include "coverage_system.h"
+#include "face_beauty_system.h"
 #include "timeline_system.h"
 #include "tracking_system.h"
 #include "transition_system.h"
@@ -20,11 +21,13 @@ void InstallTimelineSystems(RenderScene& scene) {
   scene.RegisterSystemAt<TrackingSystem>(ResolveLayers);
   scene.RegisterSystemAt<CoverageSystem>(ResolveLayers);
   scene.RegisterSystemAt<TransitionSystem>(ResolveLayers);
+  scene.RegisterSystemAt<FaceBeautySystem>(ResolveVisuals);
   InstallAudioSystem(scene);
 }
 
 void InstallCaptureSystems(RenderScene& scene) {
   scene.RegisterSystemAt<CameraLayoutSystem>(SceneSystemPhase::ResolveLayers);
+  scene.RegisterSystemAt<FaceBeautySystem>(SceneSystemPhase::ResolveVisuals);
 }
 
 void InstallAudioSystem(RenderScene& scene) { scene.RegisterSystemAt<AudioSystem>(SceneSystemPhase::Audio); }

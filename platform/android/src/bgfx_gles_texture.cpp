@@ -2,6 +2,7 @@
 #include <huxerui/android/external_texture.h>
 
 #include "android_canvas_texture.h"
+#include "gl_analysis_readback.h"
 #include "gl_texture_bridge.h"
 
 namespace huxerui::avkit::render::detail {
@@ -97,6 +98,10 @@ private:
 
 class GlesTextureBridge final : public GlTextureBridge {
 public:
+  std::unique_ptr<BgfxAnalysisReadback> CreateAnalysisReadback() const override {
+    return std::make_unique<GlAnalysisReadback>();
+  }
+
   bool SamplesBt709Signal(const media::VideoFormat& format) const override {
     // The EGL video sampler expands the range and applies the matrix, retaining the SDR signal transfer.
     // MediaCodec's SDR transfer code also covers BT.601. Select the BT.709 profile using both fields.

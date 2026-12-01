@@ -1,4 +1,5 @@
 #include "project_internal.h"
+#include "support/face_beauty.h"
 
 #include "project/resource_catalog.h"
 
@@ -289,11 +290,13 @@ const AssetTrack& FindSourceTrack(const AssetSource& asset, std::uint32_t id) {
   return Find(asset.tracks, id, "Unknown source track identifier");
 }
 
-void ValidateProject(const ProjectSnapshot& snapshot) {
-  Check(snapshot.canvas_size.width && snapshot.canvas_size.height && snapshot.next_id, "Invalid project canvas or identifier counter");
+std::uint64_t ValidateProject(const ProjectSnapshot& snapshot) {
+  Check(snapshot.canvas_size.width && snapshot.canvas_size.height, "Invalid project canvas");
   std::unordered_set<std::uint64_t> ids;
+  std::uint64_t max_id = 0;
   const auto unique_id = [&](auto id) {
-    Check(id.value && id.value < snapshot.next_id && ids.insert(id.value).second, "Invalid or duplicate project identifier");
+    Check(id.value && ids.insert(id.value).second, "Invalid or duplicate project identifier");
+    max_id = std::max(max_id, id.value);
   };
   for (const auto& [key, media] : snapshot.Assets()) ValidateAsset(*media);
   snapshot.overlays.ForEach([&](const auto& overlay) {
@@ -357,6 +360,8 @@ void ValidateProject(const ProjectSnapshot& snapshot) {
       Check(std::isfinite(clip.rotation_degrees) && (track.kind == TrackKind::Video || !clip.rotation_degrees),
             "Expected finite rotation on visual clips");
       Check(track.kind == TrackKind::Video || !clip.fill, "Only visual clips have a picture fit mode");
+      Check(detail::ValidFaceBeauty(clip.beauty) &&
+            (track.kind == TrackKind::Video || clip.beauty == FaceBeauty{}), "Invalid visual clip beauty settings");
       const auto& mix = clip.audio_mix;
       Check(std::isfinite(mix.gain) && mix.gain >= 0 && mix.gain <= 2 &&
             Nonnegative(mix.fade_in) && Nonnegative(mix.fade_out) &&
@@ -413,6 +418,7 @@ void ValidateProject(const ProjectSnapshot& snapshot) {
   for (const auto& [id, clip] : video_clips)
     Check(!clip->voice_effect || linked_audio.contains(id), "A video clip needs linked audio to apply a voice effect");
   Check(transitions.empty(), "A transition must join adjacent overlapping clips on one visual track");
+  return max_id;
 }
 
 } // namespace detail
@@ -459,8 +465,6 @@ std::shared_ptr<const ProjectSnapshot> ProjectSnapshot::ClipPreview(ClipId id) c
   const TimeRange range{{}, Difference(clip.placement.timeline.end, clip.placement.timeline.start)};
   auto snapshot = std::make_shared<ProjectSnapshot>();
   snapshot->canvas_size = canvas_size;
-  snapshot->revision = revision;
-  snapshot->next_id = next_id;
   snapshot->resources_ = resources_;
   snapshot->tracks.push_back({track->id, TrackKind::Video, {{id, {clip.placement.source, range}}}});
   auto& visual = snapshot->tracks.front().clips.front();
@@ -506,8 +510,8 @@ void ProjectEdit::RegisterResources(const ResourceInputs& inputs) {
 }
 
 std::uint64_t ProjectEdit::AllocateId() {
-  const auto id = draft_.next_id;
-  draft_.next_id = NextRevision(id);
+  const auto id = next_id_;
+  next_id_ = NextRevision(id);
   return id;
 }
 
@@ -817,6 +821,8 @@ void ProjectEdit::SetSourceCrop(ClipId clip, std::optional<SourceCrop> crop) {
   Clip(clip).source_crop = std::move(crop);
 }
 
+void ProjectEdit::SetFaceBeauty(ClipId clip, FaceBeauty beauty) { Clip(clip).beauty = beauty; }
+
 void ProjectEdit::SetBackgroundMaskResource(ClipId clip, ResourceRef resource) {
   auto& background = Clip(clip).background;
   Check(background.has_value(), "The clip has no packaged mask binding");
@@ -911,53 +917,105 @@ Project::Project(PixelSize canvas_size, const ResourceInputs& resources) : Proje
 
 Project Project::FromSnapshot(ProjectSnapshot snapshot) { return Project(std::move(snapshot)); }
 
-Project::Project(ProjectSnapshot snapshot) {
+Project::Project(ProjectSnapshot snapshot, RevisionId revision, std::uint64_t next_id, RevisionId latest_revision)
+    : latest_revision_{std::max(revision.value, latest_revision.value)} {
   if (!snapshot.resources_) snapshot.resources_ = std::make_shared<const ResourceCatalog>();
-  detail::ValidateProject(snapshot);
-  current_ = std::make_shared<const ProjectSnapshot>(std::move(snapshot));
+  const auto max_id = detail::ValidateProject(snapshot);
+  Check(!next_id || next_id > max_id, "Invalid project identifier counter");
+  next_id_ = next_id ? next_id : NextRevision(max_id);
+  history_.push_back({revision, std::make_shared<const ProjectSnapshot>(std::move(snapshot))});
 }
 
-std::shared_ptr<const ProjectSnapshot> Project::Edit(const std::function<void(ProjectEdit&)>& changes) {
+PreparedEdit::PreparedEdit(std::shared_ptr<const ProjectSnapshot> base, std::shared_ptr<const ProjectSnapshot> snapshot,
+    std::uint64_t generation, std::uint64_t next_id)
+    : base_(std::move(base)), snapshot_(std::move(snapshot)), generation_(generation), next_id_(next_id) {}
+
+PreparedEdit Project::PrepareEdit(const std::function<void(ProjectEdit&)>& changes) const {
   Check(!editing_ && bool(changes), "Expected an edit outside an active transaction");
   editing_ = true;
 
   struct ResetEditing { bool& value; ~ResetEditing() { value = false; } } reset{editing_};
-  auto draft = *current_;
-  ProjectEdit edit(draft);
+  const auto base = Snapshot();
+  auto draft = *base;
+  auto next_id = next_id_;
+  ProjectEdit edit(draft, next_id);
   changes(edit);
   for (auto& track : draft.tracks) {
     std::stable_sort(track.clips.begin(), track.clips.end(), [](const TimelineClip& a, const TimelineClip& b) {
       return Before(a.placement.timeline.start, b.placement.timeline.start);
     });
   }
-  return Commit(std::move(draft));
+  if (draft.canvas_size == base->canvas_size && draft.tracks == base->tracks &&
+      draft.transitions == base->transitions && draft.overlays == base->overlays && draft.resources_ == base->resources_)
+    return {base, base, generation_, next_id_};
+  Check(detail::ValidateProject(draft) < next_id, "Invalid project identifier counter");
+  return {base, std::make_shared<const ProjectSnapshot>(std::move(draft)), generation_, next_id};
 }
 
-std::shared_ptr<const ProjectSnapshot> Project::Commit(ProjectSnapshot draft) {
-  draft.revision = NextRevision(current_->revision);
-  detail::ValidateProject(draft);
-  auto committed = std::make_shared<const ProjectSnapshot>(std::move(draft));
-  undo_.push_back(current_);
-  redo_.clear();
-  return current_ = std::move(committed);
+std::shared_ptr<const ProjectSnapshot> Project::CommitEdit(const PreparedEdit& edit) {
+  Check(!editing_ && edit.base_ == Snapshot() && edit.generation_ == generation_ && edit.snapshot_,
+        "Prepared edit is stale for this project");
+  if (edit.snapshot_ == edit.base_) return Snapshot();
+  const RevisionId revision{NextRevision(latest_revision_.value)};
+  const auto generation = NextRevision(generation_);
+  if (CanRedo()) {
+    history_[head_ + 1] = {revision, edit.snapshot_};
+    history_.erase(history_.begin() + head_ + 2, history_.end());
+  } else {
+    history_.push_back({revision, edit.snapshot_});
+  }
+  ++head_;
+  latest_revision_ = revision;
+  generation_ = generation;
+  next_id_ = edit.next_id_;
+  return Snapshot();
 }
 
-bool Project::Restore(std::vector<std::shared_ptr<const ProjectSnapshot>>& from,
-                      std::vector<std::shared_ptr<const ProjectSnapshot>>& to) {
-  Check(!editing_, "Cannot restore history within an edit");
-  if (from.empty()) return false;
-  auto restored = *from.back();
-  restored.revision = NextRevision(current_->revision);
-  restored.next_id = current_->next_id;
-  auto snapshot = std::make_shared<const ProjectSnapshot>(std::move(restored));
-  to.push_back(current_);
-  from.pop_back();
-  current_ = std::move(snapshot);
+std::shared_ptr<const ProjectSnapshot> Project::Edit(const std::function<void(ProjectEdit&)>& changes) {
+  return CommitEdit(PrepareEdit(changes));
+}
+
+std::vector<RevisionId> Project::History() const {
+  std::vector<RevisionId> ids;
+  ids.reserve(history_.size());
+  for (const auto& revision : history_) ids.push_back(revision.id);
+  return ids;
+}
+
+std::vector<Project::Revision>::const_iterator Project::FindHistory(RevisionId id) const {
+  const auto it = std::ranges::lower_bound(history_, id.value, {}, [](const auto& revision) { return revision.id.value; });
+  return it != history_.end() && it->id == id ? it : history_.end();
+}
+
+std::shared_ptr<const ProjectSnapshot> Project::FindRevision(RevisionId id) const {
+  const auto it = FindHistory(id);
+  return it != history_.end() ? it->snapshot : nullptr;
+}
+
+void Project::SelectHistory(std::size_t index) {
+  Check(!editing_, "Cannot select history within an edit");
+  if (head_ == index) return;
+  generation_ = NextRevision(generation_);
+  head_ = index;
+}
+
+bool Project::Checkout(RevisionId id) {
+  const auto it = FindHistory(id);
+  if (it == history_.end()) return false;
+  SelectHistory(std::size_t(it - history_.cbegin()));
   return true;
 }
 
-bool Project::Undo() { return Restore(undo_, redo_); }
+bool Project::Undo() {
+  if (!CanUndo()) return false;
+  SelectHistory(head_ - 1);
+  return true;
+}
 
-bool Project::Redo() { return Restore(redo_, undo_); }
+bool Project::Redo() {
+  if (!CanRedo()) return false;
+  SelectHistory(head_ + 1);
+  return true;
+}
 
 } // namespace huxerui::avkit

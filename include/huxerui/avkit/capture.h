@@ -28,6 +28,10 @@ public:
   /// or an overlay requests clip tracking or depth.
   void SetOverlays(Overlays overlays) const;
 
+  /// @brief Updates single-face beauty for the next camera frame, shared by preview and recording.
+  /// @param beauty Skin, face and eye shaping, and lipstick settings with amounts and tint channels in [0, 1].
+  void SetFaceBeauty(FaceBeauty beauty) const;
+
   /// @brief Changes the effect at the next PCM block boundary without restarting capture.
   /// @param effect Voice effect to apply. An empty value passes PCM through with its original timing.
   void SetVoiceEffect(std::optional<VoiceEffect> effect) const;

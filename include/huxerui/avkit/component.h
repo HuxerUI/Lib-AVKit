@@ -263,6 +263,32 @@ struct SourceCrop {
   bool operator==(const SourceCrop&) const = default;
 };
 
+/// @brief Color and strength of lip makeup applied within the detected contours.
+struct Lipstick {
+  /// Tint in normalized RGB channels. Alpha scales the selected strength.
+  Color color = Color::Rgb(182, 46, 74);
+  /// Amount of the tint in [0, 1].
+  float strength{};
+
+  bool operator==(const Lipstick&) const = default;
+};
+
+/// @brief Settings for the single-face effects applied to a visual source.
+struct FaceBeauty {
+  /// Amount of skin texture smoothing in [0, 1].
+  float smoothing{};
+  /// Amount of lower-face contour narrowing in [0, 1].
+  float v_face{};
+  /// Color and strength of lip makeup.
+  Lipstick lipstick;
+  /// Amount of face-skin brightening in [0, 1]. Zero bypasses the effect.
+  float brightening{};
+  /// Amount of local eye enlargement in [0, 1]. Each eye uses its own tracking confidence.
+  float eye_enlargement{};
+
+  bool operator==(const FaceBeauty&) const = default;
+};
+
 /// @brief Background fill on a visual entity with exactly one mask source component.
 struct BackgroundReplacement {
   /// Straight RGBA fill behind the covered foreground.
@@ -558,14 +584,18 @@ struct DepthOcclusionSample {
 /// AVKit owns these components. Their references remain valid for the lifetimes stated below.
 /// @{
 
+/// @brief GPU device borrowed from the active compositor on the scene's owning sequence.
+/// Offline CPU-only scene evaluation leaves this component absent.
+struct SceneRenderDevice {
+  render::RenderBackend& device;
+};
+
 /// @brief Borrowed services attached for the lifetime of a timeline scene.
 struct TimelineServices {
   /// Session-owned video cursors and preroll worker.
   TimelineVideoSource& video;
   /// Session-owned PCM source cursors.
   TimelineAudioSource& audio;
-  /// Optional render device retained by the session for import and analysis texture validation.
-  render::RenderBackend* device;
   /// Resolves inspected media for the current revision.
   std::function<const MovieAsset&(const ResourceRef&)> movie;
 };
@@ -588,6 +618,8 @@ struct VideoEvaluationOptions {
   std::stop_token stop;
   /// Per-job analysis deadline. Empty waits for the matching result.
   std::optional<std::chrono::milliseconds> analysis_budget;
+  /// Live playback may display a recent result while the source-frame analysis is in flight.
+  bool realtime{};
 };
 
 /// @brief Options and result attached for one spatial compilation.

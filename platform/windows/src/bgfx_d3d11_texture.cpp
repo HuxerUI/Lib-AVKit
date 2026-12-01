@@ -6,6 +6,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <cstring>
 #include <stdexcept>
 #include <thread>
 
@@ -19,6 +20,56 @@ using Microsoft::WRL::ComPtr;
 
 struct D3DStorage final : TextureBacking {
   ComPtr<ID3D11Texture2D> texture;
+};
+
+class D3D11AnalysisReadback final : public BgfxAnalysisReadback {
+public:
+  D3D11AnalysisReadback(ID3D11Device* device, ID3D11DeviceContext* context) : device_(device), context_(context) {}
+
+  bool Submit(std::uint64_t handle, PixelSize size) override {
+    auto* source = reinterpret_cast<ID3D11Texture2D*>(handle);
+    if (!complete_) {
+      const D3D11_QUERY_DESC query{D3D11_QUERY_EVENT, 0};
+      if (FAILED(device_->CreateQuery(&query, &complete_))) return false;
+    }
+    if (!texture_ || size_ != size) {
+      D3D11_TEXTURE2D_DESC desc{};
+      source->GetDesc(&desc);
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.BindFlags = desc.MiscFlags = 0;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      if (FAILED(device_->CreateTexture2D(&desc, nullptr, texture_.ReleaseAndGetAddressOf()))) return false;
+      size_ = size;
+    }
+    context_->CopyResource(texture_.Get(), source);
+    context_->End(complete_.Get());
+    context_->Flush();
+    return true;
+  }
+
+  Status TryCopy(std::span<std::byte> pixels) override {
+    const auto ready = context_->GetData(complete_.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (ready == S_FALSE) return Status::Pending;
+    if (FAILED(ready)) return Status::Failed;
+    if (pixels.empty()) return Status::Ready;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const auto result = context_->Map(texture_.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+    if (result == DXGI_ERROR_WAS_STILL_DRAWING) return Status::Pending;
+    if (FAILED(result)) return Status::Failed;
+    const auto stride = std::size_t(size_.width) * 4;
+    const auto* data = static_cast<const std::byte*>(mapped.pData);
+    for (std::size_t row = 0; row < size_.height; ++row)
+      std::memcpy(pixels.data() + stride * row, data + mapped.RowPitch * row, stride);
+    context_->Unmap(texture_.Get(), 0);
+    return Status::Ready;
+  }
+
+private:
+  ComPtr<ID3D11Device> device_;
+  ComPtr<ID3D11DeviceContext> context_;
+  ComPtr<ID3D11Texture2D> texture_;
+  ComPtr<ID3D11Query> complete_;
+  PixelSize size_{};
 };
 
 class D3D11TextureBridge final : public BgfxTextureBridge {
@@ -59,6 +110,10 @@ public:
     while ((result = context_->GetData(complete_.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE)
       std::this_thread::yield();
     if (FAILED(result)) throw std::runtime_error("D3D11 compositing did not complete");
+  }
+
+  std::unique_ptr<BgfxAnalysisReadback> CreateAnalysisReadback() const override {
+    return std::make_unique<D3D11AnalysisReadback>(device_.Get(), context_.Get());
   }
 
   ImportedTexture Acquire(const ExternalTexture& input) override {

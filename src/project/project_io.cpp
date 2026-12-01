@@ -336,10 +336,13 @@ void Project::Save(const File& destination) const {
   std::ostringstream output;
   output.imbue(std::locale::classic());
   output << std::setprecision(std::numeric_limits<float>::max_digits10);
-  const auto& project = *current_;
+  const auto& project = *Snapshot();
   output << "AVKIT_PROJECT " << kProjectFormatVersion << '\n';
   output << "canvas " << project.canvas_size.width << ' ' << project.canvas_size.height << '\n';
-  output << "revision " << project.revision << ' ' << project.next_id << '\n';
+  const auto revision = CurrentRevision();
+  output << "revision " << revision.value << ' ' << next_id_;
+  if (latest_revision_ != revision) output << " @ " << latest_revision_.value;
+  output << '\n';
   const auto media = project.Assets();
   output << "assets " << media.size() << '\n';
   for (const auto& [key, asset] : media) {
@@ -386,7 +389,8 @@ void Project::Save(const File& destination) const {
       Put(output, clip.audio_mix.fade_out);
       output << ' ' << clip.fill << ' ' << clip.rotation_degrees << ' '
              << (clip.voice_effect ? static_cast<int>(*clip.voice_effect) : 0);
-      if (clip.sampling_range || clip.audio_mix.fade_in_elapsed.ticks || clip.audio_mix.fade_out_remaining.ticks) {
+      if (clip.sampling_range || clip.audio_mix.fade_in_elapsed.ticks || clip.audio_mix.fade_out_remaining.ticks ||
+          clip.beauty != FaceBeauty{}) {
         output << " @ " << clip.sampling_range.has_value() << ' ';
         if (clip.sampling_range) {
           Put(output, *clip.sampling_range);
@@ -395,6 +399,18 @@ void Project::Save(const File& destination) const {
         Put(output, clip.audio_mix.fade_in_elapsed);
         output << ' ';
         Put(output, clip.audio_mix.fade_out_remaining);
+        if (clip.beauty != FaceBeauty{}) {
+          output << " @ " << clip.beauty.smoothing << ' ' << clip.beauty.v_face;
+          const bool shaped_eyes = clip.beauty.eye_enlargement != 0;
+          if (clip.beauty.lipstick != Lipstick{} || clip.beauty.brightening != 0 || shaped_eyes) {
+            output << " @ " << clip.beauty.lipstick.strength << ' ';
+            Put(output, clip.beauty.lipstick.color);
+            if (clip.beauty.brightening != 0 || shaped_eyes) {
+              output << " @ " << clip.beauty.brightening;
+              if (shaped_eyes) output << " @ " << clip.beauty.eye_enlargement;
+            }
+          }
+        }
       }
       output << '\n';
       clip.stickers.ForEach([&](const auto& sticker) {
@@ -453,8 +469,10 @@ Project Project::Open(const File& source, const ResourceInputs& inputs) {
   Tag(input, "canvas");
   project.canvas_size = {Read<std::uint32_t>(input), Read<std::uint32_t>(input)};
   Tag(input, "revision");
-  project.revision = Read<std::uint64_t>(input);
-  project.next_id = Read<std::uint64_t>(input);
+  const RevisionId revision{Read<std::uint64_t>(input)};
+  const auto next_id = Read<std::uint64_t>(input);
+  const RevisionId latest_revision{ReadExtension(input) ? Read<std::uint64_t>(input) : revision.value};
+  if (!next_id || latest_revision.value < revision.value) throw std::runtime_error("Invalid project history counters");
   Tag(input, "assets");
   auto resources = std::make_shared<ResourceCatalog>();
   for (auto count = Read<std::size_t>(input); count; --count) {
@@ -501,6 +519,17 @@ Project Project::Open(const File& source, const ResourceInputs& inputs) {
         if (Read<bool>(input)) clip.sampling_range = ReadRange(input);
         clip.audio_mix.fade_in_elapsed = ReadTime(input);
         clip.audio_mix.fade_out_remaining = ReadTime(input);
+        if (ReadExtension(input)) {
+          clip.beauty = {Read<float>(input), Read<float>(input)};
+          if (ReadExtension(input)) {
+            clip.beauty.lipstick.strength = Read<float>(input);
+            clip.beauty.lipstick.color = ReadColor(input);
+            if (ReadExtension(input)) {
+              clip.beauty.brightening = Read<float>(input);
+              if (ReadExtension(input)) clip.beauty.eye_enlargement = Read<float>(input);
+            }
+          }
+        }
       }
       for (auto stickers = sticker_count; stickers; --stickers) {
         Tag(input, "sticker");
@@ -548,7 +577,7 @@ Project Project::Open(const File& source, const ResourceInputs& inputs) {
     project.resources_ = std::move(resources);
   }
   if ((input >> std::ws).peek() != std::char_traits<char>::eof()) throw std::runtime_error("Unexpected project data");
-  return Project(std::move(project));
+  return Project(std::move(project), revision, next_id, latest_revision);
 }
 
 } // namespace huxerui::avkit

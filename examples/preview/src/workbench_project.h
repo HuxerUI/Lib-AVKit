@@ -23,7 +23,9 @@ struct WorkbenchDocument {
   std::shared_ptr<const huxerui::avkit::ProjectSnapshot> revision;
   std::optional<huxerui::File> file;
   std::string title;
-  bool dirty{};
+  std::optional<huxerui::avkit::RevisionId> saved_revision;
+
+  bool HasUnsavedChanges() const { return saved_revision != project->CurrentRevision(); }
 
   bool operator==(const WorkbenchDocument&) const = default;
 };

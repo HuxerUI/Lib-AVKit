@@ -135,14 +135,14 @@ private:
       TimelineSamplingOptions options, std::optional<render::ImageInfo> target,
       std::shared_ptr<render::RenderBackend> device);
 
-  void ApplyProject(std::shared_ptr<const ProjectSnapshot> project);
+  bool ApplyProject(std::shared_ptr<const ProjectSnapshot> project);
 
   TimelineFrame SampleVideo(media::MediaTimestamp at, std::stop_token stop,
       std::optional<std::chrono::milliseconds> analysis_wait, std::optional<media::MediaTimestamp> continuous_step,
-      std::vector<detail::TargetLayoutEntry>* layouts = nullptr);
+      std::vector<detail::TargetLayoutEntry>* layouts = nullptr, bool realtime = false);
 
-  TimelineFrame RecomposeVideo(const TimelineFrame& frame, EditTarget target, Affine2D delta,
-                               std::vector<detail::TargetLayoutEntry>* layouts);
+  TimelineFrame RecomposeVideo(const TimelineFrame& frame, std::optional<EditTarget> target, Affine2D delta,
+      std::vector<detail::TargetLayoutEntry>* layouts, std::stop_token stop, bool refresh_visuals = false);
 
   void PrerollVideoEntries(TimeRange lookahead, std::stop_token stop);
 
@@ -228,8 +228,8 @@ public:
 
   ~TimelinePreviewSession();
 
-  /// @brief Installs a project revision and refreshes its current position and play state.
-  /// @param project Immutable revision to display. The current position is clamped to its range.
+  /// @brief Displays a snapshot while preserving the requested play state.
+  /// @param project Immutable committed or prepared snapshot. The position is clamped to its range.
   /// @param at Optional position on the incoming project's clock. Empty retains the current position.
   void ApplyProject(std::shared_ptr<const ProjectSnapshot> project, std::optional<media::MediaTimestamp> at = {});
 
@@ -238,7 +238,7 @@ public:
   /// @param at Project time, clamped to the available preview range when a project is installed.
   void Seek(media::MediaTimestamp at);
 
-  /// @brief Starts or resumes playback and clears the temporary edit. At the final frame, starts from the beginning.
+  /// @brief Starts or resumes playback and clears the temporary transform. At the final frame, starts from the beginning.
   void Play();
 
   /// @brief Stops playback and refreshes the current preview position as a paused frame.

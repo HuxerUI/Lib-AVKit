@@ -177,7 +177,7 @@ struct NodePlacement {
 };
 
 /// @brief Operation performed by a render node.
-enum class RenderNodeKind { Image, Texture, Pag, Composite, BackgroundReplacement, DepthOcclusion, MaskTransition, PagTransition };
+enum class RenderNodeKind { Image, Texture, Pag, Composite, BackgroundReplacement, DepthOcclusion, MaskTransition, PagTransition, FaceBeauty };
 
 /// @brief Base of the operations supported by a render plan.
 class RenderNode {
@@ -218,6 +218,87 @@ struct TextureNode final : RenderNode {
   NodePlacement placement;
   /// Empty samples the full texture including any padding supplied by the importer.
   std::optional<SourceSampling> sampling;
+};
+
+/// @brief Face-relative geometry and amounts consumed by GPU image sampling.
+struct FaceBeautySample {
+  struct SourceProbe {
+    /// Logical source UV and its reference luma and red-minus-blue values.
+    Point uv;
+    float luma{}, chroma{};
+
+    bool operator==(const SourceProbe&) const = default;
+  };
+  using SourceReference = std::array<SourceProbe, 12>;
+
+  /// @brief An independently evaluated eye warp in face coordinates.
+  struct Eye {
+    /// Center and elliptical support radii of the warp.
+    Point center, radius;
+    /// Evaluated amount in [0, 1], including eye visibility and landmark age.
+    float strength{};
+    /// Eye-local probes used to validate an older result against the current frame.
+    std::optional<std::array<SourceProbe, 5>> reference;
+
+    bool operator==(const Eye&) const = default;
+  };
+
+  /// @brief Face skin geometry and appearance used to confine the luminance lift.
+  struct Skin {
+    /// Ordered vertices of the face oval in face coordinates.
+    std::array<Point, 12> outline;
+    /// Reference skin luma in [0, 1] and red-minus-blue chroma in [-1, 1].
+    float luma{}, chroma{};
+    /// Evaluated brightening amount in [0, 1], including any fade for older geometry.
+    float strength{};
+
+    bool operator==(const Skin&) const = default;
+  };
+
+  /// @brief Lip geometry in the same face coordinates used by the jaw warp.
+  struct Lips {
+    std::array<Point, 20> outer, inner;
+    Rect bounds;
+    /// Mouth-local image probes used to align a recent contour with the current picture.
+    std::optional<std::array<SourceProbe, 9>> reference;
+    /// Predicted displacement in face coordinates. Rendering verifies it against current pixels.
+    Point motion_hint;
+    /// Requires a closer pixel match when the latest landmark inference missed the face.
+    bool after_miss{};
+    /// Tint and evaluated strength including the landmark confidence and age.
+    Color color;
+    float strength{};
+
+    bool operator==(const Lips&) const = default;
+  };
+
+  /// Maps logical input-texture UVs to a unit face rectangle aligned to the eyes.
+  Affine2D texture_to_face_uv;
+  /// Eye, brow, and mouth bounds in face coordinates for preserving facial details.
+  std::array<Rect, 3> detail_regions;
+  /// Intensities in [0, 1].
+  float smoothing{}, v_face{};
+  /// When present, compare the current picture with these probes before applying the older geometry.
+  std::optional<SourceReference> source_reference;
+  std::optional<Lips> lips;
+  std::optional<Skin> skin;
+  /// Independent eye warps, ordered by the model's right and left eye.
+  std::array<Eye, 2> eyes{};
+
+  bool operator==(const FaceBeautySample&) const = default;
+};
+
+/// @brief Processes one source before its normal draw, preserving its placement and alpha.
+struct FaceBeautyNode final : RenderNode {
+  /// @param source Image or texture to sample.
+  /// @param sample Face geometry from that source and the active effect amounts.
+  FaceBeautyNode(std::unique_ptr<const RenderNode> source, FaceBeautySample sample)
+      : source(std::move(source)), sample(sample) {}
+
+  RenderNodeKind Kind() const noexcept override { return RenderNodeKind::FaceBeauty; }
+
+  std::unique_ptr<const RenderNode> source;
+  FaceBeautySample sample;
 };
 
 /// @brief Draws an evaluated PAG composition. The renderer may batch adjacent PAG nodes.

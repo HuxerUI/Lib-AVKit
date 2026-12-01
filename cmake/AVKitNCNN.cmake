@@ -29,6 +29,8 @@ function(avkit_fetch_ncnn)
         set(NCNN_THREADS OFF)
     endif ()
     FetchContent_MakeAvailable(avkit_ncnn)
+    # Keep inference representative when debugging the surrounding capture and playback code.
+    target_compile_options(ncnn PRIVATE "$<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:AppleClang,Clang,GNU>>:-O2>")
 endfunction()
 
 if (NOT TARGET ncnn)

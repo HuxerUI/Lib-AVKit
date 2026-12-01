@@ -26,6 +26,8 @@ class TimelineSampler;
 /// @brief Ordered stages within one evaluation. Systems in a stage run in registration order.
 enum class SceneSystemPhase {
   BeforeSampling, ResolveTiming, SampleSources, AfterSampling, ResolveLayers, BeforeCompile,
+  /// Resolves visual values from sampled inputs. A paused edit can repeat this stage for the same frame.
+  ResolveVisuals,
   Spatial, Preroll, BeforeAudio, Audio,
 };
 

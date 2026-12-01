@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "render_lease.h"
+#include "render/face_beauty_reference.h"
 #include "render/render_passes.h"
 #include "texture_bridge.h"
 #include "support/geometry.h"
@@ -143,6 +144,13 @@ struct Job {
   bool failed{};
 };
 
+struct AnalysisJob {
+  std::shared_ptr<detail::PendingAnalysisImage> result;
+  Texture source;
+  SourceSampling sampling;
+  PixelSize size;
+};
+
 class BgfxBackend final : public RenderBackend {
 public:
   BgfxBackend(ImageInfo image, const bgfx::Init& init, detail::BgfxRenderLease lease,
@@ -175,12 +183,20 @@ public:
     incoming_sampler_ = bgfx::createUniform("s_incoming", bgfx::UniformType::Sampler);
     mask_sampler_ = bgfx::createUniform("s_mask", bgfx::UniformType::Sampler);
     depth_sampler_ = bgfx::createUniform("s_depth", bgfx::UniformType::Sampler);
+    face_sampler_ = bgfx::createUniform("s_face_source", bgfx::UniformType::Sampler);
     input_flips_ = bgfx::createUniform("u_input_flips", bgfx::UniformType::Vec4);
     input_color_ = bgfx::createUniform("u_input_color", bgfx::UniformType::Vec4);
     mask_parameters_ = bgfx::createUniform("u_mask_parameters", bgfx::UniformType::Vec4);
     mask_region_ = bgfx::createUniform("u_mask_region", bgfx::UniformType::Vec4);
     sampling_ = bgfx::createUniform("u_sampling", bgfx::UniformType::Vec4, 6);
     occlusion_ = bgfx::createUniform("u_occlusion", bgfx::UniformType::Vec4, 5);
+    beauty_ = bgfx::createUniform("u_face_beauty", bgfx::UniformType::Vec4, 8);
+    eye_warp_ = bgfx::createUniform("u_eye_warp", bgfx::UniformType::Vec4, 3);
+    eye_reference_ = bgfx::createUniform("u_eye_reference", bgfx::UniformType::Vec4, 11);
+    skin_brightening_ = bgfx::createUniform("u_skin_brightening", bgfx::UniformType::Vec4, 13);
+    face_reference_ = bgfx::createUniform("u_face_reference", bgfx::UniformType::Vec4, 13);
+    lipstick_ = bgfx::createUniform("u_lipstick", bgfx::UniformType::Vec4, 22);
+    lip_tracking_ = bgfx::createUniform("u_lip_tracking", bgfx::UniformType::Vec4, 12);
     destination_ = bgfx::createUniform("u_destination", bgfx::UniformType::Vec4);
     off_diagonal_ = bgfx::createUniform("u_off_diagonal", bgfx::UniformType::Vec4);
     top_left_ = CreateQuad();
@@ -188,7 +204,10 @@ public:
         !bgfx::isValid(incoming_sampler_) || !bgfx::isValid(mask_sampler_) || !bgfx::isValid(input_flips_) ||
         !bgfx::isValid(input_color_) || !bgfx::isValid(mask_parameters_) || !bgfx::isValid(mask_region_) || !bgfx::isValid(destination_) ||
         !bgfx::isValid(off_diagonal_) || !bgfx::isValid(top_left_) || !bgfx::isValid(sampling_) ||
-        !bgfx::isValid(depth_sampler_) || !bgfx::isValid(occlusion_)) {
+        !bgfx::isValid(depth_sampler_) || !bgfx::isValid(occlusion_) || !bgfx::isValid(beauty_) ||
+        !bgfx::isValid(face_sampler_) || !bgfx::isValid(face_reference_) || !bgfx::isValid(skin_brightening_) ||
+        !bgfx::isValid(eye_warp_) || !bgfx::isValid(eye_reference_) ||
+        !bgfx::isValid(lipstick_) || !bgfx::isValid(lip_tracking_)) {
       throw std::runtime_error("Could not create the composite program or quad");
     }
 
@@ -222,18 +241,31 @@ public:
     for (const auto& [index, storage] : uploads_) Destroy(bgfx::TextureHandle{index});
     for (const auto& target : targets_) DestroyTarget(target);
     for (const auto& target : offscreen_targets_) DestroyTarget(target);
+    if (async_analysis_) async_analysis_->result->finished = true;
+    analysis_transfer_.reset();
+    DestroyTarget(async_analysis_target_);
+    DestroyTarget(analysis_target_);
+    Destroy(analysis_readback_);
     Destroy(completion_);
     Destroy(top_left_);
     Destroy(sampler_);
     Destroy(incoming_sampler_);
     Destroy(mask_sampler_);
     Destroy(depth_sampler_);
+    Destroy(face_sampler_);
     Destroy(input_flips_);
     Destroy(input_color_);
     Destroy(mask_parameters_);
     Destroy(mask_region_);
     Destroy(sampling_);
     Destroy(occlusion_);
+    Destroy(beauty_);
+    Destroy(eye_warp_);
+    Destroy(eye_reference_);
+    Destroy(skin_brightening_);
+    Destroy(face_reference_);
+    Destroy(lipstick_);
+    Destroy(lip_tracking_);
     Destroy(destination_);
     Destroy(off_diagonal_);
     Destroy(masked_program_);
@@ -275,6 +307,7 @@ public:
   void Pump() override {
     if (!job_ || job_->ready) return;
     job_->failed = !Encode(*job_);
+    const bool analysis_encoded = !job_->failed && EncodeQueuedAnalysis();
     if (job_->failed || bridge_) {
       bgfx::frame(BGFX_FRAME_FLUSH);
       if (bridge_) bridge_->WaitForCompletion();
@@ -284,6 +317,7 @@ public:
       ReadTexture(job_->target->texture, completion_, {1, 1}, pixel.data(),
                   static_cast<bgfx::ViewId>(job_->request.plan->offscreen_passes.size() + 1));
     }
+    if (analysis_encoded) StartAnalysisTransfer();
     job_->ready = true;
   }
 
@@ -402,13 +436,139 @@ public:
     return ResultType::Success(BufferReference(*pixels, pixels));
   }
 
+  std::optional<ImagePixels> ReadAnalysis(const Texture& input, SourceSampling sampling, PixelSize size) {
+    if (job_ || !CanSample(input) || !IsColorImageFormat(input.Info().format) || !FitsDevice(size) ||
+        size.width > 640 || size.height > 640)
+      return std::nullopt;
+    if (analysis_size_ != size) {
+      DestroyTarget(analysis_target_);
+      Destroy(analysis_readback_);
+      analysis_target_ = {};
+      analysis_size_ = {};
+      analysis_readback_ = CreateReadback(size);
+      analysis_target_.texture = CreateTexture({size, image_.format}, BGFX_TEXTURE_RT);
+      if (!bgfx::isValid(analysis_readback_) || !bgfx::isValid(analysis_target_.texture)) return std::nullopt;
+      analysis_target_.framebuffer = bgfx::createFrameBuffer(1, &analysis_target_.texture, false);
+      if (!bgfx::isValid(analysis_target_.framebuffer)) return std::nullopt;
+      analysis_size_ = size;
+    }
+    auto pixels = std::make_shared<Bytes>(std::size_t(size.width) * size.height * 4);
+    if (!EncodeAnalysisSample(0, analysis_target_, input, sampling, size)) return std::nullopt;
+    bgfx::frame(BGFX_FRAME_FLUSH);
+    ReadTexture(analysis_target_.texture, analysis_readback_, size, pixels->data(), 0);
+    return ImagePixels{{size, image_.format}, BufferReference(*pixels, pixels), std::size_t(size.width) * 4,
+                       TargetOrigin(), AlphaMode::Premultiplied};
+  }
+
+  std::shared_ptr<detail::PendingAnalysisImage> QueueAnalysis(const Texture& input, SourceSampling sampling,
+                                                             PixelSize size) {
+    if (async_analysis_ || !bridge_ || !input.Alpha() || !CanSample(input) || !FitsDevice(size) ||
+        size.width > 640 || size.height > 640) return {};
+    if (!analysis_transfer_) {
+      if (analysis_transfer_unavailable_) return {};
+      analysis_transfer_ = bridge_->CreateAnalysisReadback();
+      if (!analysis_transfer_) {
+        analysis_transfer_unavailable_ = true;
+        return {};
+      }
+    }
+    async_analysis_.emplace(AnalysisJob{std::make_shared<detail::PendingAnalysisImage>(), input, sampling, size});
+    return async_analysis_->result;
+  }
+
+  void PollAnalysis() {
+    if (!async_analysis_) return;
+    auto& request = *async_analysis_;
+    if (request.source) {
+      if (request.result.use_count() == 1) async_analysis_.reset();
+      return;
+    }
+    using Status = detail::BgfxAnalysisReadback::Status;
+    const bool wanted = request.result.use_count() > 1;
+    const auto status = analysis_transfer_->TryCopy(wanted ? std::span<std::byte>(*analysis_bytes_) : std::span<std::byte>{});
+    if (status == Status::Pending) return;
+    if (status == Status::Ready && wanted) {
+      const auto size = request.size;
+      request.result->pixels = ImagePixels{{size, PixelFormat::Rgba8Unorm},
+          BufferReference(*analysis_bytes_, analysis_bytes_), std::size_t(size.width) * 4,
+          TargetOrigin(), AlphaMode::Premultiplied};
+    }
+    FinishAnalysis();
+  }
+
 private:
+  void FinishAnalysis() {
+    async_analysis_->result->finished = true;
+    async_analysis_.reset();
+  }
+
+  bool EncodeQueuedAnalysis() {
+    if (!async_analysis_ || !async_analysis_->source) return false;
+    const auto view = job_->request.plan->offscreen_passes.size() + 1;
+    if (async_analysis_->result.use_count() == 1 || view >= bgfx::getCaps()->limits.maxViews) {
+      FinishAnalysis();
+      return false;
+    }
+    auto& request = *async_analysis_;
+    try {
+      if (async_analysis_size_ != request.size) {
+        DestroyTarget(async_analysis_target_);
+        async_analysis_target_ = {};
+        async_analysis_size_ = {};
+        InitializeOutput(async_analysis_target_, {request.size, PixelFormat::Rgba8Unorm});
+        async_analysis_size_ = request.size;
+      }
+      if (EncodeAnalysisSample(static_cast<bgfx::ViewId>(view), async_analysis_target_,
+                               request.source, request.sampling, request.size)) return true;
+    } catch (const std::exception&) {
+      // Analysis is optional when the device cannot allocate or import the downsample target.
+    }
+    FinishAnalysis();
+    return false;
+  }
+
+  bool EncodeAnalysisSample(bgfx::ViewId view, const Target& output, const Texture& input,
+                            SourceSampling sampling, PixelSize size) {
+    const PassRequest request{{}, {input}, {}};
+    const auto* target = FindTarget(input);
+    const auto* upload = FindUpload(input);
+    const auto handle = target ? target->texture : upload ? upload->handle :
+        CreateTexture(input.Info(), BGFX_TEXTURE_NONE, nullptr, BridgeTexture(input));
+    if (!bgfx::isValid(handle)) return false;
+    const Draw sample{.image_slot = PassImageSlot::Input(0), .blend = Blend::Replace, .source_sampling = sampling};
+    EncodePass(view, output.framebuffer, std::span(&sample, 1), request, std::span(&handle, 1), size);
+    if (!target && !upload) Destroy(handle);
+    return true;
+  }
+
+  void StartAnalysisTransfer() {
+    auto& request = *async_analysis_;
+    request.source = {};
+    const ImageInfo info{request.size, PixelFormat::Rgba8Unorm};
+    const auto native = BridgeTexture(TextureAccess::Make(info, TargetOrigin(), async_analysis_target_.storage));
+    try {
+      const auto bytes = std::size_t(request.size.width) * request.size.height * 4;
+      if (!analysis_bytes_ || analysis_bytes_.use_count() > 1)
+        analysis_bytes_ = std::make_shared<Bytes>(bytes);
+      else
+        analysis_bytes_->resize(bytes);
+      if (native && analysis_transfer_->Submit(native, request.size)) return;
+    } catch (const std::exception&) {
+      // A transfer allocation failure keeps the original frame available for presentation.
+    }
+    FinishAnalysis();
+  }
+
   void InitializeOutput(Target& target) {
-    target.storage = bridge_ ? bridge_->CreateOutput(image_) : std::make_shared<TextureBacking>();
+    InitializeOutput(target, image_);
+  }
+
+  void InitializeOutput(Target& target, ImageInfo image) {
+    target.storage = bridge_ ? bridge_->CreateOutput(image) : std::make_shared<TextureBacking>();
     const auto handle = bridge_
-        ? bridge_->GetTexture(TextureAccess::Make(image_, TargetOrigin(), target.storage)) : 0;
+        ? bridge_->GetTexture(TextureAccess::Make(image, TargetOrigin(), target.storage)) : 0;
     if (bridge_ && handle == 0) throw std::runtime_error("Could not import the platform render target");
-    target.texture = CreateTexture(image_, BGFX_TEXTURE_RT, nullptr, handle);
+    target.texture = CreateTexture(image, BGFX_TEXTURE_RT, nullptr, handle);
     if (!bgfx::isValid(target.texture)) throw std::runtime_error("Could not allocate a bgfx render target");
     target.framebuffer = bgfx::createFrameBuffer(1, &target.texture, false);
     if (!bgfx::isValid(target.framebuffer)) throw std::runtime_error("Could not create the offscreen framebuffer");
@@ -486,6 +646,35 @@ private:
         if (!std::ranges::all_of(quad.destination, finite) || !std::ranges::all_of(quad.off_diagonal, finite)) return false;
         if (draw.source_sampling && (draw.masked_blend ||
             !avkit::detail::IsFinite(draw.source_sampling->draw_to_source_uv))) return false;
+        if (draw.face_beauty) {
+          const auto& beauty = *draw.face_beauty;
+          const auto amount = [](float value) { return value >= 0 && value <= 1; };
+          if (draw.masked_blend || !avkit::detail::IsInvertible(beauty.texture_to_face_uv) ||
+              !amount(beauty.smoothing) || !amount(beauty.v_face) ||
+              !std::ranges::all_of(beauty.detail_regions, finite_rect)) return false;
+          const auto finite_point = [](Point point) { return std::isfinite(point.x) && std::isfinite(point.y); };
+          const auto finite_probe = [&](const auto& probe) {
+            return finite_point(probe.uv) && std::isfinite(probe.luma) && std::isfinite(probe.chroma);
+          };
+          if (beauty.source_reference && !std::ranges::all_of(*beauty.source_reference, finite_probe)) return false;
+          for (const auto& eye : beauty.eyes) {
+            if (!amount(eye.strength) || !finite_point(eye.center) || !finite_point(eye.radius) ||
+                (eye.strength > 0 && !(eye.radius.x > 0 && eye.radius.y > 0)) ||
+                (eye.reference && !std::ranges::all_of(*eye.reference, finite_probe))) return false;
+          }
+          if (const auto& skin = beauty.skin) {
+            if (!amount(skin->strength) || !amount(skin->luma) || !(skin->chroma >= -1 && skin->chroma <= 1) ||
+                !std::ranges::all_of(skin->outline, finite_point)) return false;
+          }
+          if (const auto& lips = beauty.lips) {
+            const auto& color = lips->color;
+            if (!amount(lips->strength) || !amount(color.red) || !amount(color.green) || !amount(color.blue) ||
+                !finite_rect(lips->bounds) || !std::ranges::all_of(lips->outer, finite_point) ||
+                !std::ranges::all_of(lips->inner, finite_point) ||
+                !finite_point(lips->motion_hint) ||
+                (lips->reference && !std::ranges::all_of(*lips->reference, finite_probe))) return false;
+          }
+        }
         if (draw.background) {
           const auto& background = *draw.background;
           const auto& color = background.color;
@@ -603,16 +792,16 @@ private:
 
     bgfx::ViewId view = 0;
     for (const auto& pass : plan.offscreen_passes) {
-      EncodePass(view, offscreen_targets_[view].framebuffer, pass.draws, job.request, handles);
+      EncodePass(view, offscreen_targets_[view].framebuffer, pass.draws, job.request, handles, image_.size);
       ++view;
     }
-    EncodePass(view, job.target->framebuffer, plan.final_draws, job.request, handles);
+    EncodePass(view, job.target->framebuffer, plan.final_draws, job.request, handles, image_.size);
     for (auto handle : imported) Destroy(handle);
     return true;
   }
 
   void EncodePass(bgfx::ViewId view, bgfx::FrameBufferHandle target, std::span<const Draw> draws,
-                  const PassRequest& request, std::span<const bgfx::TextureHandle> handles) {
+                  const PassRequest& request, std::span<const bgfx::TextureHandle> handles, PixelSize size) {
     const auto image_input_count = request.image_inputs.size();
     const auto color = [&](PassImageSlot slot) {
       return slot.IsInput() ? handles[slot.index] : offscreen_targets_[slot.index].texture;
@@ -632,8 +821,7 @@ private:
       return float(storage ? storage->transfer : Transfer::Identity);
     };
     bgfx::setViewFrameBuffer(view, target);
-    bgfx::setViewRect(view, 0, 0, static_cast<std::uint16_t>(image_.size.width),
-                      static_cast<std::uint16_t>(image_.size.height));
+    bgfx::setViewRect(view, 0, 0, static_cast<std::uint16_t>(size.width), static_cast<std::uint16_t>(size.height));
     bgfx::setViewClear(view, BGFX_CLEAR_COLOR, 0x00000000);
     bgfx::setViewMode(view, bgfx::ViewMode::Sequential);
     if (draws.empty()) bgfx::touch(view);
@@ -642,11 +830,49 @@ private:
       bgfx::setUniform(destination_, quad.destination.data());
       bgfx::setUniform(off_diagonal_, quad.off_diagonal.data());
       bgfx::setTexture(0, sampler_, color(draw.image_slot));
+      if (draw.face_beauty) bgfx::setTexture(4, face_sampler_, color(draw.image_slot), kCoverageSamplerFlags);
       const std::array modes{alpha(draw.image_slot), draw.masked_blend ? alpha(draw.masked_blend->incoming_image_slot) : 0.0F,
                              transfer(draw.image_slot), draw.masked_blend ? transfer(draw.masked_blend->incoming_image_slot) : 0.0F};
       bgfx::setUniform(input_color_, modes.data());
       auto program = program_;
       const auto flip = [](RowOrigin value) { return value == RowOrigin::BottomLeft ? 1.0F : 0.0F; };
+      std::array<std::array<float, 4>, 13> reference{};
+      std::array<std::array<float, 4>, 11> eye_reference{};
+      std::array<std::array<float, 4>, 12> lip_tracking{};
+      const bool flip_rows = origin(draw.image_slot) == RowOrigin::BottomLeft;
+      const auto pack_probe = [&](const FaceBeautySample::SourceProbe& probe) {
+        return std::array{probe.uv.x, flip_rows ? 1 - probe.uv.y : probe.uv.y, probe.luma, probe.chroma};
+      };
+      reference[0] = {0.0F, 0.0F, modes[0], modes[2]};
+      if (draw.face_beauty && draw.face_beauty->source_reference) {
+        reference[0] = {detail::kFaceReferenceChromaWeight, detail::kFaceReferenceCutThreshold, modes[0], modes[2]};
+        const auto& probes = *draw.face_beauty->source_reference;
+        for (std::size_t i = 0; i != probes.size(); ++i) reference[i + 1] = pack_probe(probes[i]);
+      }
+      if (const auto& face = draw.face_beauty) {
+        for (std::size_t i = 0; i != face->eyes.size(); ++i) {
+          const auto& eye = face->eyes[i];
+          if (eye.strength <= 0 || !eye.reference) continue;
+          const auto& probes = *eye.reference;
+          eye_reference[0][i] = 1.0F;
+          for (std::size_t j = 0; j != probes.size(); ++j) eye_reference[1 + i * probes.size() + j] = pack_probe(probes[j]);
+        }
+      }
+      if (draw.face_beauty && draw.face_beauty->lips && draw.face_beauty->lips->reference) {
+        const auto& face_space = draw.face_beauty->texture_to_face_uv;
+        const auto inverse = avkit::detail::InverseAffine(face_space);
+        const auto& lips = *draw.face_beauty->lips;
+        const auto sign = flip_rows ? -1.0F : 1.0F;
+        const auto center = inverse.Apply({lips.bounds.x + lips.bounds.width / 2, lips.bounds.y + lips.bounds.height / 2});
+        lip_tracking[0] = {1.0F, lips.after_miss ? 1.0F : 0.0F, center.x, flip_rows ? 1 - center.y : center.y};
+        lip_tracking[1] = {inverse.m11, sign * inverse.m12, face_space.m11, sign * face_space.m21};
+        lip_tracking[2] = {inverse.m21, sign * inverse.m22, lips.motion_hint.x, lips.motion_hint.y};
+        const auto& probes = *lips.reference;
+        for (std::size_t i = 0; i != probes.size(); ++i) lip_tracking[i + 3] = pack_probe(probes[i]);
+      }
+      bgfx::setUniform(face_reference_, reference.data(), reference.size());
+      bgfx::setUniform(eye_reference_, eye_reference.data(), eye_reference.size());
+      bgfx::setUniform(lip_tracking_, lip_tracking.data(), lip_tracking.size());
       if (draw.masked_blend) {
         const auto& blend = *draw.masked_blend;
         const std::array flips{flip(origin(draw.image_slot)), flip(origin(blend.incoming_image_slot)),
@@ -705,6 +931,71 @@ private:
         }
         bgfx::setUniform(occlusion_, depth_uniforms.data(), depth_uniforms.size());
         bgfx::setTexture(3, depth_sampler_, depth_texture, kSamplerFlags);
+        std::array<std::array<float, 4>, 8> beauty_uniforms{};
+        std::array<std::array<float, 4>, 3> eye_uniforms{};
+        if (const auto& face = draw.face_beauty) {
+          const auto& uv = face->texture_to_face_uv;
+          const auto inverse = avkit::detail::InverseAffine(uv);
+          beauty_uniforms[0] = {uv.m11, uv.m21, uv.translate_x, face->smoothing};
+          beauty_uniforms[1] = {uv.m12, uv.m22, uv.translate_y, face->v_face};
+          beauty_uniforms[2] = {inverse.m11, inverse.m21, inverse.translate_x, 0};
+          beauty_uniforms[3] = {inverse.m12, inverse.m22, inverse.translate_y, 0};
+          for (std::size_t i = 0; i != face->detail_regions.size(); ++i) {
+            const auto& region = face->detail_regions[i];
+            beauty_uniforms[i + 4] = {region.x, region.y, region.width, region.height};
+          }
+          beauty_uniforms[7] = {std::hypot(inverse.m11, inverse.m21) * .018F,
+                                std::hypot(inverse.m12, inverse.m22) * .018F, 0, 0};
+          for (std::size_t i = 0; i != face->eyes.size(); ++i) {
+            const auto& eye = face->eyes[i];
+            if (eye.strength <= 0) continue;
+            eye_uniforms[i] = {eye.center.x, eye.center.y, 1 / eye.radius.x, 1 / eye.radius.y};
+            eye_uniforms[2][i] = eye.strength;
+          }
+        }
+        bgfx::setUniform(beauty_, beauty_uniforms.data(), beauty_uniforms.size());
+        bgfx::setUniform(eye_warp_, eye_uniforms.data(), eye_uniforms.size());
+        std::array<std::array<float, 4>, 13> skin_uniforms{};
+        if (const auto& face = draw.face_beauty; face && face->skin && face->skin->strength > 0) {
+          const auto& skin = *face->skin;
+          const auto& outline = skin.outline;
+          float area = 0;
+          for (std::size_t i = 0; i != outline.size(); ++i) {
+            const auto& a = outline[i];
+            const auto& b = outline[(i + 1) % outline.size()];
+            area += a.x * b.y - a.y * b.x;
+          }
+          if (std::abs(area) > .001F) {
+            skin_uniforms[0] = {skin.strength, skin.luma, skin.chroma, 0};
+            const auto winding = area > 0 ? 1.0F : -1.0F;
+            // Inward edge planes give a conservative inset even on a foreshortened profile.
+            for (std::size_t i = 0; i != outline.size(); ++i) {
+              const auto& a = outline[i];
+              const auto edge = outline[(i + 1) % outline.size()] - a;
+              const auto length = std::hypot(edge.x, edge.y);
+              if (length <= .001F) {
+                skin_uniforms[i + 1][2] = 1.0F;
+                continue;
+              }
+              const Point normal{-edge.y * winding / length, edge.x * winding / length};
+              skin_uniforms[i + 1] = {normal.x, normal.y, -(normal.x * a.x + normal.y * a.y), 0};
+            }
+          }
+        }
+        bgfx::setUniform(skin_brightening_, skin_uniforms.data(), skin_uniforms.size());
+        std::array<std::array<float, 4>, 22> lipstick{};
+        if (const auto& face = draw.face_beauty; face && face->lips) {
+          const auto& lips = *face->lips;
+          lipstick[0] = {lips.color.red, lips.color.green, lips.color.blue, lips.strength};
+          lipstick[1] = {lips.bounds.x, lips.bounds.y, lips.bounds.width, lips.bounds.height};
+          const auto pack = [&](const auto& points, std::size_t first) {
+            for (std::size_t i = 0; i != points.size(); i += 2)
+              lipstick[first + i / 2] = {points[i].x, points[i].y, points[i + 1].x, points[i + 1].y};
+          };
+          pack(lips.outer, 2);
+          pack(lips.inner, 12);
+        }
+        bgfx::setUniform(lipstick_, lipstick.data(), lipstick.size());
       }
       bgfx::setVertexBuffer(0, top_left_);
       std::uint64_t state = BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_PT_TRISTRIP;
@@ -721,6 +1012,15 @@ private:
   ImageInfo image_;
   std::unique_ptr<detail::BgfxTextureBridge> bridge_;
   bgfx::TextureHandle completion_ = BGFX_INVALID_HANDLE;
+  PixelSize analysis_size_{};
+  Target analysis_target_;
+  bgfx::TextureHandle analysis_readback_ = BGFX_INVALID_HANDLE;
+  Target async_analysis_target_;
+  PixelSize async_analysis_size_{};
+  std::shared_ptr<Bytes> analysis_bytes_;
+  std::unique_ptr<detail::BgfxAnalysisReadback> analysis_transfer_;
+  std::optional<AnalysisJob> async_analysis_;
+  bool analysis_transfer_unavailable_{};
   std::deque<Target> targets_;
   std::vector<Target> offscreen_targets_;
   std::map<std::uint16_t, std::weak_ptr<const UploadedTexture>> uploads_;
@@ -733,12 +1033,20 @@ private:
   bgfx::UniformHandle incoming_sampler_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle mask_sampler_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle depth_sampler_ = BGFX_INVALID_HANDLE;
+  bgfx::UniformHandle face_sampler_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle input_flips_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle input_color_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle mask_parameters_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle mask_region_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle sampling_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle occlusion_ = BGFX_INVALID_HANDLE;
+  bgfx::UniformHandle beauty_ = BGFX_INVALID_HANDLE;
+  bgfx::UniformHandle eye_warp_ = BGFX_INVALID_HANDLE;
+  bgfx::UniformHandle eye_reference_ = BGFX_INVALID_HANDLE;
+  bgfx::UniformHandle skin_brightening_ = BGFX_INVALID_HANDLE;
+  bgfx::UniformHandle face_reference_ = BGFX_INVALID_HANDLE;
+  bgfx::UniformHandle lipstick_ = BGFX_INVALID_HANDLE;
+  bgfx::UniformHandle lip_tracking_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle destination_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle off_diagonal_ = BGFX_INVALID_HANDLE;
   bgfx::VertexBufferHandle top_left_ = BGFX_INVALID_HANDLE;
@@ -750,6 +1058,22 @@ private:
 
 SubmitResult detail::SubmitBgfxPasses(RenderBackend& backend, const PassRequest& request) {
   return dynamic_cast<BgfxBackend&>(backend).SubmitPasses(request);
+}
+
+std::shared_ptr<detail::PendingAnalysisImage> detail::QueueBgfxAnalysis(RenderBackend& backend, const Texture& texture,
+                                                                        SourceSampling sampling, PixelSize size) {
+  if (auto* bgfx = dynamic_cast<BgfxBackend*>(&backend)) return bgfx->QueueAnalysis(texture, sampling, size);
+  return {};
+}
+
+void detail::PollBgfxAnalysis(RenderBackend& backend) {
+  if (auto* bgfx = dynamic_cast<BgfxBackend*>(&backend)) bgfx->PollAnalysis();
+}
+
+std::optional<ImagePixels> detail::ReadBgfxAnalysis(RenderBackend& backend, const Texture& texture,
+                                                   SourceSampling sampling, PixelSize size) {
+  if (auto* bgfx = dynamic_cast<BgfxBackend*>(&backend)) return bgfx->ReadAnalysis(texture, sampling, size);
+  return std::nullopt;
 }
 
 std::unique_ptr<RenderBackend> detail::CreateBgfxBackend(ImageInfo target, const bgfx::Init& init,

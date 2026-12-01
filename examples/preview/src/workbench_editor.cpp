@@ -30,6 +30,7 @@ bool Before(media::MediaTimestamp a, media::MediaTimestamp b) { return a.Compare
 constexpr float kRulerHeight = 28.0F;
 constexpr float kLaneHeader = 64.0F;
 constexpr float kTimelineGutter = 14.0F;
+constexpr float kEditorToolbarHeight = 58.0F;
 constexpr double kMaxZoom = 3.0;
 
 float LaneHeight(media::TrackKind kind) {
@@ -40,7 +41,10 @@ float LaneHeight(media::TrackKind kind) {
 
 enum class EditorTools { Main, Clip, Media, Audio, Captions, Stickers, PictureInPicture, Overlay, Canvas };
 enum class OverlayPage { Font, Style, Background, Position };
-enum class EditorPanel { None, Overlay, Picture, Audio, Stickers };
+enum class EditorPanel { None, Overlay, Picture, Audio, Stickers, Beauty };
+enum class PicturePage { Display, Position, Alignment };
+enum class BeautyPage { Categories, Skin, Shape, Makeup, Smoothing, Brightening, VFace, EyeEnlargement, Lipstick };
+enum class AudioPage { Volume, Fades, Voice };
 
 struct OverlayCue {
   InstanceId id;
@@ -730,22 +734,65 @@ View GeometryFields(State<GeometryInput> fields, Rect bounds, PixelSize project_
   }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
-View EditorRow(const ThemeSpec& theme, View controls, std::function<void()> done, bool valid = true) {
-  return Row{
-    std::move(controls).With(Grow()),
-    WorkbenchTool(app::images::icons_confirm, "完成编辑", theme, std::move(done), valid, false)
-        .With(Frame{.width = 44.0F, .height = 44.0F}),
-  }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Center));
+template <typename Page>
+View EditorTab(const ThemeSpec& theme, const char* label, State<Page> page, Page destination,
+               std::function<void()> on_select = {}) {
+  return WorkbenchTab(label, theme, [page, destination, on_select = std::move(on_select)] {
+    page = destination;
+    if (on_select) on_select();
+  }, page.Get() == destination)
+      .With(Frame{.min_width = 44.0F}, Grow(),
+            Semantics{.role = SemanticRole::Button, .label = label, .selected = page.Get() == destination});
 }
 
-View EditorDock(const ThemeSpec& theme, View controls, View details = {}, std::optional<float> detail_height = {}) {
-  if (details || detail_height) {
-    details = ScrollView(std::move(details)).With(Frame{.height = detail_height, .max_height = 150.0F});
-  }
+View EditorChoice(const ThemeSpec& theme, const char* label, std::function<void()> action, bool selected) {
+  return WorkbenchControl(Button(label).OnClick(std::move(action)).With(Semantics{.selected = selected}),
+      theme, selected ? WorkbenchActionTone::Primary : WorkbenchActionTone::Surface, true).With(Grow());
+}
+
+View EditorToolbar(View actions, View back) {
+  return Row {
+    back,
+    std::move(actions).With(Grow()),
+  }.With(Frame{.height = kEditorToolbarHeight}, Padding(EdgeInsets::Symmetric(6.0F, 0.0F)),
+         CrossAlign(CrossAxisAlignment::Center));
+}
+
+View EditorExitDialog(const ThemeSpec& theme, bool saved_before, std::function<void()> stay,
+                      std::function<void()> discard, std::function<void()> save) {
   return Column{
-    std::move(controls),
-    std::move(details),
-  }.With(Padding(EdgeInsets::Symmetric(12.0F, 4.0F)), Spacing(4.0F),
+    Text("离开剪辑？", TextRole::Title),
+    Text("当前工程有未保存的修改。").With(Foreground(theme.colors.on_surface_variant)),
+    Row{
+      WorkbenchControl(Button("继续编辑").OnClick(std::move(stay)), theme, WorkbenchActionTone::Surface, true),
+      Spacer(),
+      WorkbenchControl(Button(saved_before ? "丢弃修改" : "丢弃草稿").OnClick(std::move(discard)), theme,
+                       WorkbenchActionTone::Quiet, true),
+      WorkbenchControl(Button("保存并离开").OnClick(std::move(save)), theme, WorkbenchActionTone::Primary, true),
+    }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
+  }.With(Frame{.width = 400.0F}, Padding(16.0F), Spacing(12.0F),
+         CrossAlign(CrossAxisAlignment::Stretch), Background(theme.colors.surface_container),
+         CornerRadius(theme.shapes.medium));
+}
+
+View EditorDock(const ThemeSpec& theme, View header, std::function<void()> done, View details = {},
+                bool valid = true, View tabs = {}) {
+  const float detail_height = tabs ? 114.0F : 88.0F;
+  View content;
+  if (details) {
+    content = ScrollView(std::move(details).With(Padding(EdgeInsets{.top = 6.0F})))
+        .With(Frame{.height = detail_height});
+  }
+  return Column {
+    Row {
+      std::move(header).With(Grow()),
+      WorkbenchTool(app::images::icons_confirm, "完成编辑", theme, std::move(done), valid, false)
+          .With(Frame{.width = 44.0F, .height = 44.0F}),
+    }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Center)),
+    tabs,
+    content ? View(Divider()) : View{},
+    content,
+  }.With(Padding(EdgeInsets::Symmetric(12.0F, 6.0F)), Spacing(4.0F),
         Background(theme.colors.surface_container_low), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
@@ -1267,7 +1314,8 @@ View StickerCatalog(std::function<void(const WorkbenchSticker&)> select) {
 }
 
 [[huxerui::composable]]
-View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
+View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage>> exit_target,
+                     std::function<void(WorkbenchPage)> show_page) {
   const auto& theme = UseTheme();
   const bool wide = UseViewportClass() == ViewportClass::Expanded;
   const auto sheets = UseBottomSheet();
@@ -1285,6 +1333,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   const auto overlay_artwork_draft = UseState(Rect{0, 0, 1, 1});
   const auto picture_draft = UseState(Rect{});
   const auto fill_draft = UseState(false);
+  const auto picture_page = UseState(PicturePage::Display);
   const auto dragging = UseState(std::optional<WorkbenchDrag>{});
   const auto presented = UseState(std::optional<WorkbenchFrame>{});
   const auto pressed_corner = UseState(std::optional<CanvasCorner>{});
@@ -1293,9 +1342,15 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   const auto fade_in_draft = UseState(0.0F);
   const auto fade_out_draft = UseState(0.0F);
   const auto robot_draft = UseState(false);
+  const auto audio_page = UseState(AudioPage::Volume);
+  const auto beauty_draft = UseState(FaceBeauty{});
+  const auto beauty_page = UseState(BeautyPage::Categories);
+  const auto edit_base = UseState(std::shared_ptr<const ProjectSnapshot>{});
+  const auto prepared_edit = UseState(std::shared_ptr<const PreparedEdit>{});
   const auto transport = EditorTransport{UseState(0.0), UseState(std::optional<double>{}), UseState(false)};
   const auto crop_transport = EditorTransport{UseState(0.0), UseState(std::optional<double>{}), UseState(false)};
   const auto crop_page = UseState(std::optional<CropPage>{});
+  const auto crop_draft = UseState(SourceCrop{});
   const auto timeline_left = UseState(0.0);
   const auto timeline_zoom = UseState(0.0);
   const auto track_scroll = UseState(0.0F);
@@ -1307,10 +1362,20 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   const bool has_media = project && project->Range().end.ticks > 0;
   const bool has_file_media = HasWorkbenchMedia();
   const bool allowed = !context.busy.Get();
-  const auto close_panel = [panel, window_handle] {
+  const auto back = [context, exit_target] {
+    if (!exit_target.Get() && !context.busy.Get()) exit_target = WorkbenchPage::Home;
+  };
+  const auto close_panel = [panel, window_handle, edit_base, prepared_edit] {
     if (panel.Get() == EditorPanel::None) return;
     window_handle.HideKeyboard();
+    edit_base = nullptr;
+    prepared_edit = nullptr;
     panel = EditorPanel::None;
+  };
+  const auto begin_panel_edit = [context, edit_base, prepared_edit] {
+    const auto next = context.document.Get();
+    edit_base = next ? next->project->Snapshot() : nullptr;
+    prepared_edit = nullptr;
   };
   const auto select_target = [selected, selected_overlay, close_panel](std::optional<EditTarget> target) {
     close_panel();
@@ -1323,17 +1388,26 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   };
   const auto edit = [context](auto change) {
     auto next = context.document.Get();
-    if (!next || context.busy.Get()) return;
+    if (!next || context.busy.Get()) return false;
     try {
-      context.message = std::string{};
       if (change(*next->project)) {
         next->revision = next->project->Snapshot();
-        next->dirty = true;
         context.document = std::move(next);
       }
+      return true;
     } catch (const std::exception& error) {
-      context.message = std::string(error.what());
+      context.ReportError("无法应用编辑", error.what());
+      return false;
     }
+  };
+  const auto commit_prepared = [edit, edit_base, prepared_edit](const auto& matches, const auto& changes) {
+    return edit([&](Project& value) {
+      const auto current = value.Snapshot();
+      if (current != edit_base.Get()) throw std::invalid_argument("工程已更改，请重新打开编辑面板");
+      const auto prepared = prepared_edit.Get();
+      if (prepared && matches(*prepared->Snapshot())) return value.CommitEdit(*prepared) != current;
+      return value.CommitEdit(value.PrepareEdit(changes)) != current;
+    });
   };
 
   const auto missing = UseState(std::vector<ResourceRef>{});
@@ -1392,8 +1466,8 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       if (imported) context.document = std::move(next);
       if (!first_failure.empty()) {
         const auto failed = assets.size() - imported;
-        context.message = "已导入 " + std::to_string(imported) + " 个，失败 " + std::to_string(failed) + " 个。\n" +
-                          first_failure;
+        context.ReportError(imported ? "部分素材无法导入" : "无法导入素材",
+            "已导入 " + std::to_string(imported) + " 个，失败 " + std::to_string(failed) + " 个。\n" + first_failure);
       }
     });
   };
@@ -1448,7 +1522,6 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
             auto next = context.document.Get();
             if (!next) return;
             next->revision = next->project->Edit([&](ProjectEdit& draft) { draft.Relink(key, std::move(file)); });
-            next->dirty = true;
             context.document = std::move(next);
           };
           if (video) {
@@ -1515,6 +1588,11 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     transport.position = time;
     transport.seek = time;
   };
+  const auto show_edit_range = [transport, move_to](TimeRange range) {
+    const auto start = Seconds(range.start), end = Seconds(range.end);
+    const auto at = transport.position.Get();
+    if (at < start || at >= end) move_to(start);
+  };
   auto active_section = section.Get();
   if (active_section == EditorTools::Canvas && !has_media) active_section = EditorTools::Main;
   const auto current = selection ? EditorTools::Clip : overlay_selection ? EditorTools::Overlay : active_section;
@@ -1575,48 +1653,72 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   const auto inset = selection && selected_kind == media::TrackKind::Video && lanes.front().track &&
       std::ranges::find(lanes.front().track->clips, selection->id, &TimelineClip::id) == lanes.front().track->clips.end();
   const auto source_size = inset ? WorkbenchVideoSize(*project, *selection) : std::nullopt;
+  std::function<bool()> finish_panel;
+  bool panel_changed = false;
   const auto layout = [=] {
     if (!selection) return;
     const auto bounds = inset ? FitWorkbenchInset(selection->destination, project->canvas_size, source_size) : selection->destination;
     picture_draft = bounds;
     fill_draft = inset || selection->fill;
     geometry = GeometryValues(bounds, project->canvas_size);
+    picture_page = inset ? PicturePage::Position : PicturePage::Display;
     panel = EditorPanel::Picture;
   };
   const auto picture_editor = [&]() -> View {
     if (!selection || selected_kind != media::TrackKind::Video) return {};
     const auto basis = picture_draft.Get();
     const auto bounds = ReadGeometry(geometry.Get(), basis, project->canvas_size);
+    panel_changed = !bounds || selection->destination != *bounds || selection->fill != fill_draft.Get();
     const auto apply = [=] {
-      if (!bounds) return;
-      edit([&](Project& value) {
+      if (!bounds) return false;
+      if (!edit([&](Project& value) {
         if (selection->destination == *bounds && selection->fill == fill_draft.Get()) return false;
         value.Edit([&](ProjectEdit& draft) {
           draft.SetLayout(selection->id, *bounds);
           draft.SetClipFill(selection->id, fill_draft.Get());
         });
         return true;
-      });
+      })) return false;
       close_panel();
+      return true;
     };
+    finish_panel = apply;
     const auto option = [&](const char* title, Rect rect) {
       const auto fitted = inset ? FitWorkbenchInset(rect, project->canvas_size, source_size) : rect;
-      return WorkbenchTab(title, theme, [picture_draft, geometry, fitted, project_canvas_size = project->canvas_size] {
+      return EditorChoice(theme, title, [picture_draft, geometry, fitted, project_canvas_size = project->canvas_size] {
         picture_draft = fitted;
         geometry = GeometryValues(fitted, project_canvas_size);
-      }, bounds == fitted).With(Grow());
+      }, bounds == fitted);
     };
-    auto fields = GeometryFields(geometry, basis, project->canvas_size, theme);
-    auto choices = Row{option("左上", kWorkbenchInsetPositions[2]), option("右上", kWorkbenchInsetPositions[0]),
-                       option("左下", kWorkbenchInsetPositions[3]), option("右下", kWorkbenchInsetPositions[1])}.With(Spacing(3.0F));
-    if (inset) return EditorDock(theme, EditorRow(theme, std::move(fields), apply, bounds.has_value()), std::move(choices));
-    return EditorDock(theme, EditorRow(theme, Row{
-        WorkbenchTab("适应", theme, [fill_draft] { fill_draft = false; }, !fill_draft.Get()).With(Grow()),
-        WorkbenchTab("铺满", theme, [fill_draft] { fill_draft = true; }, fill_draft.Get()).With(Grow()),
-        option("全画布", {0, 0, 1, 1}),
-      }.With(Spacing(6.0F)), apply, bounds.has_value()), Column{
-      std::move(fields), std::move(choices),
-    }.With(Spacing(9.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+    View details;
+    switch (picture_page.Get()) {
+      case PicturePage::Display:
+        details = Row {
+          EditorChoice(theme, "适应", [fill_draft] { fill_draft = false; }, !fill_draft.Get()),
+          EditorChoice(theme, "铺满", [fill_draft] { fill_draft = true; }, fill_draft.Get()),
+        }.With(Spacing(6.0F));
+        break;
+      case PicturePage::Position:
+        details = GeometryFields(geometry, basis, project->canvas_size, theme);
+        break;
+      case PicturePage::Alignment:
+        details = Column {
+          Row {
+            option("左上", kWorkbenchInsetPositions[2]), option("右上", kWorkbenchInsetPositions[0]),
+            option("左下", kWorkbenchInsetPositions[3]), option("右下", kWorkbenchInsetPositions[1]),
+          }.With(Spacing(6.0F)),
+          !inset ? View(Row {
+            option("全画布", {0, 0, 1, 1}),
+            Spacer(),
+          }.With(Spacing(6.0F))) : View{},
+        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
+        break;
+    }
+    return EditorDock(theme, Row {
+      !inset ? EditorTab(theme, "显示", picture_page, PicturePage::Display) : View{},
+      EditorTab(theme, "位置", picture_page, PicturePage::Position),
+      EditorTab(theme, "对齐", picture_page, PicturePage::Alignment),
+    }.With(Spacing(2.0F)), apply, details, bounds.has_value());
   };
   // Two preview frames also align to the supported 44.1 and 48 kHz PCM grids.
   const auto now = media::MediaTimestamp{std::llround(position * 12.0), 12};
@@ -1630,6 +1732,108 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     }
   }
   const auto audio_clip = selected_kind == media::TrackKind::Audio ? selection : linked;
+  const bool can_adjust_beauty = selection && selected_kind == media::TrackKind::Video;
+  const auto adjust_beauty = [=] {
+    if (!can_adjust_beauty) return;
+    begin_panel_edit();
+    beauty_draft = selection->beauty;
+    beauty_page = BeautyPage::Categories;
+    show_edit_range(selection->placement.timeline);
+    panel = EditorPanel::Beauty;
+  };
+  const auto finish_beauty = [=] {
+    if (!can_adjust_beauty) return false;
+    const auto id = selection->id;
+    const auto beauty = beauty_draft.Get();
+    if (!commit_prepared([&](const ProjectSnapshot& snapshot) {
+          return std::ranges::any_of(snapshot.tracks, [&](const auto& track) {
+            const auto clip = std::ranges::find(track.clips, id, &TimelineClip::id);
+            return clip != track.clips.end() && clip->beauty == beauty;
+          });
+        }, [&](ProjectEdit& draft) { draft.SetFaceBeauty(id, beauty); })) return false;
+    close_panel();
+    return true;
+  };
+  const auto back_beauty = [beauty_page, finish_beauty] {
+    switch (beauty_page.Get()) {
+      case BeautyPage::Categories: finish_beauty(); break;
+      case BeautyPage::Skin:
+      case BeautyPage::Shape:
+      case BeautyPage::Makeup: beauty_page = BeautyPage::Categories; break;
+      case BeautyPage::Smoothing:
+      case BeautyPage::Brightening: beauty_page = BeautyPage::Skin; break;
+      case BeautyPage::VFace:
+      case BeautyPage::EyeEnlargement: beauty_page = BeautyPage::Shape; break;
+      case BeautyPage::Lipstick: beauty_page = BeautyPage::Makeup; break;
+    }
+  };
+  const auto beauty_editor = [&]() -> View {
+    if (!can_adjust_beauty) return {};
+    const auto page = beauty_page.Get();
+    const auto tool = [&](ImageResource icon, const char* label, BeautyPage destination) {
+      return WorkbenchTool(icon, label, theme, [beauty_page, destination] { beauty_page = destination; },
+                           allowed, true, page == destination)
+          .With(Frame{.min_width = 60.0F, .min_height = 53.0F});
+    };
+    const auto slider = [&](const char* label, float FaceBeauty::* field) {
+      const auto amount = beauty_draft.Get().*field;
+      return EditorSlider(theme, label, std::to_string(std::lround(amount * 100)), amount, 0.0F, 1.0F,
+          [beauty_draft, field](float next) {
+            beauty_draft.Update([&](auto& beauty) { beauty.*field = next; });
+          });
+    };
+    std::vector<View> actions;
+    View details;
+    switch (page) {
+      case BeautyPage::Categories:
+        actions = {
+          tool(app::images::icons_beauty_skin, "肤质", BeautyPage::Skin),
+          tool(app::images::icons_beauty_face, "塑形", BeautyPage::Shape),
+          tool(app::images::icons_beauty_makeup, "美妆", BeautyPage::Makeup),
+        };
+        break;
+      case BeautyPage::Skin:
+      case BeautyPage::Smoothing:
+      case BeautyPage::Brightening:
+        actions.push_back(tool(app::images::icons_beauty_smoothing, "磨皮", BeautyPage::Smoothing));
+        actions.push_back(tool(app::images::icons_beauty_brightening, "美白", BeautyPage::Brightening));
+        if (page == BeautyPage::Smoothing) details = slider("磨皮", &FaceBeauty::smoothing);
+        else if (page == BeautyPage::Brightening) details = slider("美白", &FaceBeauty::brightening);
+        break;
+      case BeautyPage::Shape:
+      case BeautyPage::VFace:
+      case BeautyPage::EyeEnlargement:
+        actions.push_back(tool(app::images::icons_beauty_v_face, "V 脸", BeautyPage::VFace));
+        actions.push_back(tool(app::images::icons_beauty_eye, "大眼", BeautyPage::EyeEnlargement));
+        if (page == BeautyPage::VFace) details = slider("V 脸", &FaceBeauty::v_face);
+        else if (page == BeautyPage::EyeEnlargement) details = slider("大眼", &FaceBeauty::eye_enlargement);
+        break;
+      case BeautyPage::Makeup:
+      case BeautyPage::Lipstick:
+        actions.push_back(tool(app::images::icons_beauty_lipstick, "口红", BeautyPage::Lipstick));
+        if (page == BeautyPage::Makeup) break;
+        details = Column {
+          WorkbenchLipstickPalette(theme, beauty_draft->lipstick.color, [beauty_draft](Color color) {
+            beauty_draft.Update([&](auto& value) {
+              value.lipstick.color = color;
+              if (value.lipstick.strength == 0) value.lipstick.strength = 0.6F;
+            });
+          }),
+          EditorSlider(theme, "口红", std::to_string(std::lround(beauty_draft->lipstick.strength * 100)),
+              beauty_draft->lipstick.strength, 0.0F, 1.0F, [beauty_draft](float strength) {
+                beauty_draft.Update([&](auto& value) { value.lipstick.strength = strength; });
+              }),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
+        break;
+    }
+    auto toolbar = EditorToolbar(
+        ScrollView(Row(std::move(actions)).With(Spacing(2.0F))).ScrollAxis(Axis::Horizontal),
+        WorkbenchBack("返回上一级", theme, back_beauty, allowed));
+    return Column {
+      details ? View(std::move(details).With(Padding(EdgeInsets::Symmetric(12.0F, 8.0F)))) : View{},
+      toolbar,
+    }.With(Background(theme.colors.surface_container_low), CrossAlign(CrossAxisAlignment::Stretch));
+  };
   const auto adjust_audio = [=] {
     if (!audio_clip) return;
     const auto clip = *audio_clip;
@@ -1639,47 +1843,75 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     fade_out_draft = static_cast<float>(Seconds(clip.audio_mix.fade_out));
     const auto& owner = selected_kind == media::TrackKind::Video ? *selection : clip;
     robot_draft = owner.voice_effect == VoiceEffect::Robot;
+    audio_page = AudioPage::Volume;
     panel = EditorPanel::Audio;
   };
   const auto audio_editor = [&]() -> View {
     if (!audio_clip) return {};
     const auto clip = *audio_clip;
+    const auto original_voice = selected_kind == media::TrackKind::Video ? selection->voice_effect : clip.voice_effect;
     const auto row = [&](const char* label, State<float> value, float high) {
       return EditorSlider(theme, label, WorkbenchSeconds(value.Get()), value.Get(), 0.0F, high,
                           [value](float next) { value = next; });
     };
+    auto mix = clip.audio_mix;
+    mix.gain = gain_draft.Get();
+    mix.muted = mute_draft.Get();
+    if (fade_in_draft.Get() != static_cast<float>(Seconds(mix.fade_in))) {
+      mix.fade_in = {std::llround(fade_in_draft.Get() * 1000), 1000};
+      mix.fade_in_elapsed = {};
+    }
+    if (fade_out_draft.Get() != static_cast<float>(Seconds(mix.fade_out))) {
+      mix.fade_out = {std::llround(fade_out_draft.Get() * 1000), 1000};
+      mix.fade_out_remaining = {};
+    }
+    const auto voice = robot_draft.Get() ? std::optional{VoiceEffect::Robot} : std::nullopt;
+    const bool changed = mix != clip.audio_mix || voice != original_voice;
+    panel_changed = changed;
     const auto apply = [=](bool detach) {
-      edit([&](Project& value) {
+      if ((detach || changed) && !edit([&](Project& value) {
         value.Edit([&](ProjectEdit& draft) {
-          auto mix = clip.audio_mix;
-          mix.gain = gain_draft.Get();
-          mix.muted = mute_draft.Get();
-          if (fade_in_draft.Get() != static_cast<float>(Seconds(mix.fade_in))) {
-            mix.fade_in = {std::llround(fade_in_draft.Get() * 1000), 1000};
-            mix.fade_in_elapsed = {};
-          }
-          if (fade_out_draft.Get() != static_cast<float>(Seconds(mix.fade_out))) {
-            mix.fade_out = {std::llround(fade_out_draft.Get() * 1000), 1000};
-            mix.fade_out_remaining = {};
-          }
           draft.SetAudioMix(clip.id, mix);
-          draft.SetVoiceEffect(clip.id, robot_draft.Get() ? std::optional{VoiceEffect::Robot} : std::nullopt);
+          draft.SetVoiceEffect(clip.id, voice);
           if (detach) draft.BindAudio(clip.id, std::nullopt);
         });
         return true;
-      });
+      })) return false;
       close_panel();
+      return true;
     };
-    return EditorDock(theme, EditorRow(theme, row("音量", gain_draft, 2.0F), [apply] { apply(false); }), Column{
-      row("淡入", fade_in_draft, 5.0F),
-      row("淡出", fade_out_draft, 5.0F),
-      Row{
-        WorkbenchControl(Button(mute_draft.Get() ? "取消静音" : "静音").OnClick([=] { mute_draft = !mute_draft.Get(); }), theme),
-        WorkbenchControl(Button(robot_draft.Get() ? "机器人变声" : "变声")
-            .OnClick([=] { robot_draft = !robot_draft.Get(); }), theme),
-      }.With(Spacing(6.0F)),
-      clip.audio_of ? WorkbenchControl(Button("分离原声").OnClick([apply] { apply(true); }), theme) : View{},
-    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+    finish_panel = [apply] { return apply(false); };
+    View details;
+    switch (audio_page.Get()) {
+      case AudioPage::Volume:
+        details = Column {
+          EditorSlider(theme, "音量", std::to_string(std::lround(gain_draft.Get() * 100)) + "%",
+              gain_draft.Get(), 0.0F, 2.0F, [gain_draft](float gain) { gain_draft = gain; }),
+          Row {
+            EditorChoice(theme, "静音", [mute_draft] { mute_draft = !mute_draft.Get(); }, mute_draft.Get()),
+            clip.audio_of ? WorkbenchControl(Button("分离原声").OnClick([apply] { apply(true); }), theme,
+                WorkbenchActionTone::Surface, true).With(Grow()) : View(Spacer()),
+          }.With(Spacing(6.0F)),
+        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
+        break;
+      case AudioPage::Fades:
+        details = Column {
+          row("淡入", fade_in_draft, 5.0F),
+          row("淡出", fade_out_draft, 5.0F),
+        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
+        break;
+      case AudioPage::Voice:
+        details = Row {
+          EditorChoice(theme, "原声", [robot_draft] { robot_draft = false; }, !robot_draft.Get()),
+          EditorChoice(theme, "机器人", [robot_draft] { robot_draft = true; }, robot_draft.Get()),
+        }.With(Spacing(6.0F));
+        break;
+    }
+    return EditorDock(theme, Row {
+      EditorTab(theme, "音量", audio_page, AudioPage::Volume),
+      EditorTab(theme, "淡化", audio_page, AudioPage::Fades),
+      EditorTab(theme, "变声", audio_page, AudioPage::Voice),
+    }.With(Spacing(2.0F)), finish_panel, details);
   };
   const auto has_transition = [&](ClipId id) { return ParticipatesInTransition(*project, id); };
   const bool can_layout = selection && selected_kind == media::TrackKind::Video && !has_transition(selection->id);
@@ -1890,13 +2122,15 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
         move_to(transport.position.Get() - event.delta_x * span / 350.0);
         return true;
       });
-  const bool strip_failed = samples && !samples->error.empty();
-  View timeline_panel = Stack{
-    std::move(tracks),
-    strip_failed ? View(Text(samples->error).LineLimit(1).Overflow(TextOverflow::Ellipsis)
-        .With(Padding(EdgeInsets::Symmetric(8.0F, 2.0F)), Background(theme.colors.surface_container_low))) : View{},
-  }.With(Frame{.height = pinned_height + auxiliary_visible}, Background(theme.colors.surface_container_low),
-         Align(HorizontalAlignment::Stretch, VerticalAlignment::End));
+  const auto strip_error = samples ? samples->error : std::string{};
+  const auto reported_strip_error = UseState(std::string{});
+  Lifecycle([context, reported_strip_error, strip_error] {
+    if (strip_error.empty() || reported_strip_error.Get() == strip_error) return;
+    reported_strip_error = strip_error;
+    context.Notify("部分缩略图或波形暂不可用");
+  }, strip_error);
+  View timeline_panel = std::move(tracks).With(Frame{.height = pinned_height + auxiliary_visible},
+      Background(theme.colors.surface_container_low));
 
   std::string clip_name;
   if (selection) {
@@ -1911,7 +2145,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       Text(WorkbenchTimelineTime(Seconds(selection->placement.timeline.start), true) + " – " +
            WorkbenchTimelineTime(Seconds(selection->placement.timeline.end), true))
           .Style(TextStyle{.font = Font::Monospace(11.0F), .foreground = theme.colors.on_surface_variant}),
-      WorkbenchControl(Button("画面布局").OnClick(layout)
+      WorkbenchControl(Button("画面").OnClick(layout)
           .With(Enabled(allowed && can_layout)), theme, WorkbenchActionTone::Surface, true),
       WorkbenchControl(Button(selection->placement.source.reverse ? "恢复正放" : "倒放").OnClick(reverse)
           .With(Enabled(allowed)), theme, WorkbenchActionTone::Surface, true),
@@ -1939,11 +2173,11 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
               .pag = PreviewPointText(cue.text), .role = OverlayRole::Subtitle});
         }
       });
-      next->dirty = true;
       context.document = std::move(next);
     });
   };
   const auto open_overlay = [=](const OverlayParams& params, const PagOverlay* pag, Rect artwork) {
+    begin_panel_edit();
     overlay_draft = params;
     pag_draft = pag ? *pag : PagOverlay{};
     const auto text = pag ? OverlayText(*pag, OverlayTextSlot(*pag, project.get())).text.value_or("") : std::string{};
@@ -1951,6 +2185,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     overlay_page = pag && IsPointText(*pag, project.get()) ? OverlayPage::Style : OverlayPage::Position;
     overlay_artwork_draft = artwork;
     geometry = GeometryValues(ArtworkBounds(OverlayRect(params), artwork), project->canvas_size);
+    show_edit_range(params.range);
     panel = EditorPanel::Overlay;
   };
   const auto add_overlay = [=](const WorkbenchSticker* sticker) {
@@ -1985,9 +2220,82 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     const auto* pag = project->overlays.FindPag(*overlay_id);
     open_overlay(*overlay_selection, pag ? &pag->pag : nullptr, overlay_artwork(*overlay_id));
   };
+  const auto read_overlay_params = [=]() -> std::optional<OverlayParams> {
+    if (!overlay_selection) return std::nullopt;
+    auto changed = overlay_draft.Get();
+    const auto artwork = overlay_artwork_draft.Get();
+    const auto basis = ArtworkBounds(OverlayRect(changed), artwork);
+    const auto entered = geometry.Get();
+    if (std::ranges::equal(entered, GeometryValues(basis, project->canvas_size), std::equal_to{},
+                           &TextEditingValue::text, &TextEditingValue::text)) return changed;
+    const auto bounds = ReadGeometry(entered, basis, project->canvas_size);
+    if (!bounds) return std::nullopt;
+    if (*bounds != basis) SetOverlayRect(changed, FrameFromArtwork(*bounds, artwork));
+    return changed;
+  };
+  const auto read_pag = [=] {
+    auto changed = pag_draft.Get();
+    if (selected_pag && overlay_role != OverlayRole::Sticker) {
+      const std::string slot(OverlayTextSlot(changed, project.get()));
+      if (text_draft->text != OverlayText(selected_pag->pag, slot).text.value_or(""))
+        EditOverlayText(changed, slot).text = text_draft->text;
+    }
+    return changed;
+  };
+  const auto finish_overlay = [=] {
+    const auto changed = read_overlay_params();
+    if (!changed) return false;
+    const auto pag = read_pag();
+    if (selected_pag && overlay_role != OverlayRole::Sticker) {
+      const PagOverlayInstance overlay{*overlay_id, *changed, pag, overlay_role};
+      if (!commit_prepared([&](const ProjectSnapshot& snapshot) {
+            const auto* candidate = snapshot.overlays.FindPag(overlay.id);
+            return candidate && *candidate == overlay;
+          }, [&](ProjectEdit& draft) { draft.SetOverlay(overlay); })) return false;
+    } else {
+      const bool content_changed = selected_pag && pag != selected_pag->pag;
+      if ((*changed != *overlay_selection || content_changed) && !edit([&](Project& value) {
+            value.Edit([&](ProjectEdit& draft) {
+              if (content_changed) draft.SetOverlay(PagOverlayInstance{*overlay_id, *changed, pag, overlay_role});
+              else draft.SetOverlayParams(*overlay_id, *changed);
+            });
+            return true;
+          })) return false;
+    }
+    close_panel();
+    return true;
+  };
+  const bool live_text = panel.Get() == EditorPanel::Overlay && selected_pag && overlay_role != OverlayRole::Sticker;
+  const bool live_beauty = panel.Get() == EditorPanel::Beauty && can_adjust_beauty;
+  const auto edit_clip = live_beauty ? std::optional{selection->id} : std::nullopt;
+  const auto edit_beauty = live_beauty ? beauty_draft.Get() : FaceBeauty{};
+  std::optional<PagOverlayInstance> edit_overlay;
+  if (live_text) {
+    if (auto params = read_overlay_params())
+      edit_overlay = PagOverlayInstance{*overlay_id, *params, read_pag(), overlay_role};
+  }
+  const auto base = edit_base.Get();
+  Lifecycle([context, project, base, prepared_edit, edit_clip, edit_beauty, edit_overlay] {
+    if ((!edit_clip && !edit_overlay) || base != project) return;
+    const auto next = context.document.Get();
+    if (!next || next->project->Snapshot() != base) return;
+    try {
+      prepared_edit = std::make_shared<const PreparedEdit>(next->project->PrepareEdit([&](ProjectEdit& draft) {
+        if (edit_clip) draft.SetFaceBeauty(*edit_clip, edit_beauty);
+        if (edit_overlay) draft.SetOverlay(*edit_overlay);
+      }));
+    } catch (const std::exception& failure) {
+      context.ReportError("无法预览当前编辑", failure.what());
+    }
+  }, project, base, edit_clip, edit_beauty, edit_overlay);
+  std::function<bool()> finish_preview_edit;
+  if (live_beauty) finish_preview_edit = finish_beauty;
+  else if (live_text) finish_preview_edit = finish_overlay;
   const auto overlay_editor = [&]() -> View {
     if (!overlay_selection) return {};
-    const auto original = *overlay_selection;
+    finish_panel = finish_overlay;
+    const auto changed = read_overlay_params();
+    panel_changed = !changed || *changed != *overlay_selection || (selected_pag && read_pag() != selected_pag->pag);
     const auto original_pag = selected_pag ? std::optional{selected_pag->pag} : std::nullopt;
     const bool text = original_pag && overlay_role != OverlayRole::Sticker;
     const bool styled_text = text && IsPointText(*original_pag, project.get());
@@ -2000,39 +2308,24 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     const auto artwork = overlay_artwork_draft.Get();
     const auto basis = ArtworkBounds(OverlayRect(overlay), artwork);
     const auto bounds = ReadGeometry(geometry.Get(), basis, project->canvas_size);
-    const auto apply = [=] {
-      if (!bounds) return;
-      auto changed = overlay_draft.Get();
-      if (*bounds != basis) SetOverlayRect(changed, FrameFromArtwork(*bounds, artwork));
-      auto changed_pag = pag_draft.Get();
-      if (text && text_draft->text != OverlayText(*original_pag, text_slot).text.value_or(""))
-        EditOverlayText(changed_pag, text_slot).text = text_draft->text;
-      const bool content_changed = original_pag && changed_pag != *original_pag;
-      edit([&](Project& value) {
-        if (changed == original && !content_changed) return false;
-        value.Edit([&](ProjectEdit& draft) {
-          if (content_changed) draft.SetOverlay(PagOverlayInstance{*overlay_id, changed, std::move(changed_pag), overlay_role});
-          else draft.SetOverlayParams(*overlay_id, changed);
-        });
-        return true;
-      });
-      close_panel();
-    };
     const auto tab = [&](const char* label, OverlayPage page) {
-      return WorkbenchTab(label, theme, [=] {
-        overlay_page = page;
+      return EditorTab(theme, label, overlay_page, page, [=] {
         if (!wide) window_handle.HideKeyboard();
-      }, overlay_page.Get() == page)
-          .With(Frame{.min_width = 36.0F}, Grow());
+      });
     };
     const auto slider = [&](const char* label, float value, float low, float high, std::function<void(float)> changed) {
       return EditorSlider(theme, label, WorkbenchSeconds(value, 2), value, low, high, std::move(changed));
     };
     if (!text) {
-      return EditorDock(theme, EditorRow(theme, GeometryFields(geometry, basis, project->canvas_size, theme), apply, bounds.has_value()),
-          slider("透明度", overlay.opacity, 0, 1, [overlay_draft](float alpha) {
-            overlay_draft.Update([&](OverlayParams& draft) { draft.opacity = alpha; });
-          }));
+      auto details = overlay_page.Get() == OverlayPage::Position
+          ? GeometryFields(geometry, basis, project->canvas_size, theme)
+          : slider("透明度", overlay.opacity, 0, 1, [overlay_draft](float alpha) {
+              overlay_draft.Update([&](OverlayParams& draft) { draft.opacity = alpha; });
+            });
+      return EditorDock(theme, Row {
+        tab("位置", OverlayPage::Position),
+        tab("样式", OverlayPage::Style),
+      }.With(Spacing(2.0F)), finish_panel, details, bounds.has_value());
     }
     const bool valid = bounds.has_value();
     const auto page = overlay_page.Get();
@@ -2056,7 +2349,8 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
         const bool selected = current.red == color.red && current.green == color.green && current.blue == color.blue;
         colors.push_back(View(Column{}.With(Frame{.width = 34.0F, .height = 34.0F}, Background(color),
             CornerRadius(17.0F), Border{selected ? theme.colors.primary : theme.colors.outline, selected ? 3.0F : 1.0F},
-            Semantics{.role = SemanticRole::Button, .label = name})).OnClick([pag_draft, color, background, text_slot] {
+            Semantics{.role = SemanticRole::Button, .label = name, .selected = selected}))
+            .OnClick([pag_draft, color, background, text_slot] {
               pag_draft.Update([&](PagOverlay& draft) {
                 auto& slot = EditOverlayText(draft, text_slot);
                 auto& paint = background ? slot.background : slot.foreground;
@@ -2071,11 +2365,11 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     View content;
     switch (page) {
       case OverlayPage::Font:
-        content = Row{
-          WorkbenchTab("系统字体", theme, [pag_draft, text_slot] {
+        content = Row {
+          EditorChoice(theme, "系统字体", [pag_draft, text_slot] {
             pag_draft.Update([&](PagOverlay& draft) { EditOverlayText(draft, text_slot).font.reset(); });
           }, !replacement.font),
-          WorkbenchTab("Preview Sans", theme, [pag_draft, text_slot] {
+          EditorChoice(theme, "Preview Sans", [pag_draft, text_slot] {
             pag_draft.Update([&](PagOverlay& draft) {
               EditOverlayText(draft, text_slot).font = ResourceRef{"preview-sans"};
             });
@@ -2110,12 +2404,8 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
         break;
     }
     const bool typing = editing_text && text_focused.Get() && window_handle.KeyboardBounds();
-    constexpr float text_details_height = 114.0F;
-    return EditorDock(theme, Column{
-      EditorRow(theme, EditorField(std::move(field), theme, true).With(Frame{.height = 40.0F}), apply, valid),
-      std::move(tabs),
-    }.With(CrossAlign(CrossAxisAlignment::Stretch)),
-        typing ? View{} : std::move(content), typing ? std::nullopt : std::optional{text_details_height});
+    return EditorDock(theme, EditorField(std::move(field), theme, true).With(Frame{.height = 40.0F}),
+        finish_panel, typing ? View{} : content, valid, tabs);
   };
   const auto remove_overlay = [=] {
     if (!overlay_selection) return;
@@ -2125,13 +2415,15 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     });
     select_target({});
   };
-  const auto save = [context] {
+  const auto save = [context, finish_preview_edit] {
+    if (finish_preview_edit && !finish_preview_edit()) return;
     RunWorkbenchAction(context, [context]() -> Task<void> {
       co_await SaveWorkbenchDocument(context);
-      context.message = std::string("工程已保存");
-    });
+      context.Notify("工程已保存");
+    }, "无法保存工程");
   };
-  const auto create = [context, enter, transport, timeline_left, timeline_zoom, track_scroll] {
+  const auto create = [context, enter, transport, timeline_left, timeline_zoom, track_scroll, finish_preview_edit] {
+    if (finish_preview_edit && !finish_preview_edit()) return;
     StartWorkbenchProject(context, [=] {
       enter(EditorTools::Main);
       transport.position = 0.0;
@@ -2145,12 +2437,13 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     return WorkbenchTool(icon, label, theme, std::move(action), allowed && enabled)
         .With(Frame{.min_width = 60.0F, .min_height = 53.0F});
   };
-  const auto open_project = [context, enter, transport, timeline_left, timeline_zoom, track_scroll] {
+  const auto open_project = [context, enter, transport, timeline_left, timeline_zoom, track_scroll, finish_preview_edit] {
+    if (finish_preview_edit && !finish_preview_edit()) return;
     RunWorkbenchAction(context, [=]() -> Task<void> {
       const auto file = co_await PickWorkbenchFile(context, WorkbenchProjectFilter(), "Projects", "project.avkit");
       if (!file) co_return;
       auto opened = co_await RunWorker([file = *file, resources = context.Inputs()] { return OpenWorkbenchProject(file, resources); });
-      if (const auto current = context.document.Get(); current && current->dirty)
+      if (const auto current = context.document.Get(); current && current->HasUnsavedChanges())
         co_await SaveWorkbenchDocument(context);
       context.document = std::move(opened);
       enter(EditorTools::Main);
@@ -2252,6 +2545,7 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
           draft.SetLayout(id, bounds);
           draft.SetClipFill(id, true);
           draft.SetClipRotation(id, selection->rotation_degrees);
+          draft.SetFaceBeauty(id, selection->beauty);
           if (selection->background) draft.SetBackground(id, selection->background);
           if (selection->source_crop) draft.SetSourceCrop(id, selection->source_crop);
           selection->stickers.ForEach([&](const auto& sticker) { draft.AddSticker(id, sticker); });
@@ -2268,16 +2562,27 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     case EditorPanel::Overlay: dock = overlay_editor(); break;
     case EditorPanel::Picture: dock = picture_editor(); break;
     case EditorPanel::Audio: dock = audio_editor(); break;
+    case EditorPanel::Beauty:
+      dock = beauty_editor();
+      if (live_beauty) {
+        panel_changed = beauty_draft.Get() != selection->beauty;
+        finish_panel = finish_beauty;
+      }
+      break;
     case EditorPanel::Stickers:
-      dock = EditorDock(theme, EditorRow(theme, StickerCatalog([add_overlay](const WorkbenchSticker& sticker) {
+      dock = EditorDock(theme, StickerCatalog([add_overlay](const WorkbenchSticker& sticker) {
         add_overlay(&sticker);
-      }), close_panel));
+      }), close_panel);
       break;
   }
   const bool dock_open = bool(dock);
-  const auto up = [current, dock_open, back, allowed, close_panel, select_target, enter, crop_page] {
+  const auto up = [current, dock_open, back, allowed, close_panel, select_target, enter, crop_page,
+                   finish_panel, live_text, live_beauty, back_beauty, window_handle] {
     if (!allowed) return;
     if (crop_page.Get()) crop_page = std::nullopt;
+    else if (live_text && window_handle.KeyboardBounds()) window_handle.HideKeyboard();
+    else if (live_beauty) back_beauty();
+    else if (finish_panel) finish_panel();
     else if (dock_open) close_panel();
     else if (current == EditorTools::Main) back();
     else if (current == EditorTools::Clip || current == EditorTools::Overlay) select_target({});
@@ -2308,6 +2613,11 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
     };
   }
   EditorMonitorViews monitor_views{std::move(canvas_controls), {}, {}};
+  if ((live_beauty || live_text) && base == project) {
+    if (const auto prepared = prepared_edit.Get()) monitor_views.prepared_preview = prepared->Snapshot();
+  }
+  monitor_views.finish_preview_edit = finish_preview_edit;
+  if (live_beauty) monitor_views.back_label = "返回上一级";
   if (wide) {
     if (overlay_selection) {
       inspector = WorkbenchPanel(Column {
@@ -2316,9 +2626,11 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
         WorkbenchControl(Button("删除").OnClick(remove_overlay), theme),
       }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)), theme);
     }
-    monitor_views.media = ScrollView(library).With(Frame{.width = 216.0F}, Background(theme.colors.surface_container_low));
+    monitor_views.media = ScrollView(library).With(Frame{.width = 216.0F}, Background(theme.colors.surface_container_low),
+                                                  CornerRadius(theme.shapes.medium), ClipChildren{});
     monitor_views.inspector = (dock_open ? std::move(dock) : View(ScrollView(std::move(inspector))))
-        .With(Frame{.width = 288.0F}, Background(theme.colors.surface_container_low));
+        .With(Frame{.width = 288.0F}, Background(theme.colors.surface_container_low),
+              CornerRadius(theme.shapes.medium), ClipChildren{});
   }
   const auto split_target = selection ? std::optional{EditTarget::ForClip(selection->id)}
       : overlay_selection ? std::optional{EditTarget::ForOverlay(*overlay_id)} : std::nullopt;
@@ -2343,7 +2655,6 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
   const auto open_crop = [=] {
     if (!crop_size || !selection || !project || context.busy.Get()) return;
     try {
-      context.message = std::string{};
       const auto preview = project->ClipPreview(selection->id);
       const auto start = Seconds(selection->placement.timeline.start);
       const auto end = Seconds(selection->placement.timeline.end);
@@ -2352,34 +2663,94 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       crop_transport.scrubbing = false;
       const auto asset = project->FindAsset(selection->placement.source.asset);
       close_panel();
+      crop_draft = selection->source_crop.value_or(SourceCrop{});
       crop_page = CropPage{selection->id, preview, {float(crop_size->width), float(crop_size->height)},
                            selection->source_crop, asset && asset->still_image};
     } catch (const std::exception& error) {
-      context.message = std::string(error.what());
+      context.ReportError("无法打开裁剪", error.what());
     }
   };
   monitor_views.crop = crop_page.Get();
+  monitor_views.crop_draft = crop_draft;
+  const auto destination = exit_target.Get();
   const bool cropping = monitor_views.crop.has_value();
   if (const auto& page = monitor_views.crop) {
-    monitor_views.commit_crop = [edit, crop_page, clip = page->clip, initial = page->initial](auto crop) {
-      if (crop.value_or(SourceCrop{}) == initial.value_or(SourceCrop{})) {
-        crop_page = std::nullopt;
+    const auto initial = page->initial.value_or(SourceCrop{});
+    const auto apply_crop = [edit, crop_page, clip = page->clip, initial](std::optional<SourceCrop> crop) {
+      if (crop.value_or(SourceCrop{}) != initial && !edit([&](Project& value) {
+            value.Edit([&](ProjectEdit& draft) { draft.SetSourceCrop(clip, crop); });
+            return true;
+          })) return false;
+      crop_page = std::nullopt;
+      return true;
+    };
+    monitor_views.commit_crop = apply_crop;
+    monitor_views.cancel_crop = [crop_page] { crop_page = std::nullopt; };
+    if (destination) {
+      const auto draft = crop_draft.Get();
+      panel_changed = draft != initial;
+      finish_panel = [apply_crop, draft] { return apply_crop(draft == SourceCrop{} ? std::nullopt : std::optional{draft}); };
+    }
+  }
+  const auto stay = [exit_target] { exit_target = std::nullopt; };
+  const auto leave = [show_page, destination, stay] {
+    stay();
+    show_page(*destination);
+  };
+  const bool confirm_exit = document && (document->HasUnsavedChanges() || panel_changed);
+  const bool showing_error = context.error.Get().has_value();
+  Lifecycle([destination, confirm_exit, allowed, showing_error, leave] {
+    if (destination && !confirm_exit && allowed && !showing_error) leave();
+  }, destination, confirm_exit, allowed, showing_error);
+  const auto with_navigation = [&](View view) {
+    view = std::move(view).On<ViewEvents::BackRequested>(up);
+    if (!destination || !confirm_exit || showing_error) return view;
+    const auto save_and_leave = [=] {
+      if (!exit_target.Get() || context.busy.Get()) return;
+      stay();
+      if (panel_changed && (!finish_panel || !finish_panel())) {
+        context.ReportError("无法保存工程", "请检查当前编辑面板中的输入。");
         return;
       }
-      edit([&](Project& value) {
-        value.Edit([&](ProjectEdit& draft) { draft.SetSourceCrop(clip, crop); });
-        crop_page = std::nullopt;
-        return true;
-      });
+      RunWorkbenchAction(context, [context, leave]() -> Task<void> {
+        co_await SaveWorkbenchDocument(context);
+        leave();
+      }, "无法保存工程");
     };
-    monitor_views.cancel_crop = [crop_page] { crop_page = std::nullopt; };
-  }
-  auto monitor = EditorMonitor(context, project, cropping ? crop_transport : transport, wide, back, project_menu,
+    const auto discard_and_leave = [=] {
+      if (!exit_target.Get() || context.busy.Get()) return;
+      stay();
+      const auto current = context.document.Get();
+      if (!current || !current->file) {
+        context.document = std::nullopt;
+        leave();
+        return;
+      }
+      if (!current->HasUnsavedChanges()) {
+        leave();
+        return;
+      }
+      RunWorkbenchAction(context, [context, leave, file = *current->file]() -> Task<void> {
+        context.document = co_await RunWorker([file, resources = context.Inputs()] {
+          return OpenWorkbenchProject(file, resources);
+        });
+        leave();
+      }, "无法恢复已保存的工程");
+    };
+    return std::move(view).With(Dialog{.visible = true,
+        .content = [theme, saved_before = document->file.has_value(), stay, discard_and_leave, save_and_leave] {
+          return EditorExitDialog(theme, saved_before, stay, discard_and_leave, save_and_leave);
+        }, .dismiss_on_cancel = true, .on_dismiss_request = stay});
+  };
+  auto monitor = EditorMonitor(context, project, cropping ? crop_transport : transport, wide,
+                               [back, live_beauty, back_beauty] {
+                                 if (live_beauty) back_beauty();
+                                 else back();
+                               }, project_menu,
                                std::move(monitor_views), presented, preview_drag);
   if (wide) {
-    if (cropping) return Column{std::move(monitor).With(Grow())}
-        .With(Background(theme.colors.surface), CrossAlign(CrossAxisAlignment::Stretch))
-        .On<ViewEvents::BackRequested>(up);
+    if (cropping) return with_navigation(Column{std::move(monitor).With(Grow())}
+        .With(Background(theme.colors.surface), CrossAlign(CrossAxisAlignment::Stretch)));
     auto controls = current == EditorTools::Canvas ? View(Row{
       WorkbenchBack("返回上一级", theme, up, allowed), canvas_options().With(Grow()),
     }.With(Frame{.width = 344.0F}, CrossAlign(CrossAxisAlignment::Center))) : View(Row{
@@ -2388,9 +2759,10 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       tools("贴纸", sticker_catalog, has_media),
       split_target ? tools("分割", split, can_split) : View{},
       crop_size ? tools("裁剪", open_crop, true) : View{},
+      can_adjust_beauty ? tools("美颜", adjust_beauty, allowed) : View{},
       tools("画布", canvas_menu, has_media),
     }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Center)));
-    return Column {
+    return with_navigation(Column {
       std::move(monitor).With(Grow()),
       Canvas([ink = theme.colors.on_surface_variant](PaintContext& paint, Size size) {
         paint.DrawRect({(size.width - 34.0F) / 2, 4.0F, 34.0F, 2.0F}, ink, CornerRadii{1.0F});
@@ -2399,9 +2771,9 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       Divider(),
       Row{Text("时间线", TextRole::Label), Spacer(), std::move(controls)}
           .With(Frame{.height = 46.0F}, Padding(EdgeInsets::Symmetric(14.0F, 0.0F)),
-                CrossAlign(CrossAxisAlignment::Center)),
-      std::move(timeline_panel),
-    }.With(Background(theme.colors.surface), CrossAlign(CrossAxisAlignment::Stretch));
+                CrossAlign(CrossAxisAlignment::Center), Enabled(!dock_open)),
+      std::move(timeline_panel).With(Enabled(!dock_open)),
+    }.With(Background(theme.colors.surface), CrossAlign(CrossAxisAlignment::Stretch)));
   }
   std::vector<View> actions;
   switch (current) {
@@ -2418,7 +2790,9 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       if (crop_size) actions.push_back(utility(app::images::icons_crop, "裁剪", open_crop, true));
       actions.push_back(utility(app::images::icons_reverse, selection->placement.source.reverse ? "正放" : "倒放", reverse, true));
       if (selected_kind == media::TrackKind::Video)
-        actions.push_back(utility(app::images::icons_layout, inset ? "位置" : "画面", layout, can_layout));
+        actions.push_back(utility(app::images::icons_layout, "画面", layout, can_layout));
+      if (can_adjust_beauty)
+        actions.push_back(utility(app::images::icons_beauty, "美颜", adjust_beauty, allowed));
       if (audio_clip) actions.push_back(utility(app::images::icons_audio, linked ? "原声" : "音量", adjust_audio, true));
       break;
     case EditorTools::Media:
@@ -2450,32 +2824,27 @@ View WorkbenchEditor(WorkbenchContext context, std::function<void()> back) {
       break;
     case EditorTools::Canvas: break;
   }
-  constexpr float toolbar_height = 58.0F;
   View tool_actions;
   if (current == EditorTools::Canvas) {
-    tool_actions = canvas_options().With(Grow());
+    tool_actions = canvas_options();
   } else {
     tool_actions = ScrollView(Row(std::move(actions)).With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Center)))
-        .ScrollAxis(Axis::Horizontal).With(Grow()).Key(std::to_string(static_cast<int>(current)));
+        .ScrollAxis(Axis::Horizontal).Key(std::to_string(static_cast<int>(current)));
   }
-  auto bottom = Column{
-    std::move(timeline_panel), Row{
-      current != EditorTools::Main ? WorkbenchBack("返回上一级", theme, up, allowed) : View{},
-      std::move(tool_actions),
-    }
-        .With(Frame{.height = toolbar_height}, Padding(EdgeInsets::Symmetric(6.0F, 0.0F)),
-              CrossAlign(CrossAxisAlignment::Center)),
+  auto bottom = Column {
+    timeline_panel,
+    EditorToolbar(tool_actions, current != EditorTools::Main ? WorkbenchBack("返回上一级", theme, up, allowed) : View{}),
   }.With(CrossAlign(CrossAxisAlignment::Stretch), Enabled(!dock_open), Semantics{.hidden = dock_open});
-  return View(Stack{
+  return with_navigation(Stack{
     Column{
       std::move(monitor).With(Grow()),
       cropping ? View{} : std::move(bottom).With(
-          Frame{.height = pinned_height + auxiliary_visible + toolbar_height}, ClipChildren{}),
+          Frame{.height = pinned_height + auxiliary_visible + kEditorToolbarHeight}, ClipChildren{}),
     }.With(Background(theme.colors.surface), CrossAlign(CrossAxisAlignment::Stretch)),
     dock_open && !cropping ? View(Stack{
-      std::move(dock).With(Frame{.min_height = toolbar_height}, AvoidKeyboard{}),
+      std::move(dock).With(Frame{.min_height = kEditorToolbarHeight}, AvoidKeyboard{}),
     }.With(Align(HorizontalAlignment::Stretch, VerticalAlignment::End))) : View{},
-  }.With(Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch))).On<ViewEvents::BackRequested>(up);
+  }.With(Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch)));
 }
 
 } // namespace avkit_preview

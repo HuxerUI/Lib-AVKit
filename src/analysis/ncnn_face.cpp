@@ -1,5 +1,7 @@
 #include "ncnn_model.h"
 
+#include "project/resource_internal.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -93,6 +95,83 @@ public:
 private:
   Network model_;
 };
+
+class FaceMesh {
+public:
+  FaceMesh(const NcnnModelAssets& detector, const NcnnModelAssets& landmarks)
+      : detector_(detector), landmarks_(landmarks, kOutputs, "MediaPipe face mesh") {}
+
+  std::optional<FaceMeshPoints> Detect(const render::ImagePixels& input, std::stop_token stop) const {
+    using enum render::PixelFormat;
+    if (!input.Validate() || (input.info.format != Rgba8Unorm && input.info.format != Bgra8Unorm)) return {};
+    const auto width = int(input.info.size.width), height = int(input.info.size.height);
+    CpuImage picture{width, height, std::vector<unsigned char>(std::size_t(width) * height * 3)};
+    const auto bytes = input.bytes.AsBytes();
+    const bool rgba = input.info.format == Rgba8Unorm;
+    for (int y = 0; y < height; ++y) {
+      if (stop.stop_requested()) return {};
+      const auto row = input.origin == render::RowOrigin::TopLeft ? y : height - 1 - y;
+      const auto* from = bytes.data() + row * input.row_bytes;
+      auto* to = picture.bgr.data() + std::size_t(y) * width * 3;
+      for (int x = 0; x < width; ++x, from += 4, to += 3) {
+        to[0] = std::to_integer<unsigned char>(from[rgba ? 2 : 0]);
+        to[1] = std::to_integer<unsigned char>(from[1]);
+        to[2] = std::to_integer<unsigned char>(from[rgba ? 0 : 2]);
+      }
+    }
+    const auto detector_input = ncnn::Mat::from_pixels_resize(picture.bgr.data(), ncnn::Mat::PIXEL_BGR,
+                                                               width, height, kInputSize, kInputSize);
+    const auto face = detector_.Detect(detector_input);
+    if (!face || stop.stop_requested()) return {};
+    const auto& bounds = face->bounds;
+    const auto size = 1.45F * std::max(bounds.width * width, bounds.height * height);
+    const Point eyes{(face->points[1].x - face->points[0].x) * width,
+                     (face->points[1].y - face->points[0].y) * height};
+    const auto eye_width = std::hypot(eyes.x, eyes.y);
+    if (!(size >= 32 && eye_width >= 4)) return {};
+    const Point right{eyes.x / eye_width, eyes.y / eye_width};
+    const ModelCrop crop{{(bounds.x + bounds.width / 2) * width, (bounds.y + bounds.height / 2) * height},
+                         right, {-right.y, right.x}, size, size};
+    auto extractor = landmarks_.Extract(Warp(picture, crop, kMeshSize));
+    ncnn::Mat points, presence;
+    if (extractor.extract("out0", points) || extractor.extract("out1", presence) ||
+        points.w != 478 * 3 || points.h != 1 || points.c != 1 || points.elempack != 1 ||
+        points.elemsize != sizeof(float) || presence.empty() || presence.elemsize != sizeof(float))
+      throw std::runtime_error("Unexpected MediaPipe face mesh output");
+    // The presence output carries a logit. Zero is the threshold for 50 percent presence.
+    if (!(static_cast<const float*>(presence)[0] > 0) || stop.stop_requested()) return {};
+    FaceMeshPoints mesh;
+    const auto* coordinates = static_cast<const float*>(points);
+    for (std::size_t i = 0; i < mesh.size(); ++i) {
+      const auto point = crop.ToSource({coordinates[3 * i] / kMeshSize, coordinates[3 * i + 1] / kMeshSize});
+      if (!std::isfinite(point.x) || !std::isfinite(point.y)) return {};
+      mesh[i] = {point.x / width, point.y / height};
+    }
+    return mesh;
+  }
+
+private:
+  static constexpr int kMeshSize = 256;
+  static constexpr std::array kOutputs{"out0", "out1", "out2"};
+  YuNet detector_;
+  Network landmarks_;
+};
+
+std::shared_ptr<const FaceMesh> LoadFaceMesh(const avkit::detail::ResourceCatalog& catalog) {
+  const auto* detector = catalog.FindModel(NcnnModelKind::YuNetFace);
+  const auto* landmarks = catalog.FindModel(NcnnModelKind::MediaPipeFaceMesh);
+  if (!detector || !landmarks) return {};
+  const auto read = [&](const auto& model) {
+    return NcnnModelAssets{avkit::detail::ReadResourceBytes(catalog, model.parameters),
+                           avkit::detail::ReadResourceBytes(catalog, model.weights)};
+  };
+  return std::make_shared<FaceMesh>(read(*detector), read(*landmarks));
+}
+
+std::optional<FaceMeshPoints> DetectFaceMesh(const FaceMesh& model, const render::ImagePixels& image,
+                                           std::stop_token stop) {
+  return model.Detect(image, stop);
+}
 
 namespace {
 

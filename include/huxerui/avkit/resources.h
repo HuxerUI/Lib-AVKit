@@ -71,6 +71,7 @@ enum class NcnnModelKind {
   HandLandmarks = 4,
   MediaPipeSelfie = 5,
   PPHumanSegV2Lite = 6,
+  MediaPipeFaceMesh = 7,
 };
 
 /// @brief Adds source resources before opening a project or scene. AVKit owns all retained data.
@@ -124,7 +125,8 @@ public:
   void RegisterResource(ResourceRef reference, EditTemplateRecipe recipe);
 
   /// @brief Configures a named model from registered, trusted ncnn .param and .bin resources.
-  /// The runtime opens the model when a matching effect is sampled. Clip analysis requires SDR I420 CPU video.
+  /// The runtime opens the model when a matching effect is sampled. Person and coverage analysis use
+  /// SDR I420 CPU video. Face beauty samples a small RGBA image from the source texture or pixels.
   /// @param reference Stable model key. Portrait effects can select it by name.
   /// @param kind Required graph contract and preprocessing.
   /// @param parameters Key of a readable .param file or bundled payload.

@@ -1,4 +1,4 @@
-$input v_texcoord0, v_targetcoord
+$input v_texcoord0, v_targetcoord, v_face_weight, v_lip_motion, v_eye_weight
 
 #include <bgfx_shader.sh>
 #include "avkit_color.sh"

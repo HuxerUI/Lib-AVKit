@@ -16,6 +16,21 @@ using avkit::detail::TextureAccess;
 using avkit::detail::TextureBacking;
 using avkit::detail::IsColorImageFormat;
 
+/// @brief Reusable transfer from a completed native RGBA8 target into tightly packed CPU rows.
+class BgfxAnalysisReadback {
+public:
+  enum class Status { Pending, Ready, Failed };
+  virtual ~BgfxAnalysisReadback() = default;
+
+  /// @param texture The bridge's native handle for the completed render target.
+  /// @param size Extent in pixels. The caller keeps the target alive and unchanged until completion.
+  virtual bool Submit(std::uint64_t texture, PixelSize size) = 0;
+
+  /// @param pixels Writable rows for the submitted extent, or empty to retire the transfer without copying.
+  /// Call on the graphics sequence without waiting.
+  virtual Status TryCopy(std::span<std::byte> pixels) = 0;
+};
+
 /// @brief Supplies externally owned textures for a platform graphics device.
 class BgfxTextureBridge {
 public:
@@ -29,6 +44,8 @@ public:
   virtual void WaitForCompletion() const = 0;
 
   virtual void ReleaseOutputResources() {}
+
+  virtual std::unique_ptr<BgfxAnalysisReadback> CreateAnalysisReadback() const { return {}; }
 
   virtual ImportedTexture Acquire(const ExternalTexture&) {
     return ImportedTexture::Failure({RenderErrorCode::Unsupported, "The texture cannot be imported by this renderer"});

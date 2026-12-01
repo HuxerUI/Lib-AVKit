@@ -61,6 +61,7 @@ struct Draw {
   std::optional<DepthDraw> depth_occlusion;
   float opacity{1.0F};
   std::optional<BackgroundDraw> background;
+  std::optional<FaceBeautySample> face_beauty;
 
   bool operator==(const Draw&) const = default;
 };

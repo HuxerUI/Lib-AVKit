@@ -197,6 +197,47 @@ private:
   Owned<CGColorSpaceRef> srgb_{CGColorSpaceCreateWithName(kCGColorSpaceSRGB)};
 };
 
+class MetalAnalysisReadback final : public render::detail::BgfxAnalysisReadback {
+public:
+  explicit MetalAnalysisReadback(id<MTLDevice> device) : device_(device) {}
+
+  bool Submit(std::uint64_t handle, PixelSize size) override {
+    @autoreleasepool {
+      if (!queue_) queue_ = [device_ newCommandQueue];
+      const auto row = std::size_t(size.width) * 4;
+      const auto bytes = row * size.height;
+      if (!buffer_ || buffer_.length != bytes)
+        buffer_ = [device_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+      id<MTLCommandBuffer> command = [queue_ commandBuffer];
+      id<MTLBlitCommandEncoder> encoder = [command blitCommandEncoder];
+      if (!buffer_ || !encoder) return false;
+      id<MTLTexture> texture = (__bridge id<MTLTexture>)reinterpret_cast<void*>(handle);
+      [encoder copyFromTexture:texture sourceSlice:0 sourceLevel:0
+                   sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(size.width, size.height, 1)
+                        toBuffer:buffer_ destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:bytes];
+      [encoder endEncoding];
+      command_ = command;
+      [command commit];
+      return true;
+    }
+  }
+
+  Status TryCopy(std::span<std::byte> pixels) override {
+    const auto status = command_.status;
+    if (status < MTLCommandBufferStatusCompleted) return Status::Pending;
+    command_ = nil;
+    if (status != MTLCommandBufferStatusCompleted) return Status::Failed;
+    if (!pixels.empty()) std::memcpy(pixels.data(), buffer_.contents, pixels.size());
+    return Status::Ready;
+  }
+
+private:
+  id<MTLDevice> device_;
+  id<MTLCommandQueue> queue_{};
+  id<MTLBuffer> buffer_{};
+  id<MTLCommandBuffer> command_{};
+};
+
 class MetalTextureBridge final : public render::detail::BgfxTextureBridge {
 public:
   explicit MetalTextureBridge(id<MTLDevice> device) : device_(device) {}
@@ -219,6 +260,10 @@ public:
     if (!CanSample(texture) || texture.device != device_ || texture.pixelFormat != MetalFormat(image.format) ||
         texture.width != image.size.width || texture.height != image.size.height) return 0;
     return reinterpret_cast<std::uint64_t>((__bridge void*)texture);
+  }
+
+  std::unique_ptr<render::detail::BgfxAnalysisReadback> CreateAnalysisReadback() const override {
+    return std::make_unique<MetalAnalysisReadback>(device_);
   }
 
   void WaitForCompletion() const override {

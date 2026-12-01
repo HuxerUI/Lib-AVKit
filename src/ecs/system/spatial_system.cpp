@@ -94,6 +94,8 @@ std::unique_ptr<const render::RenderNode> Drawable(entityx::Entity root, entityx
       node = std::make_unique<render::TextureNode>(input, layout, uv);
     else
       node = std::make_unique<render::ImageNode>(input, layout, uv);
+    if (const auto beauty = entity.component<const render::FaceBeautySample>())
+      node = std::make_unique<render::FaceBeautyNode>(std::move(node), *beauty);
     if (const auto coverage = entity.component<const render::BackgroundReplacementSample>())
       return std::make_unique<render::BackgroundReplacementNode>(std::move(node), *coverage);
     return node;
@@ -145,7 +147,7 @@ void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManag
   const auto target = root.component<const SceneFrameContext>()->target;
   auto plan = std::make_shared<render::RenderPlan>();
   plan->target = target;
-  SpatialResolver state{entities};
+  SpatialResolver state{entities, {}};
   std::vector<OrderedNode> ordered;
   for (auto entity : entities.entities_with_components<LayerCompositing>()) {
     if (entity.has_component<HiddenLayer>()) continue;

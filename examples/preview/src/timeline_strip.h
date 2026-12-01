@@ -30,7 +30,8 @@ struct StripBucket {
 };
 
 struct StripResult {
-  std::uint64_t generation, revision;
+  std::uint64_t generation;
+  std::shared_ptr<const huxerui::avkit::ProjectSnapshot> project;
   StripViewport viewport;
   std::vector<StripThumbnail> thumbnails;
   std::vector<StripBucket> waveform;
@@ -40,7 +41,7 @@ struct StripResult {
 bool SameStripInputs(const huxerui::avkit::ProjectSnapshot& before, const huxerui::avkit::ProjectSnapshot& after);
 
 std::shared_ptr<const StripResult> RetainStripSamples(const StripResult& displayed,
-    const huxerui::avkit::ProjectSnapshot& before, const huxerui::avkit::ProjectSnapshot& after);
+    const huxerui::avkit::ProjectSnapshot& before, std::shared_ptr<const huxerui::avkit::ProjectSnapshot> after);
 
 std::shared_ptr<const StripResult> UpdateStripSamples(std::shared_ptr<const StripResult> current,
     std::shared_ptr<const StripResult> incoming, bool complete);

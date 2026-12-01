@@ -4,6 +4,7 @@
 
 #include <huxerui/avkit/capture.h>
 
+#include <algorithm>
 #include <chrono>
 #include <optional>
 #include <stdexcept>
@@ -30,7 +31,7 @@ Task<void> WaitForMicrophone(audio::AudioCaptureSession microphone) {
 
 } // namespace
 
-CaptureDevice UseCaptureDevice(State<bool> robot, State<bool> sticker) {
+CaptureDevice UseCaptureDevice(State<bool> robot, State<bool> sticker, FaceBeauty beauty) {
   const auto application = UseApplication();
   const auto tasks = UseTaskScope();
   const auto resources = UseService<Resources>();
@@ -38,33 +39,47 @@ CaptureDevice UseCaptureDevice(State<bool> robot, State<bool> sticker) {
   const auto effect_state = UseState(std::shared_ptr<CaptureEffects>{});
   const auto elapsed = UseState(std::chrono::microseconds{});
   const auto camera_active = UseState(false);
+  const auto facing = UseState(std::optional<camera::Facing>{});
+  const auto can_flip = UseState(false);
   const auto microphone_active = UseState(false);
-  const auto permission_error = UseState(std::string{});
+  const auto startup_error = UseState(std::string{});
   const auto effects = effect_state.Get();
 
   const auto microphone = audio::UseAudioCapture({.active = microphone_active, .sample_rate = 48'000,
       .channel_layout = media::AudioChannelLayout::Mono, .pcm_processor = effects ? effects->Audio() : nullptr});
-  const auto camera = camera::UseCamera({.active = bool(effects) && camera_active.Get(),
+  const auto camera = camera::UseCamera({.facing = facing.Get(), .active = bool(effects) && camera_active.Get(),
       .frame_processor_factory = effects ? effects->Video() : nullptr, .preferred_capture_pixel_width = 1280,
       .preferred_capture_pixel_height = 720, .preferred_capture_fps = 30});
   const auto status = camera.Status();
 
   Lifecycle([=] {
-    auto capture_effects = std::make_shared<CaptureEffects>(canvas, *LoadWorkbenchResources(*resources));
-    if (sticker.Get()) {
-      Overlays overlays;
-      overlays.Add(CaptureSticker(canvas));
-      capture_effects->SetOverlays(std::move(overlays));
+    try {
+      auto capture_effects = std::make_shared<CaptureEffects>(canvas, *LoadWorkbenchResources(*resources));
+      if (sticker.Get()) {
+        Overlays overlays;
+        overlays.Add(CaptureSticker(canvas));
+        capture_effects->SetOverlays(std::move(overlays));
+      }
+      if (robot.Get()) capture_effects->SetVoiceEffect(VoiceEffect::Robot);
+      effect_state = std::move(capture_effects);
+    } catch (const std::exception& error) {
+      startup_error = std::string(error.what());
+      return;
     }
-    if (robot.Get()) capture_effects->SetVoiceEffect(VoiceEffect::Robot);
-    effect_state = std::move(capture_effects);
     tasks.Launch([=]() -> Task<void> {
       try {
         co_await RequestCapturePermission(application, Permission::Camera);
-        camera_active = true;
       } catch (const std::exception& error) {
-        permission_error = std::string(error.what());
+        startup_error = std::string(error.what());
+        co_return;
       }
+      camera_active = true;
+      const auto devices = co_await camera::EnumerateDevicesAsync();
+      if (!devices.Succeeded()) co_return;
+      const auto has = [&](camera::Facing position) {
+        return std::ranges::any_of(devices.Value(), [position](const auto& device) { return device.facing == position; });
+      };
+      can_flip = has(camera::Facing::Front) && has(camera::Facing::Back);
     });
     tasks.Launch([camera, elapsed]() -> Task<void> {
       for (;;) {
@@ -83,16 +98,21 @@ CaptureDevice UseCaptureDevice(State<bool> robot, State<bool> sticker) {
     effects->SetOverlays(std::move(overlays));
     effects->SetVoiceEffect(robot_enabled ? std::optional{VoiceEffect::Robot} : std::nullopt);
   }, effects, sticker_enabled, robot_enabled);
+  Lifecycle([effects, beauty] {
+    if (effects) effects->SetFaceBeauty(beauty);
+  }, effects, beauty);
 
   const bool ready = status.state == camera::SessionState::Running && status.preview.has_value();
   return {
     .preview = ready ? camera::CameraPreview(camera, {.fit = ImageFit::Contain, .mirror = camera::MirrorMode::Off}).With(Grow()) : View{},
+    .canvas = canvas,
     .ready = ready,
     .recording = status.recording_video,
     .paused = status.recording_paused,
     .sticker_available = true,
+    .can_flip = can_flip.Get(),
     .seconds = std::chrono::duration<double>(elapsed.Get()).count(),
-    .error = status.error ? status.error->message : permission_error.Get(),
+    .error = status.error ? status.error->message : startup_error.Get(),
     .photo = [camera](File destination) -> Task<void> {
       const auto preview = camera.Status().preview;
       if (!preview) throw std::runtime_error("相机未就绪");
@@ -113,6 +133,11 @@ CaptureDevice UseCaptureDevice(State<bool> robot, State<bool> sticker) {
     },
     .pause = [camera](bool paused) { if (paused) camera.PauseRecording(); else camera.ResumeRecording(); },
     .stop = [camera] { camera.StopRecording(); },
+    .flip = [camera, facing] {
+      const auto status = camera.Status();
+      if (status.state != camera::SessionState::Running || status.recording_video) return;
+      facing = status.actual_facing == camera::Facing::Front ? camera::Facing::Back : camera::Facing::Front;
+    },
   };
 }
 

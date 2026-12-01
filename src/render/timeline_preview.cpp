@@ -150,10 +150,11 @@ struct TimelinePreviewSession::Impl {
   void ApplyProject(std::shared_ptr<const ProjectSnapshot> project, std::optional<MediaTimestamp> at) {
     std::scoped_lock lock(mutex);
     if (closed || (requested.project == project && !at)) return;
+    const bool coalesce = !requested.play && !clocked && (!at || requested.at == *at);
     requested.project = std::move(project);
     if (at) requested.at = *at;
     requested.transform.reset();
-    Schedule();
+    Schedule(coalesce);
   }
 
   void Seek(MediaTimestamp at) {
@@ -203,10 +204,10 @@ struct TimelinePreviewSession::Impl {
   }
 
   // Transport methods update the same desired state under the mutex before replacing pending work.
-  void Schedule(bool coalesces_drag = false) {
+  void Schedule(bool coalesce = false) {
     if (!requested.project) return;
     const bool seeks_in_playback = clocked && requested.play && requested.project == active;
-    if ((!seeks_in_playback && !coalesces_drag) || operation.stop_requested()) {
+    if ((!seeks_in_playback && !coalesce) || operation.stop_requested()) {
       operation.request_stop();
       operation = std::stop_source{};
     }
@@ -271,27 +272,28 @@ struct TimelinePreviewSession::Impl {
           if (!renderer) renderer = render::Compositor::Open(target, token);
           detail::CheckCancelled(token);
           if (!renderer) throw std::runtime_error("Cannot open the preview renderer");
+          bool refresh_visuals = false;
           if (!timeline) {
             timeline = TimelineSampler::Open(request.project, *renderer,
                 {.module = module, .policy = policy, .on_fallback = fallback});
             installed = request.project;
           } else if (installed != request.project) {
-            timeline->ApplyProject(request.project);
+            refresh_visuals = timeline->ApplyProject(request.project);
             installed = request.project;
-            retained.reset();
+            if (!refresh_visuals) retained.reset();
           }
 
           const auto sample = [&](MediaTimestamp time, std::vector<detail::TargetLayoutEntry>& layouts,
-                                  std::optional<MediaTimestamp> step = {}) {
-            return timeline->SampleVideo(time, token, 12ms, step, &layouts);
+                                  std::optional<MediaTimestamp> step = {}, bool realtime = false) {
+            return timeline->SampleVideo(time, token, 12ms, step, &layouts, realtime);
           };
           std::vector<detail::TargetLayoutEntry> layouts;
           std::optional<MediaTimestamp> previous;
-          const auto draw = [&](MediaTimestamp time) {
+          const auto draw = [&](MediaTimestamp time, bool realtime) {
             const auto step = previous && previous->Compare(time) == -1 ?
                 std::optional{detail::Difference(time, *previous)} : std::nullopt;
             previous = time;
-            const auto frame = sample(time, layouts, step);
+            const auto frame = sample(time, layouts, step, realtime);
             return CompositorAccess::Draw(*renderer, *frame.plan, layouts);
           };
           const auto publish = [&](const render::Texture& image, MediaTimestamp time, bool playing) {
@@ -337,19 +339,23 @@ struct TimelinePreviewSession::Impl {
               previous.reset();
               return PreviewTime(request.at, *last);
             };
-            detail::TimelineSamplerAccess::PlayClocked(*timeline, range, at, seek, token, draw,
+            detail::TimelineSamplerAccess::PlayClocked(*timeline, range, at, seek, token,
+                [&](MediaTimestamp time) { return draw(time, true); },
                 [&](const render::Texture& image, MediaTimestamp time) { publish(image, time, true); },
                 render::detail::RunRenderIteration);
-            if (!token.stop_requested()) publish(draw(*last), *last, false);
+            if (!token.stop_requested()) publish(draw(*last, false), *last, false);
           } else {
             if (!retained || retained->pts != at) {
               timeline->Seek(at);
               retained = sample(at, retained_layouts);
+            } else if (refresh_visuals) {
+              retained_layouts.clear();
+              retained = timeline->RecomposeVideo(*retained, {}, {}, &retained_layouts, token, true);
             }
             auto frame = *retained;
             const auto delta = request.transform ? request.transform->ResolveDelta(retained_layouts) : std::nullopt;
             if (delta) {
-              frame = timeline->RecomposeVideo(frame, request.transform->target, *delta, &layouts);
+              frame = timeline->RecomposeVideo(frame, request.transform->target, *delta, &layouts, token);
             } else {
               request.transform.reset();
               layouts = retained_layouts;

@@ -22,4 +22,11 @@ void ProjectOverlay(entityx::Entity layer, const PagOverlayInstance& overlay, st
 /// @param project Revision supplying the clip, overlay, and transition entities.
 void ProjectTimeline(RenderScene& scene, const ProjectSnapshot& project);
 
+/// @brief Updates authored visual components when existing timing and source samples remain valid.
+/// @param scene Existing projection of the previous snapshot.
+/// @param previous Snapshot whose components are currently installed.
+/// @param next Snapshot to project on the existing entities.
+/// @return True if the visual changes were applied without rebuilding the projection.
+bool UpdateTimelineVisuals(RenderScene& scene, const ProjectSnapshot& previous, const ProjectSnapshot& next);
+
 } // namespace huxerui::avkit::detail

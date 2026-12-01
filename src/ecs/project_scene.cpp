@@ -13,6 +13,11 @@
 namespace huxerui::avkit::detail {
 namespace {
 
+void ProjectFaceBeauty(entityx::Entity layer, const FaceBeauty& beauty) {
+  if (beauty != FaceBeauty{}) layer.replace<FaceBeauty>(beauty);
+  else if (layer.has_component<FaceBeauty>()) layer.remove<FaceBeauty>();
+}
+
 class ProjectScene {
 public:
   explicit ProjectScene(RenderScene& scene) : scene(scene), entities(scene.Entities()) {}
@@ -69,6 +74,7 @@ private:
       layer.assign<BackgroundReplacement>(background->color);
       std::visit([&](const auto& mask) { layer.assign<std::decay_t<decltype(mask)>>(mask); }, background->mask);
     }
+    ProjectFaceBeauty(layer, clip.beauty);
     if (clip.source_crop) layer.assign<SourceCrop>(*clip.source_crop);
     clip.stickers.ForEach([&](const auto& instance) {
       auto entity = entities.create();
@@ -132,9 +138,13 @@ private:
   std::int32_t next_order{};
 };
 
+void ProjectOverlayAppearance(entityx::Entity layer, const OverlayParams& params, std::int32_t order) {
+  layer.replace<Transform2D>(params.transform);
+  layer.replace<LayerCompositing>(order, render::Blend::PremultipliedOver, params.opacity);
+}
+
 void SetOverlayComponents(entityx::Entity layer, InstanceId id, const OverlayParams& params, std::int32_t order) {
-  layer.assign<Transform2D>(params.transform);
-  layer.assign<LayerCompositing>(order, render::Blend::PremultipliedOver, params.opacity);
+  ProjectOverlayAppearance(layer, params, order);
   if (params.range != TimeRange{}) layer.assign<TimeRange>(params.range);
   layer.assign<InstanceId>(id);
 }
@@ -153,6 +163,84 @@ void ProjectOverlay(entityx::Entity layer, const PagOverlayInstance& overlay, st
 
 void ProjectTimeline(RenderScene& scene, const ProjectSnapshot& project) {
   ProjectScene(scene).Populate(project);
+}
+
+bool UpdateTimelineVisuals(RenderScene& scene, const ProjectSnapshot& previous, const ProjectSnapshot& next) {
+  if (previous.canvas_size != next.canvas_size || previous.transitions != next.transitions ||
+      previous.tracks.size() != next.tracks.size() || previous.overlays.Size() != next.overlays.Size()) return false;
+
+  auto& entities = scene.Entities();
+  std::vector<std::pair<entityx::Entity, const FaceBeauty*>> beauty_updates;
+  for (std::size_t i = 0; i < next.tracks.size(); ++i) {
+    const auto& before = previous.tracks[i];
+    const auto& after = next.tracks[i];
+    if (before == after) continue;
+    if (before.id != after.id || before.kind != after.kind || after.kind != media::TrackKind::Video ||
+        before.clips.size() != after.clips.size()) return false;
+    for (std::size_t j = 0; j < after.clips.size(); ++j) {
+      const auto& old_clip = before.clips[j];
+      const auto& new_clip = after.clips[j];
+      if (old_clip == new_clip) continue;
+      auto comparison = old_clip;
+      comparison.beauty = new_clip.beauty;
+      if (comparison != new_clip) return false;
+      entityx::Entity layer;
+      for (auto entity : entities.entities_with_components<ClipId, LayerCompositing>()) {
+        if (*entity.component<ClipId>() == new_clip.id) {
+          layer = entity;
+          break;
+        }
+      }
+      if (!layer) return false;
+      beauty_updates.emplace_back(layer, &new_clip.beauty);
+    }
+  }
+
+  std::vector<std::pair<entityx::Entity, const PagOverlayInstance*>> overlay_updates;
+  if (previous.overlays != next.overlays) {
+    std::vector<InstanceId> order;
+    order.reserve(previous.overlays.Size());
+    previous.overlays.ForEach([&](const auto& overlay) { order.push_back(overlay.id); });
+    std::size_t index = 0;
+    bool compatible = true;
+    next.overlays.ForEach([&](const auto& overlay) {
+      if (!compatible) return;
+      compatible = overlay.id == order[index++];
+      if (!compatible) return;
+      if constexpr (std::is_same_v<std::decay_t<decltype(overlay)>, PagOverlayInstance>) {
+        const auto* old = previous.overlays.FindPag(overlay.id);
+        if (!old) {
+          compatible = false;
+          return;
+        }
+        if (*old == overlay) return;
+        auto comparison = *old;
+        comparison.pag.replacements = overlay.pag.replacements;
+        comparison.params.transform = overlay.params.transform;
+        comparison.params.opacity = overlay.params.opacity;
+        if (comparison == overlay) {
+          for (auto entity : entities.entities_with_components<InstanceId, PagOverlay, LayerCompositing>()) {
+            if (*entity.component<InstanceId>() == overlay.id && !entity.has_component<ClipAttachment>()) {
+              overlay_updates.emplace_back(entity, &overlay);
+              return;
+            }
+          }
+        }
+        compatible = false;
+      } else {
+        const auto* old = previous.overlays.FindImage(overlay.id);
+        compatible = old && *old == overlay;
+      }
+    });
+    if (!compatible) return false;
+  }
+
+  for (const auto& [layer, beauty] : beauty_updates) ProjectFaceBeauty(layer, *beauty);
+  for (auto [layer, overlay] : overlay_updates) {
+    ProjectOverlayAppearance(layer, overlay->params, layer.component<LayerCompositing>()->order);
+    layer.replace<PagOverlay>(overlay->pag);
+  }
+  return true;
 }
 
 } // namespace huxerui::avkit::detail

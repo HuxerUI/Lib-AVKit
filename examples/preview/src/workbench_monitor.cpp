@@ -122,8 +122,8 @@ View ExportPanel(const ThemeSpec& theme, const ExportStatus& status, float progr
       activity = ProgressBar();
       break;
     case ExportStage::Generated:
-      title = "成片已生成";
-      message = "选择保存位置";
+      title = status.error.empty() ? "成片已生成" : "无法保存成片";
+      if (status.error.empty()) message = "选择保存位置";
       actions = Row{button("返回剪辑", close, WorkbenchActionTone::Surface).With(Grow()),
                     button("保存视频", save, WorkbenchActionTone::Primary).With(Grow())}.With(Spacing(8.0F));
       break;
@@ -151,12 +151,14 @@ View ExportPanel(const ThemeSpec& theme, const ExportStatus& status, float progr
       Text(WorkbenchTimelineTime(status.duration, true), TextRole::Label).With(Foreground(theme.colors.on_surface_variant)),
     }.With(Padding(12.0F), Spacing(4.0F), Background(theme.colors.surface_container_low), CornerRadius(8.0F),
            CrossAlign(CrossAxisAlignment::Stretch)),
-    !status.error.empty() ? View(Text(status.error).LineLimit(3).Overflow(TextOverflow::Ellipsis)
-        .With(Foreground(theme.colors.error))) : message && !activity ? View(Text(message)) : View{},
+    !status.error.empty() ? View(ScrollView(Column{
+      Text(status.error).Style(TextStyle{.font = Font::System(13.0F), .foreground = theme.colors.on_surface_variant}),
+    }.With(CrossAlign(CrossAxisAlignment::Stretch))).With(Frame{.max_height = 155.0F})) :
+        message && !activity ? View(Text(message)) : View{},
     std::move(activity),
     std::move(actions),
   }.With(Frame{.width = 360.0F}, Padding(20.0F), Spacing(16.0F), Background(theme.colors.surface_container),
-         CornerRadius(16.0F), CrossAlign(CrossAxisAlignment::Stretch));
+         CornerRadius(theme.shapes.medium), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
 } // namespace
@@ -176,9 +178,15 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
   const auto tasks = UseTaskScope();
   const bool has_media = project && project->Range().end.ticks > 0;
   const bool allowed = !context.busy.Get();
-  View preview = Column{
-    Text("导入素材开始剪辑", TextRole::Title).With(Foreground(theme.colors.on_surface)),
-  }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Center));
+  const auto empty_preview = [&](const char* label, bool pending = false) {
+    return Column{
+      pending ? View(ProgressCircle().With(Frame{.width = 22.0F, .height = 22.0F})) :
+          View(Image(app::images::icons_video).Tint(theme.colors.on_surface_variant)
+              .With(Frame{.width = 26.0F, .height = 26.0F})),
+      Text(label, TextRole::Label).With(Foreground(theme.colors.on_surface_variant)),
+    }.With(Spacing(9.0F), MainAlign(MainAxisAlignment::Center), CrossAlign(CrossAxisAlignment::Center));
+  };
+  View preview;
   View transport{};
   struct PendingPresentation {
     std::mutex mutex;
@@ -222,23 +230,31 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
       });
     };
     const auto start = ProjectTime(timeline.position.Get());
-    auto active = preview_texture_size
-        ? std::make_shared<TimelinePreviewSession>(project, *preview_texture_size, std::move(present),
-              TimelinePreviewOptions{.start = start, .on_fallback = ReportFallback})
-        : nullptr;
+    std::shared_ptr<TimelinePreviewSession> active;
+    auto initial = TimelinePreviewStatus{.pts = start};
+    try {
+      if (preview_texture_size) active = std::make_shared<TimelinePreviewSession>(
+          project, *preview_texture_size, std::move(present), TimelinePreviewOptions{.start = start, .on_fallback = ReportFallback});
+    } catch (const std::exception& error) {
+      initial.error = error.what();
+    }
     player = PreviewSession{preview_texture_size.value_or(PixelSize{}), active, std::move(pending)};
-    playback = TimelinePreviewStatus{.pts = start};
+    playback = std::move(initial);
     presented = std::nullopt;
     return [active] { if (active) active->Close(); };
   }, preview_texture_size);
   const auto session = player.Get();
   const auto active = preview_texture_size && *preview_texture_size == session.size ? session.session : nullptr;
-  const auto picture = views.crop ? views.crop->preview : project;
+  const auto picture = views.crop ? views.crop->preview : views.prepared_preview ? views.prepared_preview : project;
+  const bool editing_preview = bool(views.finish_preview_edit);
   Lifecycle([active, picture, timeline] {
     if (!active || !picture) return;
     active->Pause();
     active->ApplyProject(picture, ProjectTime(timeline.position.Get()));
   }, active, picture);
+  Lifecycle([active, editing_preview] {
+    if (active && editing_preview) active->Pause();
+  }, active, editing_preview);
   const auto drag = preview_drag();
   Lifecycle([active, pending = session.pending, drag] {
     if (!active) return;
@@ -276,15 +292,23 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
   }, active, picture);
   const auto duration = has_media ? Seconds(project->Range().end) : 0.0;
   const auto status = playback.Get();
+  const auto reported_preview_error = UseState(std::string{});
+  Lifecycle([context, reported_preview_error, failure = status.error] {
+    if (failure.empty() || reported_preview_error.Get() == failure) return;
+    reported_preview_error = failure;
+    LogWorkbench(WorkbenchLogLevel::Error, "Timeline preview failed: %s", failure.c_str());
+    if (!context.exporting.Get()) context.ReportError("无法预览工程", failure);
+  }, status.error);
   const auto shown = presented.Get();
   View canvas_controls;
   if (has_media) {
     if (active && shown) {
       preview = WorkbenchVideoPicture(shown->preview.texture).With(Grow());
       if (views.preview_controls) canvas_controls = views.preview_controls(*shown, shown->preview.project == picture);
-    } else if (exporting.Get()) preview = {};
-    else preview = Text("正在准备预览…");
-  }
+    } else if (!exporting.Get()) {
+      preview = status.error.empty() ? empty_preview("正在准备预览…", true) : empty_preview("预览不可用");
+    }
+  } else preview = empty_preview("导入素材开始剪辑");
   const auto play = [active, picture] {
     if (!active || !picture) return;
     const auto status = active->Status();
@@ -299,12 +323,10 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
     try {
       if (redo ? next->project->Redo() : next->project->Undo()) {
         next->revision = next->project->Snapshot();
-        next->dirty = true;
-        context.message = std::string{};
         context.document = std::move(next);
       }
     } catch (const std::exception& failure) {
-      context.message = std::string(failure.what());
+      context.ReportError(redo ? "无法重做" : "无法撤销", failure.what());
     }
   };
   const auto restart = [timeline] {
@@ -321,17 +343,19 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
   }
   transport = Row{
     Row{std::move(position), Spacer()}.With(Grow(), CrossAlign(CrossAxisAlignment::Center)),
-    WorkbenchTool(status.playing ? app::images::icons_pause : app::images::icons_play, status.playing ? "暂停" : "播放",
-                  theme, play, allowed && bool(active), false),
+    WorkbenchCompactAction(Image(status.playing ? app::images::icons_pause : app::images::icons_play)
+        .With(InheritForeground{}, Frame{.width = 19.0F, .height = 19.0F}),
+        status.playing ? "暂停" : "播放", theme, play, allowed && bool(active) && !editing_preview)
+        .With(Frame{.width = 46.0F, .height = 36.0F}),
     Row{
       Spacer(),
       WorkbenchTool(app::images::icons_undo, "撤销", theme, [change_history] { change_history(false); },
-                    allowed && document && document->project->CanUndo(), false),
+                    allowed && !editing_preview && document && document->project->CanUndo(), false),
       WorkbenchTool(app::images::icons_redo, "重做", theme, [change_history] { change_history(true); },
-                    allowed && document && document->project->CanRedo(), false),
+                    allowed && !editing_preview && document && document->project->CanRedo(), false),
     }.With(Grow(), CrossAlign(CrossAxisAlignment::Center)),
-  }.With(Frame{.height = 44.0F}, Padding(EdgeInsets::Symmetric(12.0F, 0.0F)),
-        CrossAlign(CrossAxisAlignment::Center));
+  }.With(Frame{.height = 48.0F}, Padding(EdgeInsets::Symmetric(12.0F, 0.0F)),
+        CrossAlign(CrossAxisAlignment::Center), Background(theme.colors.surface));
 
   const auto export_menu = UseMenu();
   const auto export_anchor = UseViewHandle();
@@ -378,8 +402,12 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
     }
     export_menu.Show(export_anchor, std::move(choices));
   };
-  const auto begin_export = [=, revision = project] {
+  const auto begin_export = [=, finish = views.finish_preview_edit] {
     if (!has_media || context.busy.Get()) return;
+    if (finish && !finish()) return;
+    const auto current = context.document.Get();
+    if (!current) return;
+    const auto revision = current->revision;
     const auto work = std::make_shared<ExportWork>();
     export_progress = 0.0F;
     export_status = ExportStatus{ExportStage::Rendering, document ? document->title : "剪辑工程", resolution, duration, work};
@@ -450,22 +478,13 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
   };
   if (views.crop) {
     auto frame = shown && shown->preview.project == picture ? std::optional{shown->preview} : std::nullopt;
-    auto crop_status = status;
-    if (crop_status.error.empty()) crop_status.error = context.message.Get();
-    return WorkbenchCropEditor(*views.crop, timeline, std::move(frame), crop_status, wide, play,
+    return WorkbenchCropEditor(*views.crop, views.crop_draft, timeline, std::move(frame), status, wide, play,
         [active] { if (active) active->Pause(); }, std::move(views.commit_crop), std::move(views.cancel_crop));
   }
-  const auto feedback = export_view ? std::string{} : !status.error.empty() ? status.error :
-      context.busy.Get() ? "正在处理…" : context.message.Get();
   auto stage = Column{
     Stack{
       std::move(preview),
       std::move(canvas_controls),
-      feedback.empty() ? View{} : View(Row{
-        Text(feedback, TextRole::Label).LineLimit(2).With(Padding(EdgeInsets::Symmetric(10.0F, 5.0F)),
-            Foreground(status.error.empty() ? theme.colors.on_surface : theme.colors.error),
-            Background(theme.colors.surface_container_high), CornerRadius(6.0F)),
-      }.With(Padding(8.0F), MainAlign(MainAxisAlignment::Center), CrossAlign(CrossAxisAlignment::Start))),
     }
         .With(Grow(), Frame{.min_height = 110.0F}, Background(theme.colors.background),
               Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch), ClipChildren{}),
@@ -473,17 +492,19 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
   }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
   View monitor = Column{
     Row{
-      wide ? View{} : WorkbenchBack("返回工作台", theme, std::move(back), allowed),
+      wide ? View{} : WorkbenchBack(views.back_label,
+                                   theme, std::move(back), allowed),
       Column{
-        Text(document ? document->title : "剪辑工程", TextRole::Label)
+        Text(document ? document->title : "剪辑工程")
+            .Style(TextStyle{.font = Font::System(14.0F).WithWeight(FontWeight::SemiBold),
+                             .foreground = theme.colors.on_surface})
             .LineLimit(1).Overflow(TextOverflow::Ellipsis),
-        document ? View(Text(document->dirty ? "草稿未保存" : "草稿已保存")
+        document ? View(Text(document->HasUnsavedChanges() ? "草稿未保存" : "草稿已保存")
              .Style(TextStyle{.font = Font::System(10.0F), .foreground = theme.colors.on_surface_variant})) : View{},
-      }.With(Spacing(2.0F), Frame{.max_width = wide ? 220.0F : 116.0F}),
+      }.With(Spacing(2.0F), Grow(), Frame{.min_width = 0.0F}),
       WorkbenchCompactAction(Image(app::images::icons_more).With(InheritForeground{}, Frame{.width = 12.0F, .height = 12.0F}),
                              "工程菜单", theme,
                              std::move(project_menu), allowed),
-      Spacer().With(Grow()),
       has_media ? WorkbenchCompactAction(Row{
         Text(ResolutionLabel(selected_height)).Style(TextStyle{.font = Font::System(12.0F).WithWeight(FontWeight::SemiBold)})
             .With(InheritForeground{}),
@@ -494,10 +515,11 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
           .With(Enabled(allowed && has_media && fits_encoder(resolution, selected_height) &&
                         context.picker->CanSaveFiles())),
           theme, WorkbenchActionTone::Primary, true),
-    }.With(Padding(EdgeInsets::Symmetric(wide ? 14.0F : 6.0F, 2.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
+    }.With(Frame{.height = 54.0F}, Padding(EdgeInsets::Symmetric(wide ? 18.0F : 8.0F, 0.0F)),
+           Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
     Divider(),
     wide ? View(Row{std::move(views.media), std::move(stage), std::move(views.inspector)}
-        .With(Grow(), Spacing(1.0F), CrossAlign(CrossAxisAlignment::Stretch))) : View(std::move(stage)),
+        .With(Grow(), Spacing(8.0F), Padding(8.0F), CrossAlign(CrossAxisAlignment::Stretch))) : View(std::move(stage)),
     Divider(),
   }.With(Background(theme.colors.surface), CrossAlign(CrossAxisAlignment::Stretch));
   if (export_view) {
@@ -531,7 +553,7 @@ std::shared_ptr<const StripResult> UseEditorStrip(std::shared_ptr<const ProjectS
   const auto [previous, cached] = result.Get();
   if (project && previous && project != previous && SameStripInputs(*previous, *project)) project = previous;
   const auto displayed = project == previous ? cached :
-      project && cached ? RetainStripSamples(*cached, *previous, *project) : nullptr;
+      project && cached ? RetainStripSamples(*cached, *previous, project) : nullptr;
   Lifecycle([=] {
     std::uint64_t request{};
     if (result->first != project) result = Sample{project, displayed};

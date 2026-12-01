@@ -1,6 +1,6 @@
 # Lib-AVKit
 
-Lib-AVKit is a C++20 audio and video post-processing library for HuxerUI. It provides an editable timeline, EntityX scene evaluation, GPU compositing, file codecs, vision analysis, and PAG animation. See the [architecture](docs/architecture.md) for design and integration details.
+Lib-AVKit is a C++20 audio and video post-processing library for HuxerUI. It provides an editable timeline, EntityX scene evaluation, GPU compositing, file codecs, vision analysis, and PAG animation. [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md)
 
 ## Library
 

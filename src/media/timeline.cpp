@@ -110,7 +110,8 @@ struct TimelineSampler::Impl {
         output(target) {
     if (!project) throw std::invalid_argument("Timeline sampling requires a project revision");
     detail::ValidateProject(*project);
-    scene.Root().assign<detail::TimelineServices>(video, audio, device.get(),
+    if (device) scene.Root().assign<detail::SceneRenderDevice>(*device);
+    scene.Root().assign<detail::TimelineServices>(video, audio,
         [this](const ResourceRef& asset) -> const MovieAsset& { return Movie(asset); });
     detail::InstallTimelineSystems(scene);
     range = project->Range();
@@ -151,14 +152,14 @@ struct TimelineSampler::Impl {
   TimelineFrame SampleVideo(MediaTimestamp at, std::stop_token stop,
                             std::optional<std::chrono::milliseconds> analysis_wait,
                             std::optional<MediaTimestamp> continuous_step,
-                            std::vector<detail::TargetLayoutEntry>* layouts) {
+                            std::vector<detail::TargetLayoutEntry>* layouts, bool realtime) {
     last_video_plan.reset();
     CheckCancelled(stop);
     if (!Contains(range, at)) throw std::out_of_range("Sample time is outside the project interval");
     const auto target = output.value_or(render::ImageInfo{project->canvas_size, render::PixelFormat::Bgra8Unorm});
     TimelineFrame frame{.pts = at};
     auto root = scene.Root();
-    root.assign<detail::VideoEvaluationOptions>(stop, analysis_wait);
+    root.assign<detail::VideoEvaluationOptions>(stop, analysis_wait, realtime);
     struct ReleaseSamples {
       entityx::EntityManager& entities;
       entityx::Entity root;
@@ -175,25 +176,39 @@ struct TimelineSampler::Impl {
     return frame;
   }
 
-  TimelineFrame RecomposeVideo(const TimelineFrame& frame, EditTarget target, Affine2D delta,
-                               std::vector<detail::TargetLayoutEntry>* layouts) {
+  TimelineFrame RecomposeVideo(const TimelineFrame& frame, std::optional<EditTarget> target, Affine2D delta,
+                               std::vector<detail::TargetLayoutEntry>* layouts, std::stop_token stop,
+                               bool refresh_visuals) {
     if (!frame.plan || frame.plan != last_video_plan.lock() || frame.pts != last_video_time)
       throw std::invalid_argument("Recomposition requires the most recently sampled video frame");
     if (!detail::IsInvertible(delta))
       throw std::invalid_argument("Recomposition requires an invertible finite transform");
     entityx::Entity entity;
-    if (!delta.IsIdentity()) {
+    if (target && !delta.IsIdentity()) {
       const auto find_entity = [&]<class Id>(Id id) {
         for (auto layer : entities.entities_with_components<Id>()) {
           if (*layer.template component<Id>() == id) return layer;
         }
         return entityx::Entity{};
       };
-      const auto clip = target.AsClip();
-      entity = clip ? find_entity(*clip) : find_entity(*target.AsOverlay());
+      const auto clip = target->AsClip();
+      entity = clip ? find_entity(*clip) : find_entity(*target->AsOverlay());
+    }
+    if (refresh_visuals) {
+      auto root = scene.Root();
+      root.assign<detail::VideoEvaluationOptions>(stop);
+      struct Release {
+        entityx::Entity root;
+
+        ~Release() { root.remove<detail::VideoEvaluationOptions>(); }
+      } release{root};
+      scene.RunPhase(SceneSystemPhase::ResolveVisuals, stop);
+      auto plan = scene.Compile(entity, delta, layouts, stop);
+      last_video_plan = plan;
+      return {frame.pts, std::move(plan)};
     }
     if (!entity && !layouts) return frame;
-    return {frame.pts, scene.Compile(entity, delta, layouts)};
+    return {frame.pts, scene.Compile(entity, delta, layouts, stop)};
   }
 
   AudioFrame SampleAudio(MediaTimestamp at, std::uint32_t count, std::stop_token stop) {
@@ -268,12 +283,20 @@ std::unique_ptr<TimelineSampler> detail::TimelineSamplerAccess::Open(std::shared
       std::move(options), target, std::move(device)));
 }
 
-void TimelineSampler::ApplyProject(std::shared_ptr<const ProjectSnapshot> project) {
+bool TimelineSampler::ApplyProject(std::shared_ptr<const ProjectSnapshot> project) {
+  if (!impl_->module && detail::ResourceAccess::Catalog(*impl_->project) == detail::ResourceAccess::Catalog(*project)) {
+    detail::ValidateProject(*project);
+    if (detail::UpdateTimelineVisuals(impl_->scene, *impl_->project, *project)) {
+      impl_->project = std::move(project);
+      return true;
+    }
+  }
   auto replacement = std::make_unique<Impl>(std::move(project), impl_->policy, impl_->report, impl_->output, impl_->device);
   replacement->module = impl_->module;
   if (replacement->module) replacement->module(replacement->scene);
   replacement->scene.ReuseResourceCaches(impl_->scene);
   impl_ = std::move(replacement);
+  return false;
 }
 
 TimelineFrame TimelineSampler::SampleVideo(MediaTimestamp at, std::stop_token stop) {
@@ -282,9 +305,9 @@ TimelineFrame TimelineSampler::SampleVideo(MediaTimestamp at, std::stop_token st
 
 TimelineFrame TimelineSampler::SampleVideo(MediaTimestamp at, std::stop_token stop,
     std::optional<std::chrono::milliseconds> analysis_wait, std::optional<MediaTimestamp> continuous_step,
-    std::vector<detail::TargetLayoutEntry>* layouts) {
+    std::vector<detail::TargetLayoutEntry>* layouts, bool realtime) {
   try {
-    return impl_->SampleVideo(at, stop, analysis_wait, continuous_step, layouts);
+    return impl_->SampleVideo(at, stop, analysis_wait, continuous_step, layouts, realtime);
   } catch (const std::system_error& error) {
     if (error.code() == std::errc::operation_canceled) impl_->Reset(std::nullopt);
     throw;
@@ -296,9 +319,9 @@ TimelineFrame detail::TimelineSamplerAccess::SampleVideo(TimelineSampler& sample
   return sampler.SampleVideo(at, stop, {}, continuous_step);
 }
 
-TimelineFrame TimelineSampler::RecomposeVideo(const TimelineFrame& frame, EditTarget target, Affine2D delta,
-    std::vector<detail::TargetLayoutEntry>* layouts) {
-  return impl_->RecomposeVideo(frame, target, delta, layouts);
+TimelineFrame TimelineSampler::RecomposeVideo(const TimelineFrame& frame, std::optional<EditTarget> target, Affine2D delta,
+    std::vector<detail::TargetLayoutEntry>* layouts, std::stop_token stop, bool refresh_visuals) {
+  return impl_->RecomposeVideo(frame, target, delta, layouts, stop, refresh_visuals);
 }
 
 void TimelineSampler::PrerollVideoEntries(TimeRange lookahead, std::stop_token stop) {

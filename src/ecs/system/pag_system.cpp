@@ -19,6 +19,7 @@ void PagSystem::update(entityx::EntityManager& entities, entityx::EventManager&,
     if (const auto tracking = layer.component<LandmarkAttachment>();
         tracking && (!tracking->anchor || !tracking->anchor.has_component<Affine2D>())) return;
     if (layer.has_component<OcclusionDepth>() && !layer.has_component<DepthOcclusionSample>()) return;
+    const auto id = layer.component<InstanceId>();
     const auto& metadata = SceneCatalog(root).Get<PagMetadata>(overlay.resource);
     auto slots = ResolvePagIndices(metadata, overlay.replacements);
     std::optional<Size> extent;
@@ -27,7 +28,6 @@ void PagSystem::update(entityx::EntityManager& entities, entityx::EventManager&,
       if (!transform) throw std::invalid_argument("Point text needs a layer transform");
       extent = transform->scale;
     }
-    const auto id = layer.component<InstanceId>();
     layer.assign<PagLayerSample>(id ? std::optional{*id} : std::nullopt, Add(time.elapsed, overlay.animation_offset), overlay, extent, std::move(slots));
   });
 }

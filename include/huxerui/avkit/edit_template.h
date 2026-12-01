@@ -118,15 +118,16 @@ struct EditTemplateInputs {
 class EditTemplatePlan {
 public:
   /// @brief Returns the candidate snapshot for inspection before applying it.
-  const ProjectSnapshot& Prepared() const { return *prepared_; }
+  const ProjectSnapshot& Prepared() const { return *edit_.Snapshot(); }
 
 private:
   friend EditTemplatePlan PlanEditTemplate(const Project&, const EditTemplateRecipe&, const EditTemplateInputs&);
 
   friend std::shared_ptr<const ProjectSnapshot> ApplyEditTemplate(Project&, const EditTemplatePlan&);
 
-  EditTemplatePlan(std::shared_ptr<const ProjectSnapshot> base, std::shared_ptr<const ProjectSnapshot> prepared);
-  std::shared_ptr<const ProjectSnapshot> base_, prepared_;
+  explicit EditTemplatePlan(PreparedEdit edit);
+
+  PreparedEdit edit_;
 };
 
 /// @brief Resolves explicit bindings, fills remaining slots in selection order, and validates the assembly.

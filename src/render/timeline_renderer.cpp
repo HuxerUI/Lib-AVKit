@@ -299,6 +299,10 @@ const render::Compositor::Impl& detail::CompositorAccess::GetImpl(const render::
   return *compositor.impl_;
 }
 
+render::RenderBackend& detail::CompositorAccess::Device(render::Compositor& compositor) {
+  return *compositor.impl_->backend_;
+}
+
 render::Texture detail::CompositorAccess::Draw(render::Compositor& compositor, const render::RenderPlan& plan,
                                                std::vector<TargetLayoutEntry>& layouts) {
   return compositor.impl_->Draw(plan, layouts);

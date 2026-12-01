@@ -65,6 +65,10 @@ public:
   /// @param clip Entity with a successfully prepared picture for the current sample.
   Affine2D SourceToTextureUv(entityx::Entity clip) const;
 
+  /// @brief Returns the source PTS retained with the prepared picture for paused recomposition.
+  /// @param clip Entity whose current picture was sampled.
+  std::optional<media::MediaTimestamp> FramePts(entityx::Entity clip) const;
+
   /// @brief Borrows the prepared hardware texture, if the current picture uses one.
   /// @param clip Entity whose picture was sampled. The pointer remains valid until resampling or invalidation.
   const render::Texture* FrameTexture(entityx::Entity clip) const;

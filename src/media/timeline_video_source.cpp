@@ -168,12 +168,14 @@ struct VideoPlayback {
   void ClearFrame() {
     texture = {};
     pixels.reset();
+    pts.reset();
   }
 
   VideoClipSource source;
   VideoCursor cursor;
   render::Texture texture;
   std::optional<render::ImagePixels> pixels;
+  std::optional<MediaTimestamp> pts;
   Affine2D source_to_texture_uv;
   bool software_video{};
   bool current{};
@@ -272,6 +274,7 @@ struct TimelineVideoSource::Impl {
           throw std::runtime_error("The imported video texture is empty");
         set_uv(prepared.source_to_texture_uv);
         clip.texture = std::move(prepared.texture);
+        clip.pts = picture->pts;
         return picture;
       }
       if (imported.Error().code != render::RenderErrorCode::Unsupported)
@@ -282,6 +285,7 @@ struct TimelineVideoSource::Impl {
     if (!pixels.Succeeded()) throw std::runtime_error(pixels.Error().message);
     set_uv(FitVideoTexture(picture->format, options).SourceToTextureUv(options));
     clip.pixels = std::move(pixels).Value();
+    clip.pts = picture->pts;
     return picture;
   }
 
@@ -678,6 +682,11 @@ const VideoFrame* TimelineVideoSource::Sample(entityx::Entity clip, MediaTimesta
 
 Affine2D TimelineVideoSource::SourceToTextureUv(entityx::Entity clip) const {
   return impl_->pictures.at(clip).source_to_texture_uv;
+}
+
+std::optional<MediaTimestamp> TimelineVideoSource::FramePts(entityx::Entity clip) const {
+  const auto entry = impl_->pictures.find(clip);
+  return entry == impl_->pictures.end() ? std::nullopt : entry->second.pts;
 }
 
 const render::Texture* TimelineVideoSource::FrameTexture(entityx::Entity clip) const {

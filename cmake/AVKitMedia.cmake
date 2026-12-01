@@ -4,6 +4,7 @@ target_sources(huxerui_avkit PRIVATE
         src/ecs/system/camera_layout_system.cpp
         src/ecs/system/clip_sampling_system.cpp
         src/ecs/system/coverage_system.cpp
+        src/ecs/system/face_beauty_system.cpp
         src/ecs/system/scene_systems.cpp
         src/ecs/system/timeline_system.cpp
         src/ecs/system/tracking_system.cpp

@@ -45,7 +45,7 @@ RenderScene::RenderScene(std::shared_ptr<const ResourceCatalog> resources) : imp
     impl_->root.assign<std::shared_ptr<analysis::AnalysisProvider>>(std::move(analysis));
   impl_->root.assign<detail::DecodedImageCache>();
   RegisterSystemAt<detail::LayerTimingSystem>(SceneSystemPhase::BeforeCompile);
-  RegisterSystemAt<detail::PagSystem>(SceneSystemPhase::BeforeCompile);
+  RegisterSystemAt<detail::PagSystem>(SceneSystemPhase::ResolveVisuals);
   RegisterSystemAt<detail::SpatialSystem>(SceneSystemPhase::Spatial);
 }
 
@@ -153,7 +153,7 @@ void RenderScene::UpdateSystems(SceneFrameContext frame, std::stop_token stop) {
   detail::CheckCancelled(stop);
   impl_->root.component<detail::DecodedImageCache>()->BeginFrame();
   *impl_->root.component<SceneFrameContext>() = frame;
-  RunSystems(SceneSystemPhase::BeforeSampling, SceneSystemPhase::BeforeCompile, stop, step);
+  RunSystems(SceneSystemPhase::BeforeSampling, SceneSystemPhase::ResolveVisuals, stop, step);
 }
 
 void RenderScene::RunPhase(SceneSystemPhase phase, std::stop_token stop) {

@@ -171,7 +171,7 @@ void ResourceCatalog::Restore(const ResourceCatalog& document) {
 }
 
 void ResourceCatalog::Register(ResourceRef reference, NcnnModelResource model) {
-  if (model.kind < NcnnModelKind::YuNetFace || model.kind > NcnnModelKind::PPHumanSegV2Lite ||
+  if (model.kind < NcnnModelKind::YuNetFace || model.kind > NcnnModelKind::MediaPipeFaceMesh ||
       model.parameters.key.empty() || model.weights.key.empty() || model.parameters == model.weights ||
       model.parameters == reference || model.weights == reference)
     throw std::invalid_argument("An ncnn model needs a supported graph contract and two distinct file keys");

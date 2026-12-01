@@ -55,6 +55,8 @@ void ExportTimeline(std::shared_ptr<const ProjectSnapshot> project, const File& 
 struct CompositorAccess {
   static const render::Compositor::Impl& GetImpl(const render::Compositor& compositor);
 
+  static render::RenderBackend& Device(render::Compositor& compositor);
+
   static render::Texture Draw(render::Compositor& compositor, const render::RenderPlan& plan,
                               std::vector<TargetLayoutEntry>& layouts);
 

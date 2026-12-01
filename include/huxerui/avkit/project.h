@@ -246,6 +246,8 @@ struct TimelineClip {
 
   /// Original source trim retained for sampling after a split. The clip still occupies its own placement interval.
   std::optional<TimeRange> sampling_range;
+  /// Skin smoothing and lower-face contour controls for this source.
+  FaceBeauty beauty;
 
   bool operator==(const TimelineClip&) const = default;
 };
@@ -262,13 +264,11 @@ struct TimelineTrack {
   bool operator==(const TimelineTrack&) const = default;
 };
 
-/// @brief Committed project data. Track order defines compositing order from bottom to top.
-/// A Project exposes snapshots through shared const handles.
+/// @brief Immutable project data shared by prepared edits, preview, export, and history.
+/// Track order defines compositing order from bottom to top.
 struct ProjectSnapshot {
   /// Authored canvas dimensions in pixels. Preview and export can use different render target sizes.
   PixelSize canvas_size;
-  /// Published revision and the next unused project identifier.
-  std::uint64_t revision{}, next_id{1};
   /// Project tracks. Video tracks compose in stored order.
   std::vector<TimelineTrack> tracks;
   /// Transitions between adjacent video clips.
@@ -313,7 +313,7 @@ private:
   std::shared_ptr<const detail::ResourceCatalog> resources_;
 };
 
-/// @brief Transaction-local draft operations. Use only during the Project::Edit callback.
+/// @brief Transaction-local draft operations. Use only during a Project edit callback.
 class ProjectEdit {
 public:
   ProjectEdit(const ProjectEdit&) = delete;
@@ -452,6 +452,11 @@ public:
   /// @param crop Crop in oriented source coordinates. Pass empty to reset source geometry.
   void SetSourceCrop(ClipId clip, std::optional<SourceCrop> crop);
 
+  /// @brief Applies single-face beauty to one visual clip before compositing it.
+  /// @param clip Visual clip whose picture is processed.
+  /// @param beauty Skin, face and eye shaping, and lipstick settings with amounts and tint channels in [0, 1].
+  void SetFaceBeauty(ClipId clip, FaceBeauty beauty);
+
   /// @brief Changes the resource of a packaged mask while preserving its channel, playback, and inversion.
   /// @param clip Video clip with a static or animated packaged mask.
   /// @param resource Versioned reference to a resource of the same mask kind.
@@ -513,7 +518,7 @@ public:
 private:
   friend class Project;
 
-  explicit ProjectEdit(ProjectSnapshot& draft) : draft_(draft) {}
+  ProjectEdit(ProjectSnapshot& draft, std::uint64_t& next_id) : draft_(draft), next_id_(next_id) {}
 
   std::uint64_t AllocateId();
   TimelineClip& Clip(ClipId clip);
@@ -522,11 +527,31 @@ private:
   template<class T> InstanceId AppendOverlay(Overlays& overlays, T overlay);
 
   ProjectSnapshot& draft_;
+  std::uint64_t& next_id_;
 };
 
-struct EditTemplateRecipe;
-struct EditTemplateInputs;
-class EditTemplatePlan;
+/// @brief Stable identity of a committed revision within a project.
+struct RevisionId {
+  std::uint64_t value{};
+
+  bool operator==(const RevisionId&) const = default;
+};
+
+/// @brief Validated candidate tied to the active project revision when it was prepared.
+class PreparedEdit {
+public:
+  /// @brief Returns the candidate for preview or other read-only consumers.
+  std::shared_ptr<const ProjectSnapshot> Snapshot() const { return snapshot_; }
+
+private:
+  friend class Project;
+
+  PreparedEdit(std::shared_ptr<const ProjectSnapshot> base, std::shared_ptr<const ProjectSnapshot> snapshot,
+      std::uint64_t generation, std::uint64_t next_id);
+
+  std::shared_ptr<const ProjectSnapshot> base_, snapshot_;
+  std::uint64_t generation_, next_id_;
+};
 
 /// @brief Owns project revisions and in-memory undo and redo history on one sequence.
 class Project {
@@ -538,7 +563,7 @@ public:
 
   /// @brief Starts an editable project from a validated snapshot with empty undo and redo history.
   /// @param snapshot Initial project data with valid stable IDs and timeline layout.
-  /// @return Editable project holding the supplied revision.
+  /// @return Editable project whose initial revision contains the supplied data.
   /// @throws std::invalid_argument If the snapshot violates the project constraints.
   static Project FromSnapshot(ProjectSnapshot snapshot);
 
@@ -551,23 +576,50 @@ public:
   Project& operator=(Project&&) noexcept = default;
 
   /// @brief Returns a retained immutable view of the current revision.
-  std::shared_ptr<const ProjectSnapshot> Snapshot() const { return current_; }
+  std::shared_ptr<const ProjectSnapshot> Snapshot() const { return history_[head_].snapshot; }
+
+  /// @brief Validates edit operations and returns a candidate without moving the history cursor.
+  /// @param changes Synchronous callback. The ProjectEdit reference is valid only during this call.
+  /// @return A retained candidate based on the current revision.
+  PreparedEdit PrepareEdit(const std::function<void(ProjectEdit&)>& changes) const;
+
+  /// @brief Commits the validated candidate as one undoable revision.
+  /// @param edit Candidate prepared on the current project since the last history change.
+  /// @return The committed candidate, or the current snapshot for a no-op.
+  /// @throws std::invalid_argument If the candidate belongs to another project or is stale.
+  std::shared_ptr<const ProjectSnapshot> CommitEdit(const PreparedEdit& edit);
 
   /// @brief Runs changes against a draft and publishes a new revision after validation.
   /// @param changes Synchronous callback. The ProjectEdit reference is valid only during this call.
   /// @return The committed revision. A rejected or interrupted edit preserves the previous revision.
   std::shared_ptr<const ProjectSnapshot> Edit(const std::function<void(ProjectEdit&)>& changes);
 
+  /// @brief Returns the stable identifier at the current history position.
+  RevisionId CurrentRevision() const { return history_[head_].id; }
+
+  /// @brief Lists retained revisions in edit order, including the redo tail.
+  std::vector<RevisionId> History() const;
+
+  /// @brief Reads a retained revision without moving the history cursor.
+  /// @param id Revision identifier from this project.
+  /// @return The retained snapshot, or empty if the revision is unavailable.
+  std::shared_ptr<const ProjectSnapshot> FindRevision(RevisionId id) const;
+
+  /// @brief Selects a retained revision and preserves both sides of the history cursor.
+  /// @param id Revision identifier from this project.
+  /// @return True if the revision exists. An unavailable revision leaves the cursor in place.
+  bool Checkout(RevisionId id);
+
   /// @brief Returns whether there is an edit to undo.
-  bool CanUndo() const noexcept { return !undo_.empty(); }
+  bool CanUndo() const noexcept { return head_ != 0; }
 
   /// @brief Returns whether there is an undone edit to restore.
-  bool CanRedo() const noexcept { return !redo_.empty(); }
+  bool CanRedo() const noexcept { return head_ + 1 < history_.size(); }
 
-  /// @brief Restores the previous edit as a new revision, or returns false if history is empty.
+  /// @brief Selects the preceding revision, or returns false at the beginning of history.
   bool Undo();
 
-  /// @brief Restores the next undone edit as a new revision, or returns false if history is empty.
+  /// @brief Selects the following revision, or returns false at the end of history.
   bool Redo();
 
   /// @brief Saves the current revision and stable identifiers to a local project document.
@@ -584,20 +636,22 @@ public:
   static Project Open(const File& source, const ResourceInputs& resources = {});
 
 private:
-  friend EditTemplatePlan PlanEditTemplate(const Project&, const EditTemplateRecipe&, const EditTemplateInputs&);
+  struct Revision {
+    RevisionId id;
+    std::shared_ptr<const ProjectSnapshot> snapshot;
+  };
 
-  friend std::shared_ptr<const ProjectSnapshot> ApplyEditTemplate(Project&, const EditTemplatePlan&);
+  explicit Project(ProjectSnapshot snapshot, RevisionId revision = {}, std::uint64_t next_id = 0,
+      RevisionId latest_revision = {});
 
-  explicit Project(ProjectSnapshot snapshot);
+  std::vector<Revision>::const_iterator FindHistory(RevisionId id) const;
+  void SelectHistory(std::size_t index);
 
-  std::shared_ptr<const ProjectSnapshot> Commit(ProjectSnapshot draft);
-
-  bool Restore(std::vector<std::shared_ptr<const ProjectSnapshot>>& from,
-               std::vector<std::shared_ptr<const ProjectSnapshot>>& to);
-
-  std::shared_ptr<const ProjectSnapshot> current_;
-  std::vector<std::shared_ptr<const ProjectSnapshot>> undo_, redo_;
-  bool editing_{};
+  std::vector<Revision> history_;
+  std::size_t head_{};
+  RevisionId latest_revision_;
+  std::uint64_t generation_{}, next_id_{};
+  mutable bool editing_{};
 };
 
 } // namespace huxerui::avkit

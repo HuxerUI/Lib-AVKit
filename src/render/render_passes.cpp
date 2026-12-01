@@ -87,6 +87,15 @@ struct PassCompiler {
       case RenderNodeKind::Texture:
         draws.push_back(ImageDraw(dynamic_cast<const TextureNode&>(node)));
         return;
+      case RenderNodeKind::FaceBeauty: {
+        const auto& beauty = dynamic_cast<const FaceBeautyNode&>(node);
+        if (!beauty.source || (beauty.source->Kind() != RenderNodeKind::Image &&
+                              beauty.source->Kind() != RenderNodeKind::Texture))
+          throw std::invalid_argument("Face beauty needs an image or texture");
+        Append(draws, *beauty.source);
+        draws.back().face_beauty = beauty.sample;
+        return;
+      }
       case RenderNodeKind::Pag: {
         const auto& pag = dynamic_cast<const PagNode&>(node);
         if (!pag.sample) throw std::invalid_argument("A PAG node needs an evaluated sample");
@@ -113,7 +122,8 @@ struct PassCompiler {
         const auto& background = dynamic_cast<const BackgroundReplacementNode&>(node);
         const auto& coverage = background.coverage;
         if (!background.foreground || (background.foreground->Kind() != RenderNodeKind::Image &&
-                                       background.foreground->Kind() != RenderNodeKind::Texture))
+                                       background.foreground->Kind() != RenderNodeKind::Texture &&
+                                       background.foreground->Kind() != RenderNodeKind::FaceBeauty))
           throw std::invalid_argument("Background replacement needs an image or texture");
         Append(draws, *background.foreground);
         auto& draw = draws.back();
@@ -127,7 +137,7 @@ struct PassCompiler {
         if (!occlusion.child) throw std::invalid_argument("Depth occlusion needs a drawable child");
         const auto kind = occlusion.child->Kind();
         if (kind != RenderNodeKind::Image && kind != RenderNodeKind::Texture && kind != RenderNodeKind::Pag &&
-            kind != RenderNodeKind::BackgroundReplacement)
+            kind != RenderNodeKind::BackgroundReplacement && kind != RenderNodeKind::FaceBeauty)
           throw std::invalid_argument("Depth occlusion needs an image, PAG, or background replacement child");
         Append(draws, *occlusion.child);
         auto& draw = draws.back();

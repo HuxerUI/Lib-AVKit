@@ -38,9 +38,7 @@ EditTemplateRecipe OpenEditTemplate(const ResourceInputs& resources, const Resou
   return catalog->Get<EditTemplateRecipe>(reference);
 }
 
-EditTemplatePlan::EditTemplatePlan(std::shared_ptr<const ProjectSnapshot> base,
-                                   std::shared_ptr<const ProjectSnapshot> prepared)
-    : base_(std::move(base)), prepared_(std::move(prepared)) {}
+EditTemplatePlan::EditTemplatePlan(PreparedEdit edit) : edit_(std::move(edit)) {}
 
 EditTemplatePlan PlanEditTemplate(const Project& project, const EditTemplateRecipe& recipe, const EditTemplateInputs& inputs) {
   const auto base = project.Snapshot();
@@ -96,8 +94,7 @@ EditTemplatePlan PlanEditTemplate(const Project& project, const EditTemplateReci
     }
   }
 
-  Project draft(*base);
-  auto prepared = draft.Edit([&](ProjectEdit& edit) {
+  auto prepared = project.PrepareEdit([&](ProjectEdit& edit) {
     std::map<std::string, ClipId, std::less<>> clips;
     for (const auto& track : recipe.tracks) {
       const auto track_id = edit.AddTrack(track.kind);
@@ -147,18 +144,18 @@ EditTemplatePlan PlanEditTemplate(const Project& project, const EditTemplateReci
     }
     recipe.overlays.ForEach([&](const auto& overlay) { edit.AddOverlay(overlay); });
   });
-  return EditTemplatePlan(base, std::move(prepared));
+  return EditTemplatePlan(std::move(prepared));
 }
 
 std::shared_ptr<const ProjectSnapshot> ApplyEditTemplate(Project& project, const EditTemplatePlan& plan) {
-  if (project.editing_ || project.Snapshot() != plan.base_) throw std::invalid_argument("Template plan is stale for this project");
-  for (const auto& track : plan.prepared_->tracks) {
+  const auto& prepared = plan.Prepared();
+  for (const auto& track : prepared.tracks) {
     for (const auto& clip : track.clips) {
-      if (!detail::FindAsset(*plan.prepared_, clip.placement.source.asset).file.IsFile())
+      if (!detail::FindAsset(prepared, clip.placement.source.asset).file.IsFile())
         throw std::invalid_argument("A template asset became unavailable after planning");
     }
   }
-  return project.Commit(*plan.prepared_);
+  return project.CommitEdit(plan.edit_);
 }
 
 } // namespace huxerui::avkit

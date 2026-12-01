@@ -472,12 +472,11 @@ double Seconds(media::MediaTimestamp value) { return double(value.ticks) / value
 } // namespace
 
 [[huxerui::composable]]
-View WorkbenchCropEditor(const CropPage& page, EditorTransport transport, std::optional<PreviewFrame> frame,
+View WorkbenchCropEditor(const CropPage& page, State<SourceCrop> draft, EditorTransport transport, std::optional<PreviewFrame> frame,
     const avkit::TimelinePreviewStatus& status, bool wide, std::function<void()> toggle_play, std::function<void()> pause,
     std::function<void(std::optional<SourceCrop>)> commit, std::function<void()> cancel) {
   const auto& theme = UseTheme();
   const auto initial = page.initial.value_or(SourceCrop{});
-  const auto draft = UseState(initial);
   const auto ratio_mode = UseState(CropRatio::Free);
   const auto straighten = UseState(std::remainder(initial.rotation_degrees, 90.0F));
   const auto quarter = UseState(initial.rotation_degrees - straighten.Get());
@@ -489,13 +488,14 @@ View WorkbenchCropEditor(const CropPage& page, EditorTransport transport, std::o
   const auto position = std::clamp(transport.position.Get(), 0.0, duration);
   const auto step = std::max<std::int64_t>(1, std::llround(duration * kStripClock / 9));
   const auto thumbnails = UseEditorStrip(page.still_image ? nullptr : page.preview, {range, {step, kStripClock}, {}});
-  const auto pending = status.error.empty() ? std::string("正在准备素材…") : status.error;
   auto stage = Stack{
     Spacer().With(Grow(), CropPreview{page.source_size, crop, ratio, frame, page.clip,
         [draft](SourceCrop next) { draft = next; }, pause}, Semantics{.label = "裁剪取景区"}),
-    frame && status.error.empty() ? View{} : View(Text(pending).LineLimit(2).With(
-        Foreground(status.error.empty() ? theme.colors.on_surface_variant : theme.colors.error),
-        Align(HorizontalAlignment::Center, frame ? VerticalAlignment::Start : VerticalAlignment::Center))),
+    frame ? View{} : View(Column{
+      status.error.empty() ? View(ProgressCircle().With(Frame{.width = 22.0F, .height = 22.0F})) : View{},
+      Text(status.error.empty() ? "正在准备素材…" : "预览不可用", TextRole::Label)
+          .With(Foreground(theme.colors.on_surface_variant)),
+    }.With(Spacing(8.0F), MainAlign(MainAxisAlignment::Center), CrossAlign(CrossAxisAlignment::Center))),
   }.With(Grow(), Frame{.min_height = 124.0F}, Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch),
          Background(theme.colors.background), ClipChildren{});
 

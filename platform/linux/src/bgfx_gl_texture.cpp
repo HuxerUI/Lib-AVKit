@@ -3,6 +3,7 @@
 #include <gtk/gtk.h>
 #include <huxerui/linux/external_texture.h>
 
+#include "gl_analysis_readback.h"
 #include "gl_texture_bridge.h"
 #include "avkit_fs_composite_gl.h"
 #include "avkit_fs_masked_blend_gl.h"
@@ -14,6 +15,10 @@ namespace {
 
 class GdkTextureBridge final : public GlTextureBridge {
 public:
+  std::unique_ptr<BgfxAnalysisReadback> CreateAnalysisReadback() const override {
+    return std::make_unique<GlAnalysisReadback>();
+  }
+
   ImportedTexture Acquire(const ExternalTexture& texture) override {
     using R = ImportedTexture;
     CollectReleasedNames();

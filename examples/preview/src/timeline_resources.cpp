@@ -36,6 +36,14 @@ std::shared_ptr<const ResourceInputs> LoadWorkbenchResources(const Resources& re
   add_template("portrait", {360, 640}, 5, false);
   add_template("picture-in-picture", {640, 360}, 6, true);
   const auto raw = [&](RawResource resource) { return resources.GetRawResource(resource); };
+  const auto add_model = [&](const char* key, NcnnModelKind kind, RawResource parameters, RawResource weights) {
+    const ResourceRef param{std::string(key) + "/param"}, bin{std::string(key) + "/weights"};
+    catalog.RegisterResource(param, raw(parameters));
+    catalog.RegisterResource(bin, raw(weights));
+    catalog.ConfigureModel({key}, kind, param, bin);
+  };
+  add_model("yunet-face", NcnnModelKind::YuNetFace, app::raw::beauty_yunet_param, app::raw::beauty_yunet_bin);
+  add_model("face-mesh", NcnnModelKind::MediaPipeFaceMesh, app::raw::beauty_face_mesh_param, app::raw::beauty_face_mesh_bin);
   for (const auto& sticker : kWorkbenchStickers) {
     catalog.RegisterResource({sticker.key}, raw(sticker.pag), PagMetadata{});
   }

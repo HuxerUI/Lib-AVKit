@@ -6,6 +6,8 @@
 
 namespace avkit_preview {
 
+enum class WorkbenchPage { Home, Capture, Edit, Templates };
+
 using WorkbenchMediaSelection = std::function<huxerui::Task<void>(std::vector<huxerui::File>)>;
 
 struct WorkbenchMediaRequest {
@@ -15,18 +17,29 @@ struct WorkbenchMediaRequest {
   WorkbenchMediaSelection confirmed;
 };
 
+struct WorkbenchError {
+  std::string title;
+  std::string detail;
+};
+
 struct WorkbenchContext {
   huxerui::TaskScope tasks;
   std::shared_ptr<huxerui::FilePicker> picker;
   huxerui::File data;
   huxerui::File cache;
   huxerui::State<std::optional<WorkbenchDocument>> document;
-  huxerui::State<std::string> message;
+  huxerui::State<std::optional<WorkbenchError>> error;
+  huxerui::ToastHandle toasts;
+  huxerui::State<std::optional<huxerui::LayerId>> toast;
   huxerui::State<bool> busy;
   huxerui::State<bool> exporting;
   huxerui::State<std::shared_ptr<const WorkbenchMediaRequest>> media_request;
   huxerui::State<bool> browse_library;
   std::shared_ptr<const huxerui::avkit::ResourceInputs> resources;
+
+  void Notify(std::string message) const;
+
+  void ReportError(std::string title, std::string detail) const;
 
   const huxerui::avkit::ResourceInputs& Inputs() const {
     static const huxerui::avkit::ResourceInputs empty;
@@ -36,8 +49,12 @@ struct WorkbenchContext {
 
 huxerui::View WorkbenchRoot();
 
-[[huxerui::composable]] huxerui::View WorkbenchEditor(WorkbenchContext context, std::function<void()> back);
+[[huxerui::composable]] huxerui::View WorkbenchEditor(WorkbenchContext context,
+    huxerui::State<std::optional<WorkbenchPage>> exit_target, std::function<void(WorkbenchPage)> show_page);
 huxerui::View WorkbenchPanel(huxerui::View content, const huxerui::ThemeSpec& theme);
+
+huxerui::View WorkbenchLipstickPalette(const huxerui::ThemeSpec& theme, huxerui::Color selected,
+                                      std::function<void(huxerui::Color)> apply);
 enum class WorkbenchActionTone { Quiet, Surface, Primary };
 
 huxerui::View WorkbenchControl(huxerui::View content, const huxerui::ThemeSpec& theme,
@@ -56,13 +73,8 @@ huxerui::View WorkbenchCompactAction(huxerui::View content, std::string label, c
 huxerui::View WorkbenchBack(std::string label, const huxerui::ThemeSpec& theme,
                             std::function<void()> action, bool enabled);
 
-huxerui::View WorkbenchShutter(const huxerui::ThemeSpec& theme, bool recording, bool enabled,
-                               std::string label, std::function<void()> action);
-
-huxerui::View WorkbenchRecordLayout(const huxerui::ThemeSpec& theme, huxerui::View picture, huxerui::View overlay,
-                                    huxerui::View modes, huxerui::View controls, huxerui::View status);
-
-void RunWorkbenchAction(const WorkbenchContext& context, std::function<huxerui::Task<void>()> action);
+void RunWorkbenchAction(const WorkbenchContext& context, std::function<huxerui::Task<void>()> action,
+                        std::string failure_title = "操作未完成");
 
 huxerui::Task<void> SaveWorkbenchDocument(WorkbenchContext context);
 

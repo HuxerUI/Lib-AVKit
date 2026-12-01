@@ -123,7 +123,7 @@ WorkbenchDocument CreateWorkbenchProject(std::vector<AssetSource> assets, const 
 
 WorkbenchDocument OpenWorkbenchProject(const File& file, const ResourceInputs& resources) {
   auto project = std::make_shared<Project>(Project::Open(file, resources));
-  return {project, project->Snapshot(), file, file.Stem()};
+  return {project, project->Snapshot(), file, file.Stem(), project->CurrentRevision()};
 }
 
 std::vector<WorkbenchCaption> ReadWorkbenchCaptions(const File& file) {
@@ -201,7 +201,6 @@ void AppendWorkbenchMovie(WorkbenchDocument& document, AssetSource asset) {
     if (audio_source) edit.BindAudio(insert(*audio_source, audio), owner);
   });
   if (before->Assets().empty()) document.title = name;
-  document.dirty = true;
 }
 
 void InsertWorkbenchLayer(WorkbenchDocument& document, AssetSource asset, TrackKind kind, MediaTimestamp position,
@@ -254,7 +253,6 @@ void InsertWorkbenchLayer(WorkbenchDocument& document, AssetSource asset, TrackK
       edit.BindAudio(original, clip);
     }
   });
-  document.dirty = true;
 }
 
 std::optional<PixelSize> WorkbenchVideoSize(const ProjectSnapshot& project, const TimelineClip& clip) {
@@ -272,7 +270,7 @@ Rect FitWorkbenchInset(Rect bounds, PixelSize canvas, std::optional<PixelSize> s
 WorkbenchDocument MakeWorkbenchTemplate(const ResourceInputs& resources, const ResourceRef& reference,
                                         std::string title, std::vector<AssetSource> assets) {
   auto project = std::make_shared<Project>(CreateTemplateProject(resources, reference, std::move(assets)));
-  return {project, project->Snapshot(), {}, std::move(title), true};
+  return {project, project->Snapshot(), {}, std::move(title)};
 }
 
 } // namespace avkit_preview

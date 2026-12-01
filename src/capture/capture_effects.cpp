@@ -3,9 +3,11 @@
 
 #include "ecs/project_scene.h"
 #include "ecs/system/scene_systems.h"
+#include "media/timeline_internal.h"
 #include "render/bgfx/backend.h"
 #include "render/render_iteration.h"
 #include "support/audio_effects.h"
+#include "support/face_beauty.h"
 #include "support/media_time.h"
 
 #include <algorithm>
@@ -43,13 +45,14 @@ struct CaptureEffects::Impl {
   class FrameProcessor;
   class VoiceProcessor;
 
-  std::shared_ptr<const Overlays> OverlaySnapshot() {
+  auto VisualSettings() {
     const std::lock_guard lock(mutex);
-    return overlays;
+    return std::pair{overlays, beauty};
   }
 
   std::mutex mutex;
   std::shared_ptr<const Overlays> overlays = std::make_shared<const Overlays>();
+  FaceBeauty beauty;
   std::atomic<std::optional<VoiceEffect>> voice{};
 };
 
@@ -102,11 +105,12 @@ private:
             if (!renderer) throw std::runtime_error("Camera compositor opening was cancelled");
             output = render::detail::OpenCameraFrameTexture(target_.size);
             scene.emplace(resources_);
+            scene->Root().assign<detail::SceneRenderDevice>(detail::CompositorAccess::Device(*renderer));
             detail::InstallCaptureSystems(*scene);
             camera_layer = scene->Entities().create();
             camera_layer.assign<LayerCompositing>(0, render::Blend::Replace);
           }
-          auto overlays = impl_->OverlaySnapshot();
+          auto [overlays, beauty] = impl_->VisualSettings();
           if (active_overlays != overlays) {
             for (auto layer : overlay_layers) scene->Destroy(layer);
             overlay_layers.clear();
@@ -130,6 +134,7 @@ private:
           if (!input.texture) throw std::invalid_argument("Camera frame has no texture");
           camera_layer.replace<CameraFrameGeometry>(input.crop, CameraRotation(input.rotation), input.mirrored);
           camera_layer.assign<render::Texture>(renderer->ImportTexture(*input.texture));
+          camera_layer.replace<FaceBeauty>(beauty);
           const auto plan = scene->Evaluate({time, target_, step}, stop);
           camera_layer.remove<render::Texture>();
           const auto published = renderer->PublishPreview(*output, renderer->Draw(*plan));
@@ -225,6 +230,12 @@ void CaptureEffects::SetOverlays(Overlays overlays) const {
 
 void CaptureEffects::SetVoiceEffect(std::optional<VoiceEffect> effect) const {
   impl_->voice.store(effect, std::memory_order_relaxed);
+}
+
+void CaptureEffects::SetFaceBeauty(FaceBeauty beauty) const {
+  if (!detail::ValidFaceBeauty(beauty)) throw std::invalid_argument("Invalid capture beauty settings");
+  const std::lock_guard lock(impl_->mutex);
+  impl_->beauty = beauty;
 }
 
 } // namespace huxerui::avkit

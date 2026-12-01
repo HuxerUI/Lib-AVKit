@@ -118,18 +118,18 @@ bool SameStripInputs(const ProjectSnapshot& before, const ProjectSnapshot& after
 }
 
 std::shared_ptr<const StripResult> RetainStripSamples(const StripResult& displayed,
-    const ProjectSnapshot& before, const ProjectSnapshot& after) {
+    const ProjectSnapshot& before, std::shared_ptr<const ProjectSnapshot> after) {
   std::unordered_set<std::uint64_t> unchanged;
   for (const auto& previous_track : before.tracks) {
     if (previous_track.kind != TrackKind::Video && previous_track.kind != TrackKind::Audio) continue;
-    const auto track = std::ranges::find(after.tracks, previous_track.id, &TimelineTrack::id);
-    if (track == after.tracks.end() || track->kind != previous_track.kind) continue;
+    const auto track = std::ranges::find(after->tracks, previous_track.id, &TimelineTrack::id);
+    if (track == after->tracks.end() || track->kind != previous_track.kind) continue;
     for (const auto& previous : previous_track.clips) {
       const auto clip = std::ranges::find(track->clips, previous.id, &TimelineClip::id);
       if (clip == track->clips.end() || clip->placement != previous.placement) continue;
       const auto asset_id = clip->placement.source.asset;
       const auto old_asset = before.FindAsset(asset_id);
-      const auto new_asset = after.FindAsset(asset_id);
+      const auto new_asset = after->FindAsset(asset_id);
       if (old_asset && old_asset == new_asset)
         unchanged.insert(clip->id.value);
     }
@@ -138,14 +138,14 @@ std::shared_ptr<const StripResult> RetainStripSamples(const StripResult& display
   auto retained = std::make_shared<StripResult>(displayed);
   std::erase_if(retained->thumbnails, stale);
   std::erase_if(retained->waveform, stale);
-  retained->revision = after.revision;
+  retained->project = std::move(after);
   retained->error.clear();
   return retained;
 }
 
 std::shared_ptr<const StripResult> UpdateStripSamples(std::shared_ptr<const StripResult> current,
     std::shared_ptr<const StripResult> incoming, bool complete) {
-  if (!current || current->revision != incoming->revision ||
+  if (!current || current->project != incoming->project ||
       !Intersection(current->viewport.range, incoming->viewport.range)) return incoming;
   if (current->viewport.thumbnail_step != incoming->viewport.thumbnail_step)
     return complete ? incoming : current;
@@ -216,7 +216,7 @@ struct StripWorker::Impl {
         ++stats.started;
       }
 
-      auto result = std::make_shared<StripResult>(StripResult{work->generation, work->project->revision, work->viewport});
+      auto result = std::make_shared<StripResult>(StripResult{work->generation, work->project, work->viewport});
       try {
         if (thumbnails) {
           ReadStrip(pictures, TrackKind::Video, *work->project, *result, request, [&] {

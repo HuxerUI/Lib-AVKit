@@ -67,11 +67,16 @@ struct EditorMonitorViews {
   huxerui::View media;
   huxerui::View inspector;
   std::optional<CropPage> crop;
+  huxerui::State<huxerui::avkit::SourceCrop> crop_draft;
   std::function<void(std::optional<huxerui::avkit::SourceCrop>)> commit_crop;
   std::function<void()> cancel_crop;
+  std::shared_ptr<const huxerui::avkit::ProjectSnapshot> prepared_preview;
+  std::function<bool()> finish_preview_edit;
+  const char* back_label{"返回工作台"};
 };
 
-[[huxerui::composable]] huxerui::View WorkbenchCropEditor(const CropPage& page, EditorTransport transport,
+[[huxerui::composable]] huxerui::View WorkbenchCropEditor(const CropPage& page,
+    huxerui::State<huxerui::avkit::SourceCrop> draft, EditorTransport transport,
     std::optional<huxerui::avkit::PreviewFrame> frame, const huxerui::avkit::TimelinePreviewStatus& status,
     bool wide, std::function<void()> toggle_play, std::function<void()> pause,
     std::function<void(std::optional<huxerui::avkit::SourceCrop>)> commit, std::function<void()> cancel);

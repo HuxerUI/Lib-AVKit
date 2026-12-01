@@ -38,10 +38,10 @@ void CoverageSystem::update(entityx::EntityManager& entities, entityx::EventMana
 
   const auto stop = evaluation->stop;
   const auto budget = evaluation->analysis_budget;
-  const auto* device = root.component<const TimelineServices>()->device;
+  const auto device = root.component<const SceneRenderDevice>();
   const auto can_use = [&](const render::PixelInput& input) {
     const auto* texture = std::get_if<render::Texture>(&input);
-    if (!texture || !device || device->CanSample(*texture)) return true;
+    if (!texture || !device || device->device.CanSample(*texture)) return true;
     if (budget) return false;
     throw std::runtime_error("The analysis texture cannot be sampled on the render device");
   };
