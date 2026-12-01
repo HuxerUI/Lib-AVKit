@@ -167,6 +167,15 @@ struct PassCompiler {
                          {}, {}, {}, layout.opacity});
         return;
       }
+      case RenderNodeKind::ScriptTransition: {
+        const auto& transition = dynamic_cast<const ScriptTransitionNode&>(node);
+        const auto [outgoing, incoming] = AddSides(transition.sides);
+        const auto& layout = transition.placement;
+        MaskedDraw blend{.incoming_image_slot = PassImageSlot::PassOutput(incoming), .script = transition.sample};
+        draws.push_back({PassImageSlot::PassOutput(outgoing), layout.blend, layout.local_to_target,
+                         blend, {}, {}, layout.opacity});
+        return;
+      }
     }
     throw std::invalid_argument("Unknown render node kind");
   }

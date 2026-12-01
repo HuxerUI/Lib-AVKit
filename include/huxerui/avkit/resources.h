@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <huxerui/avkit/component.h>
@@ -45,6 +46,13 @@ struct PagMetadata {
 /// @brief Base of the immutable records stored in the catalog.
 struct ResourceData {
   virtual ~ResourceData() = default;
+};
+
+/// @brief Immutable JavaScript module source. AVKit snapshots the UTF-8 text into project documents.
+struct ScriptData final : ResourceData {
+  explicit ScriptData(std::string text) : source(std::move(text)) {}
+
+  std::string source;
 };
 
 /// @brief Ordered coverage frames sampled by a clip effect or transition.
@@ -88,6 +96,21 @@ public:
   /// @param reference Nonempty, unique resource key.
   /// @param asset Readable payload retained by AVKit.
   void RegisterResource(ResourceRef reference, RawAsset asset);
+
+  /// @brief Registers UTF-8 source as a JavaScript module.
+  /// @param reference Unique logical resource key.
+  /// @param script Source retained by the resource catalog.
+  void RegisterResource(ResourceRef reference, ScriptData script);
+
+  /// @brief Reads and registers a JavaScript module from a file.
+  /// @param reference Unique logical resource key.
+  /// @param file Source file read once during registration.
+  void RegisterScript(ResourceRef reference, File file);
+
+  /// @brief Reads and registers a bundled JavaScript module.
+  /// @param reference Unique logical resource key.
+  /// @param asset Source asset read once during registration.
+  void RegisterScript(ResourceRef reference, RawAsset asset);
 
   /// @brief Registers PAG content and its editable slots under one key.
   /// @param reference Nonempty, unique resource key.

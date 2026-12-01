@@ -115,6 +115,8 @@ struct OverlayParams {
   std::optional<analysis::TrackingAnchor> anchor;
   /// Optional metric depth for a clip attachment.
   std::optional<OcclusionDepth> depth;
+  /// Optional Entity name in the owner's script scope.
+  std::string name;
 
   bool operator==(const OverlayParams&) const = default;
 };
@@ -248,6 +250,8 @@ struct TimelineClip {
   std::optional<TimeRange> sampling_range;
   /// Skin smoothing and lower-face contour controls for this source.
   FaceBeauty beauty;
+  /// Optional Entity name in the owner's script scope.
+  std::string name;
 
   bool operator==(const TimelineClip&) const = default;
 };
@@ -264,6 +268,15 @@ struct TimelineTrack {
   bool operator==(const TimelineTrack&) const = default;
 };
 
+/// @brief One project-level frame script with its own Entity scope.
+struct ProjectScript {
+  InstanceId id;
+  Script script;
+  std::vector<EditTarget> targets;
+
+  bool operator==(const ProjectScript&) const = default;
+};
+
 /// @brief Immutable project data shared by prepared edits, preview, export, and history.
 /// Track order defines compositing order from bottom to top.
 struct ProjectSnapshot {
@@ -275,6 +288,8 @@ struct ProjectSnapshot {
   std::vector<TransitionInstance> transitions;
   /// Canvas layers drawn over the video tracks in stored order.
   Overlays overlays;
+  /// Ordered frame scripts evaluated over the project clock.
+  std::vector<ProjectScript> scripts;
 
   /// @brief Returns the full project interval, including overlays beyond the last clip.
   /// @return [0, end), where end is the latest clip or overlay end. An empty project has zero duration.
@@ -505,6 +520,20 @@ public:
   /// @param keys Optional curve with strictly increasing times relative to the start of the transition.
   /// @throws std::invalid_argument If the transition does not have a mask effect.
   void SetTransitionFeather(InstanceId instance, float feather, std::vector<Keyframe<float>> keys = {});
+
+  /// @brief Sets the Entity name on a clip.
+  /// @param id Clip to name.
+  /// @param name Name visible to the owning script scope. Empty clears it.
+  void SetClipName(ClipId id, std::string name);
+
+  /// @brief Adds a frame script to the project with its own Entity namespace.
+  /// @param script Module reference, frame entry kind, and optional parameter curves.
+  /// @param targets Stable identities of clips or overlays visible to this script.
+  InstanceId AddScript(Script script, std::vector<EditTarget> targets);
+
+  /// @brief Removes a project-level frame script without removing its targets.
+  /// @param id Stable script instance identifier.
+  void RemoveScript(InstanceId id);
 
   /// @brief Removes the transition from the draft.
   /// @param instance Stable ID of the transition to remove.

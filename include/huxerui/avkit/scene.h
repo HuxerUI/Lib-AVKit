@@ -21,6 +21,7 @@
 
 namespace huxerui::avkit {
 
+class JsBindingRegistry;
 class TimelineSampler;
 
 /// @brief Ordered stages within one evaluation. Systems in a stage run in registration order.
@@ -28,7 +29,8 @@ enum class SceneSystemPhase {
   BeforeSampling, ResolveTiming, SampleSources, AfterSampling, ResolveLayers, BeforeCompile,
   /// Resolves visual values from sampled inputs. A paused edit can repeat this stage for the same frame.
   ResolveVisuals,
-  Spatial, Preroll, BeforeAudio, Audio,
+  /// Applies scoped script writes immediately before constructing the render tree.
+  BeforeSpatial, Spatial, Preroll, BeforeAudio, Audio,
 };
 
 /// @brief Owns one EntityX scene and evaluates it into render plans.
@@ -41,10 +43,20 @@ public:
   ~RenderScene();
 
   /// @brief Returns the native EntityX entity manager on the scene's owning sequence.
+  /// Use CreateEntity to initialize the base properties of new AVKit entities.
   entityx::EntityManager& Entities();
+
+  /// @brief Creates an entity with its base properties on the scene's owning sequence.
+  /// @param properties Optional scoped name and initial enabled state.
+  /// @return Entity ready for components to be attached.
+  entityx::Entity CreateEntity(EntityProperties properties = {});
 
   /// @brief Returns the native EntityX event manager on the scene's owning sequence.
   entityx::EventManager& Events();
+
+  /// @brief Returns the scene's JavaScript binding registry. Include js_binding.h to register bindings.
+  /// Register extensions on the owning sequence before the first evaluation.
+  JsBindingRegistry& JsBindings() noexcept;
 
   /// @brief The single scene-owned entity for evaluation-wide components.
   /// Keep the root and its SceneFrameContext alive for the lifetime of the scene.

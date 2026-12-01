@@ -52,6 +52,7 @@ void TrackingSystem::update(entityx::EntityManager& entities, entityx::EventMana
   const auto stop = root.component<const VideoEvaluationOptions>()->stop;
   std::map<entityx::Entity, std::vector<analysis::TrackedPart>> requirements;
   for (auto entity : entities.entities_with_components<ClipAttachment, LandmarkAttachment>()) {
+    if (!IsLayerEnabled(entity)) continue;
     const auto clip = entity.component<ClipAttachment>()->clip;
     if (clip && clip.has_component<ClipId>()) requirements[clip].push_back(entity.component<LandmarkAttachment>()->binding.part);
   }
@@ -76,9 +77,10 @@ void TrackingSystem::update(entityx::EntityManager& entities, entityx::EventMana
     const auto person = std::ranges::find(tracking.people, *tracking.primary, &analysis::TrackedPersonSample::person);
     if (person != tracking.people.end()) entity.assign<PrimaryTrackedPerson>(&*person);
   }
-  entities.each<ClipAttachment, LandmarkAttachment>([&](entityx::Entity, ClipAttachment& attachment, LandmarkAttachment& tracking) {
+  entities.each<ClipAttachment, LandmarkAttachment>([&](entityx::Entity layer, ClipAttachment& attachment, LandmarkAttachment& tracking) {
     if (!tracking.anchor) return;
-    const auto subject = attachment.clip ? attachment.clip.component<PrimaryTrackedPerson>() : entityx::ComponentHandle<PrimaryTrackedPerson>{};
+    const auto subject = IsLayerEnabled(layer) && IsEnabled(tracking.anchor)
+        ? attachment.clip.component<PrimaryTrackedPerson>() : entityx::ComponentHandle<PrimaryTrackedPerson>{};
     const auto mapping = subject ? attachment.clip.component<ClipSourceMapping>() : entityx::ComponentHandle<ClipSourceMapping>{};
     const auto transform = mapping ? AnchorTransform(tracking.binding, *subject->person,
         mapping->source_to_clip, canvas) : std::nullopt;

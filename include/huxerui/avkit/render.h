@@ -168,6 +168,19 @@ struct PagTransitionSample {
   media::MediaTimestamp offset, duration;
 };
 
+/// @brief CPU-evaluated controls for a two-input GPU transition.
+struct ScriptTransitionSample {
+  /// Blend progress in [0, 1]. A zero direction selects crossfade.
+  float progress{};
+  Point direction;
+  /// Soft edge width in normalized wipe coordinates.
+  float softness{};
+  /// Placement of each complete side in normalized canvas coordinates.
+  std::array<Rect, 2> sides{{{0, 0, 1, 1}, {0, 0, 1, 1}}};
+
+  bool operator==(const ScriptTransitionSample&) const = default;
+};
+
 /// @brief How a drawable result is placed and blended into its parent.
 struct NodePlacement {
   Blend blend{Blend::PremultipliedOver};
@@ -177,7 +190,10 @@ struct NodePlacement {
 };
 
 /// @brief Operation performed by a render node.
-enum class RenderNodeKind { Image, Texture, Pag, Composite, BackgroundReplacement, DepthOcclusion, MaskTransition, PagTransition, FaceBeauty };
+enum class RenderNodeKind {
+  Image, Texture, Pag, Composite, BackgroundReplacement, DepthOcclusion, MaskTransition, PagTransition, FaceBeauty,
+  ScriptTransition,
+};
 
 /// @brief Base of the operations supported by a render plan.
 class RenderNode {
@@ -387,6 +403,21 @@ struct PagTransitionNode final : RenderNode {
 
   std::array<CompositeNode, 2> sides;
   PagTransitionSample sample;
+  NodePlacement placement;
+};
+
+/// @brief Mixes two isolated compositions with evaluated script controls.
+struct ScriptTransitionNode final : RenderNode {
+  /// @param children Outgoing and incoming compositions, respectively.
+  /// @param effect Evaluated blend progress and side placements.
+  /// @param layout Placement of the mixed result in its parent.
+  ScriptTransitionNode(std::array<CompositeNode, 2> children, ScriptTransitionSample effect, NodePlacement layout = {})
+      : sides(std::move(children)), sample(effect), placement(layout) {}
+
+  RenderNodeKind Kind() const noexcept override { return RenderNodeKind::ScriptTransition; }
+
+  std::array<CompositeNode, 2> sides;
+  ScriptTransitionSample sample;
   NodePlacement placement;
 };
 

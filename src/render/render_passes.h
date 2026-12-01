@@ -28,6 +28,7 @@ struct MaskedDraw {
   bool inverted;
   Rect mask_region;
   PassImageSlot incoming_image_slot;
+  std::optional<ScriptTransitionSample> script;
 
   bool operator==(const MaskedDraw&) const = default;
 };

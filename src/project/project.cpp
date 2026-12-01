@@ -103,6 +103,7 @@ void ValidateOverlay(const PagOverlayInstance& overlay) {
 }
 
 void ValidateOverlayParams(const OverlayParams& params, bool attached) {
+  Check(params.name.size() <= 80 && params.name.find('\0') == std::string::npos, "Invalid overlay Entity name");
   const auto& transform = params.transform;
   ValidateRect({transform.translation.x, transform.translation.y, transform.scale.width, transform.scale.height});
   Check(std::isfinite(transform.rotation_degrees) && std::isfinite(transform.pivot.x) &&
@@ -171,8 +172,32 @@ std::pair<TimelineClip, TimelineClip> DivideClip(const TimelineClip& original, M
   return {std::move(left), std::move(right)};
 }
 
+void ValidateScript(const Script& script, ScriptKind kind, std::optional<media::MediaTimestamp> duration = {}) {
+  Check(script.kind == kind && HasResourceKey(script.resource), "Invalid JavaScript entry point");
+  Check(script.parameters.size() <= 32, "Too many JavaScript parameters");
+  std::unordered_set<std::string> names;
+  for (const auto& parameter : script.parameters) {
+    Check(!parameter.name.empty() && parameter.name.size() <= 80 && parameter.name.find('\0') == std::string::npos &&
+          names.insert(parameter.name).second &&
+          std::isfinite(parameter.value), "Invalid or duplicate JavaScript parameter");
+    std::optional<media::MediaTimestamp> previous;
+    for (const auto& key : parameter.keys) {
+      Check(key.time.timescale && !Before(key.time, {}) && (!duration || !Before(*duration, key.time)) &&
+          (!previous || Before(*previous, key.time)) && std::isfinite(key.value) &&
+          (key.interpolation == Interpolation::Hold || key.interpolation == Interpolation::Linear),
+          "Invalid JavaScript parameter keyframe");
+      previous = key.time;
+    }
+  }
+}
+
 void ValidateTransition(const TransitionSpec& spec) {
   ValidateRange(spec.range);
+  const auto duration = Difference(spec.range.end, spec.range.start);
+  if (const auto* script = std::get_if<Script>(&spec.effect)) {
+    ValidateScript(*script, ScriptKind::Transition, duration);
+    return;
+  }
   if (const auto* animation = std::get_if<PagTransition>(&spec.effect)) {
     Check(HasResourceKey(animation->resource), "A PAG transition needs a resource key");
     return;
@@ -181,7 +206,6 @@ void ValidateTransition(const TransitionSpec& spec) {
   Check(HasResourceKey(mask.resource), "A transition needs a mask resource key");
   const auto coverage = [](float value) { return std::isfinite(value) && value >= 0 && value <= 1; };
   Check(coverage(mask.feather), "Transition feather must be between zero and one");
-  const auto duration = Difference(spec.range.end, spec.range.start);
   std::optional<media::MediaTimestamp> previous;
   for (const auto& key : mask.feather_keys) {
     Check(key.time.timescale && !Before(key.time, {}) && !Before(duration, key.time) &&
@@ -299,6 +323,33 @@ std::uint64_t ValidateProject(const ProjectSnapshot& snapshot) {
     max_id = std::max(max_id, id.value);
   };
   for (const auto& [key, media] : snapshot.Assets()) ValidateAsset(*media);
+  std::unordered_set<std::uint64_t> scoped_targets;
+  for (const auto& instance : snapshot.scripts) {
+    unique_id(instance.id);
+    ValidateScript(instance.script, ScriptKind::Frame);
+    Check(instance.targets.size() <= 256, "Too many script targets");
+    std::unordered_set<std::string> aliases;
+    for (const auto& target : instance.targets) {
+      const auto clip = target.AsClip();
+      const auto overlay = target.AsOverlay();
+      Check(((clip && clip->value) || (overlay && overlay->value)) &&
+            scoped_targets.insert(clip ? clip->value : overlay->value).second, "Invalid or duplicate script target");
+      const auto claim = [&](const std::string& name) {
+        Check(name.empty() || aliases.insert(name).second, "Duplicate Entity name in a script scope");
+      };
+      if (overlay)
+        if (const auto* params = snapshot.overlays.FindParams(*overlay)) claim(params->name);
+      for (const auto& track : snapshot.tracks) {
+        if (clip) {
+          const auto found = std::ranges::find(track.clips, *clip, &TimelineClip::id);
+          if (found != track.clips.end()) claim(found->name);
+        } else {
+          for (const auto& source : track.clips)
+            if (const auto* params = source.stickers.FindParams(*overlay)) claim(params->name);
+        }
+      }
+    }
+  }
   snapshot.overlays.ForEach([&](const auto& overlay) {
     unique_id(overlay.id);
     ValidateOverlayParams(overlay.params, false);
@@ -322,6 +373,7 @@ std::uint64_t ValidateProject(const ProjectSnapshot& snapshot) {
     media::MediaTimestamp earlier_end;
     for (const auto& clip : track.clips) {
       unique_id(clip.id);
+      Check(clip.name.size() <= 80 && clip.name.find('\0') == std::string::npos, "Invalid clip Entity name");
       const auto& source = clip.placement.source;
       const auto& timeline = clip.placement.timeline;
       ValidateRange(timeline);
@@ -330,15 +382,23 @@ std::uint64_t ValidateProject(const ProjectSnapshot& snapshot) {
         const auto prior = previous->placement.timeline;
         Check(!Before(timeline.start, prior.start), "Timeline clips must be ordered by start time");
         if (Before(timeline.start, prior.end)) {
-          const auto match = transitions.find(previous->id.value);
-          Check(track.kind == TrackKind::Video && match != transitions.end() && match->second->to == clip.id,
-                "Overlapping clips on a track need a transition");
-          const auto& range = match->second->spec.range;
-          Check(!Before(range.start, timeline.start) && !Before(prior.end, range.end) && !Before(timeline.end, prior.end),
-                "Transition range must fit both adjacent clips in playback order");
           Check(!Before(timeline.start, earlier_end), "A transition cannot overlap a third clip on its track");
-          Check(previous->destination == clip.destination, "Transitions require matching clip rectangles");
-          transitions.erase(match);
+          if (track.kind == TrackKind::Video) {
+            const auto match = transitions.find(previous->id.value);
+            Check(match != transitions.end() && match->second->to == clip.id,
+                  "Overlapping clips on a track need a transition");
+            const auto& range = match->second->spec.range;
+            Check(!Before(range.start, timeline.start) && !Before(prior.end, range.end) && !Before(timeline.end, prior.end),
+                  "Transition range must fit both adjacent clips in playback order");
+            Check(previous->destination == clip.destination, "Transitions require matching clip rectangles");
+            transitions.erase(match);
+          } else {
+            const auto follows_transition = previous->audio_of && clip.audio_of &&
+                std::ranges::any_of(snapshot.transitions, [&](const auto& transition) {
+                  return transition.from == *previous->audio_of && transition.to == *clip.audio_of;
+                });
+            Check(follows_transition, "Overlapping audio on a track must follow the same video transition");
+          }
         }
         earlier_end = prior.end;
       }
@@ -884,6 +944,12 @@ void ProjectEdit::SetTransitionRange(InstanceId instance, TimeRange range) {
     for (auto& key : keys) key.time = detail::Retime(key.time, before, after);
     mask->feather_keys = std::move(keys);
   }
+  if (auto* script = std::get_if<Script>(&spec.effect); script && before != after) {
+    auto parameters = script->parameters;
+    for (auto& parameter : parameters)
+      for (auto& key : parameter.keys) key.time = detail::Retime(key.time, before, after);
+    script->parameters = std::move(parameters);
+  }
   spec.range = range;
 }
 
@@ -893,6 +959,20 @@ void ProjectEdit::SetTransitionFeather(InstanceId instance, float feather, std::
   Check(mask != nullptr, "Only mask transitions support feathering");
   mask->feather = feather;
   mask->feather_keys = std::move(keys);
+}
+
+void ProjectEdit::SetClipName(ClipId id, std::string name) { Clip(id).name = std::move(name); }
+
+InstanceId ProjectEdit::AddScript(Script script, std::vector<EditTarget> targets) {
+  ValidateScript(script, ScriptKind::Frame);
+  const InstanceId id{AllocateId()};
+  draft_.scripts.push_back({id, std::move(script), std::move(targets)});
+  return id;
+}
+
+void ProjectEdit::RemoveScript(InstanceId id) {
+  Check(std::erase_if(draft_.scripts, [id](const auto& script) { return script.id == id; }) != 0,
+        "Unknown project script");
 }
 
 void ProjectEdit::RemoveTransition(InstanceId instance) {
@@ -946,7 +1026,8 @@ PreparedEdit Project::PrepareEdit(const std::function<void(ProjectEdit&)>& chang
     });
   }
   if (draft.canvas_size == base->canvas_size && draft.tracks == base->tracks &&
-      draft.transitions == base->transitions && draft.overlays == base->overlays && draft.resources_ == base->resources_)
+      draft.transitions == base->transitions && draft.overlays == base->overlays && draft.scripts == base->scripts &&
+      draft.resources_ == base->resources_)
     return {base, base, generation_, next_id_};
   Check(detail::ValidateProject(draft) < next_id, "Invalid project identifier counter");
   return {base, std::make_shared<const ProjectSnapshot>(std::move(draft)), generation_, next_id};

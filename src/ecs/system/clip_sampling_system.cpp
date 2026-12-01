@@ -48,11 +48,13 @@ void ClipSamplingSystem::update(entityx::EntityManager& entities, entityx::Event
   ClearComponents<FittedTransform2D>(entities);
   std::set<entityx::Entity> analysis_sources;
   for (auto entity : entities.entities_with_components<ClipAttachment>()) {
+    if (!IsLayerEnabled(entity)) continue;
     if (entity.has_component<LandmarkAttachment>() || entity.has_component<OcclusionDepth>())
       analysis_sources.insert(entity.component<ClipAttachment>()->clip);
   }
   entities.each<ClipLocalTime, StillImageSource, ClipFit, Transform2D>([&](entityx::Entity entity,
       const ClipLocalTime&, const StillImageSource& input, const ClipFit& layout, const Transform2D& transform) {
+    if (!IsEnabled(entity)) return;
     const auto image = catalog.FindMedia(input.resource);
     if (!image || !image->still_image || image->tracks.empty() || !image->tracks.front().display_size)
       throw std::invalid_argument("A still-image clip needs imported display dimensions: " + input.resource.key);
@@ -68,6 +70,7 @@ void ClipSamplingSystem::update(entityx::EntityManager& entities, entityx::Event
         double(std::numeric_limits<std::uint32_t>::max())));
   };
   for (auto entity : entities.entities_with_components<VideoFrameRef, ClipFit, Transform2D>()) {
+    if (!IsEnabled(entity)) continue;
     const auto& picture = *entity.component<VideoFrameRef>();
     if (!picture.picture) continue;
     const auto& layout = *entity.component<ClipFit>();

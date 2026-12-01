@@ -83,6 +83,8 @@ struct EditTemplateRecipe {
   std::vector<TemplateTransition> transitions;
   /// Built-in file-backed slots, resolved from the catalog when creating the project.
   std::vector<TemplateResourceSlot> resource_slots;
+  /// Optional project-clock script for this template instance.
+  std::optional<Script> script;
 };
 
 /// @brief Retrieves a registered recipe by its exact resource identity.

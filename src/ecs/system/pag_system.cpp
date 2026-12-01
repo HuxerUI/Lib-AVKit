@@ -14,7 +14,7 @@ void PagSystem::update(entityx::EntityManager& entities, entityx::EventManager&,
   ClearComponents<PagLayerSample>(entities);
   entities.each<PagOverlay, LayerLocalTime>([&](entityx::Entity layer, const PagOverlay& overlay,
                                                 const LayerLocalTime& time) {
-    if (layer.has_component<render::Texture>() || layer.has_component<render::ImagePixels>() ||
+    if (!IsLayerEnabled(layer) || layer.has_component<render::Texture>() || layer.has_component<render::ImagePixels>() ||
         layer.has_component<HiddenLayer>()) return;
     if (const auto tracking = layer.component<LandmarkAttachment>();
         tracking && (!tracking->anchor || !tracking->anchor.has_component<Affine2D>())) return;

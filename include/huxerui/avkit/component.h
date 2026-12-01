@@ -7,6 +7,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -161,12 +162,38 @@ struct PagTransition {
   bool operator==(const PagTransition&) const = default;
 };
 
+/// @brief Selects the JavaScript entry point and its output contract.
+enum class ScriptKind { Frame, Transition };
+
+/// @brief One scalar input to a JavaScript entry point.
+struct ScriptParameter {
+  std::string name;
+  float value{};
+  /// Optional curve on the entry's local media clock.
+  std::vector<Keyframe<float>> keys;
+
+  bool operator==(const ScriptParameter&) const = default;
+};
+
+/// @brief Caller-authored component referencing a registered JavaScript module.
+struct Script {
+  /// Immutable source registered through ResourceInputs.
+  ResourceRef resource;
+  /// Frame calls onInit before delivering events and then calls onUpdate. Both exports are optional.
+  /// Transition calls onTransition on an active TransitionLink.
+  ScriptKind kind{ScriptKind::Frame};
+  /// Values exposed under ctx.params after sampling their local curves.
+  std::vector<ScriptParameter> parameters;
+
+  bool operator==(const Script&) const = default;
+};
+
 /// @brief Authored transition over a project-time overlap.
 struct TransitionSpec {
   /// Half-open overlap on the project clock.
   TimeRange range;
   /// The effect evaluated across the overlap.
-  std::variant<MaskTransition, PagTransition> effect;
+  std::variant<MaskTransition, PagTransition, Script> effect;
 
   bool operator==(const TransitionSpec&) const = default;
 };
@@ -181,6 +208,22 @@ struct TransitionSpec {
 /// A layer can use Affine2D directly as an explicit local matrix. The tracking system sets it on its own anchors.
 /// @{
 
+/// @brief Base properties installed when RenderScene creates an entity.
+struct EntityProperties {
+  /// Optional lookup name within the owning script scope. An empty string makes the entity anonymous.
+  std::string name;
+  /// Whether built-in systems evaluate this entity. Update before the next full frame or audio block.
+  bool enabled{true};
+};
+
+/// @brief Reports whether an AVKit entity is enabled for evaluation.
+/// @param entity Entity to check. Invalid entities and entities without scene properties do not participate.
+inline bool IsEnabled(entityx::Entity entity) {
+  if (!entity) return false;
+  const auto properties = entity.component<const EntityProperties>();
+  return properties && properties->enabled;
+}
+
 /// @brief Editable placement of a unit layer in its parent's normalized coordinates.
 struct Transform2D {
   /// Translation of the unit layer before pivot rotation, in parent coordinates.
@@ -190,6 +233,14 @@ struct Transform2D {
   /// Clockwise angle in degrees. The resolver accounts for the physical canvas aspect ratio.
   float rotation_degrees{};
   Point pivot{0.5F, 0.5F}; ///< Rotation center in unit-layer coordinates.
+
+  /// @brief Checks positive scale and finite placement values with magnitude at most 1,000,000.
+  bool Validate() const noexcept {
+    const auto in_range = [](float value) { return std::isfinite(value) && std::abs(value) <= 1.0e6F; };
+    return scale.width > 0 && scale.height > 0 && in_range(scale.width) && in_range(scale.height) &&
+           in_range(translation.x) && in_range(translation.y) && in_range(rotation_degrees) &&
+           in_range(pivot.x) && in_range(pivot.y);
+  }
 
   bool operator==(const Transform2D&) const = default;
 };
@@ -214,6 +265,9 @@ struct LayerCompositing {
   render::Blend blend{render::Blend::PremultipliedOver};
   /// Multiplier in [0, 1] applied after sampling.
   float opacity{1.0F};
+
+  /// @brief Checks whether the opacity multiplier is in its supported range.
+  bool Validate() const noexcept { return opacity >= 0 && opacity <= 1; }
 };
 
 /// @brief Excludes a layer from final composition for this sample.
@@ -520,6 +574,12 @@ class TimelineVideoSource;
 /// Project projection and AVKit systems maintain these components for evaluation and render tree compilation.
 /// @{
 
+/// @brief Restricts name and component queries to the entities created by one template application.
+struct ScriptScope {
+  /// Entity that owns the template's frame script.
+  entityx::Entity owner;
+};
+
 /// @brief Two clip entities and the roots of their offscreen transition passes.
 struct TransitionLink {
   /// Outgoing and incoming clip entities, respectively.
@@ -541,9 +601,6 @@ struct TransitionLocalTime {
   /// Local overlap time and full overlap duration.
   media::MediaTimestamp elapsed, duration;
 };
-
-/// @brief Starts an isolated transition side for this entity's spatial descendants.
-struct TransitionSideRoot {};
 
 /// @brief Decoded video picture borrowed for clip fitting and analysis during one frame evaluation.
 /// Its PTS can differ from the requested source time when the picture covers that time.

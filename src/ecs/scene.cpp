@@ -10,7 +10,9 @@
 #include "ecs/decoded_image_cache.h"
 #include "ecs/system/layer_timing_system.h"
 #include "ecs/system/pag_system.h"
+#include "ecs/system/script_system.h"
 #include "ecs/system/spatial_system.h"
+#include "script/js_binding.h"
 #include "support/cancellation.h"
 
 namespace huxerui::avkit {
@@ -26,7 +28,8 @@ struct RenderScene::Impl {
   }
 
   entityx::EntityX runtime;
-  entityx::Entity root = runtime.entities.create();
+  JsBindingRegistry js_bindings;
+  entityx::Entity root;
   struct RegisteredSystem { const std::type_info* type; SceneSystemPhase phase; UpdateSystem update; };
   std::vector<RegisteredSystem> systems;
   bool configured{};
@@ -38,14 +41,17 @@ RenderScene::RenderScene(const ResourceInputs& resources)
     : RenderScene(detail::ResourceAccess::Catalog(resources)) {}
 
 RenderScene::RenderScene(std::shared_ptr<const ResourceCatalog> resources) : impl_(std::make_unique<Impl>()) {
+  impl_->root = CreateEntity();
   impl_->root.assign<SceneFrameContext>();
   if (!resources) resources = std::make_shared<const ResourceCatalog>();
   impl_->root.assign<std::shared_ptr<const ResourceCatalog>>(resources);
   if (auto analysis = analysis::detail::CreateNcnnAnalysisProvider(resources))
     impl_->root.assign<std::shared_ptr<analysis::AnalysisProvider>>(std::move(analysis));
   impl_->root.assign<detail::DecodedImageCache>();
+  detail::JsBindingAccess::RegisterBuiltins(impl_->js_bindings);
   RegisterSystemAt<detail::LayerTimingSystem>(SceneSystemPhase::BeforeCompile);
   RegisterSystemAt<detail::PagSystem>(SceneSystemPhase::ResolveVisuals);
+  RegisterSystemAt<detail::ScriptSystem>(SceneSystemPhase::BeforeSpatial, impl_->js_bindings);
   RegisterSystemAt<detail::SpatialSystem>(SceneSystemPhase::Spatial);
 }
 
@@ -53,7 +59,20 @@ RenderScene::~RenderScene() = default;
 
 entityx::EntityManager& RenderScene::Entities() { return impl_->runtime.entities; }
 
+entityx::Entity RenderScene::CreateEntity(EntityProperties properties) {
+  auto entity = Entities().create();
+  try {
+    entity.assign<EntityProperties>(std::move(properties));
+  } catch (...) {
+    entity.destroy();
+    throw;
+  }
+  return entity;
+}
+
 entityx::EventManager& RenderScene::Events() { return impl_->runtime.events; }
+
+JsBindingRegistry& RenderScene::JsBindings() noexcept { return impl_->js_bindings; }
 
 entityx::SystemManager& RenderScene::Systems() { return impl_->runtime.systems; }
 
@@ -165,22 +184,32 @@ void RenderScene::RunSystems(SceneSystemPhase first, SceneSystemPhase last, std:
   auto& state = *impl_;
   if (state.evaluating) throw std::logic_error("Scene evaluation cannot be reentered");
   struct Evaluation {
-    bool& active;
+    Impl& state;
+    SceneSystemPhase first, last;
+    bool completed{};
 
-    ~Evaluation() { active = false; }
-  } evaluation{state.evaluating};
+    ~Evaluation() {
+      detail::JsBindingAccess::CaptureEvents(state.js_bindings, std::nullopt);
+      if (!completed) detail::JsBindingAccess::ClearEvents(state.js_bindings, first, last);
+      state.evaluating = false;
+    }
+  } evaluation{state, first, last};
   state.evaluating = true;
   detail::CheckCancelled(stop);
   if (!state.configured) {
+    state.js_bindings.Seal(state.runtime.events);
     Systems().configure();
     state.configured = true;
   }
+  detail::JsBindingAccess::ClearEvents(state.js_bindings, first, last);
   for (const auto& system : state.systems) {
     if (system.phase < first || system.phase > last) continue;
     detail::CheckCancelled(stop);
+    detail::JsBindingAccess::CaptureEvents(state.js_bindings, system.phase);
     system.update(Systems(), step);
   }
   detail::CheckCancelled(stop);
+  evaluation.completed = true;
 }
 
 std::shared_ptr<const render::RenderPlan> RenderScene::Compile(std::stop_token stop) {
@@ -197,9 +226,16 @@ std::shared_ptr<const render::RenderPlan> RenderScene::Compile(entityx::Entity t
   struct Release {
     entityx::Entity root;
 
-    ~Release() { root.remove<detail::RenderPlanRequest>(); }
+    ~Release() {
+      if (auto script = root.component<detail::ScriptEvaluation>()) {
+        script->Restore(0);
+        root.remove<detail::ScriptEvaluation>();
+      }
+      root.remove<detail::RenderPlanRequest>();
+    }
   } release{root};
-  RunPhase(SceneSystemPhase::Spatial, stop);
+  root.assign<detail::ScriptEvaluation>(stop);
+  RunSystems(SceneSystemPhase::BeforeSpatial, SceneSystemPhase::Spatial, stop, {});
   request->plan->resources_ = SceneResources(root);
   return std::move(request->plan);
 }

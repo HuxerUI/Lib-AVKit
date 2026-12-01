@@ -41,7 +41,7 @@ float LaneHeight(media::TrackKind kind) {
 
 enum class EditorTools { Main, Clip, Media, Audio, Captions, Stickers, PictureInPicture, Overlay, Canvas };
 enum class OverlayPage { Font, Style, Background, Position };
-enum class EditorPanel { None, Overlay, Picture, Audio, Stickers, Beauty };
+enum class EditorPanel { None, Overlay, Picture, Audio, Stickers, Beauty, Transition };
 enum class PicturePage { Display, Position, Alignment };
 enum class BeautyPage { Categories, Skin, Shape, Makeup, Smoothing, Brightening, VFace, EyeEnlargement, Lipstick };
 enum class AudioPage { Volume, Fades, Voice };
@@ -1596,6 +1596,18 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
   auto active_section = section.Get();
   if (active_section == EditorTools::Canvas && !has_media) active_section = EditorTools::Main;
   const auto current = selection ? EditorTools::Clip : overlay_selection ? EditorTools::Overlay : active_section;
+  const bool can_transition = project && selection && CanAddWorkbenchTransition(*project, selection->id);
+  const auto choose_transition = [edit, selection, move_to](std::optional<ResourceRef> effect) {
+    if (!selection) return;
+    std::optional<TimeRange> range;
+    if (edit([&](Project& value) {
+          const auto before = value.Snapshot();
+          range = SetWorkbenchTransition(value, selection->id, std::move(effect));
+          return before != value.Snapshot();
+        }) && range) {
+      move_to(std::midpoint(Seconds(range->start), Seconds(range->end)));
+    }
+  };
   const auto lanes = TimelineLanes(project.get());
   const float pinned_height = kRulerHeight + LaneHeight(media::TrackKind::Video);
   const auto auxiliary_height = std::accumulate(lanes.begin() + 1, lanes.end(), 0.0F,
@@ -2574,6 +2586,25 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
         add_overlay(&sticker);
       }), close_panel);
       break;
+    case EditorPanel::Transition:
+      if (can_transition) {
+        const auto current_transition = std::ranges::find(project->transitions, selection->id, &TransitionInstance::from);
+        const auto* script = current_transition != project->transitions.end()
+            ? std::get_if<Script>(&current_transition->spec.effect) : nullptr;
+        const auto active = script ? std::string_view(script->resource.key) : std::string_view{};
+        std::vector<View> choices;
+        choices.push_back(WorkbenchTool(app::images::icons_transition, "无", theme,
+            [choose_transition] { choose_transition(std::nullopt); }, allowed, true,
+            current_transition == project->transitions.end()).With(Grow()).Key("none"));
+        for (const auto& choice : kWorkbenchTransitions) {
+          choices.push_back(WorkbenchTool(choice.icon, choice.label, theme,
+              [choose_transition, key = choice.key] { choose_transition(ResourceRef{key}); },
+              allowed, true, active == choice.key).With(Grow()).Key(choice.key));
+        }
+        dock = EditorDock(theme, Text("转场", TextRole::Title), close_panel,
+            Row(std::move(choices)).With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Center)));
+      }
+      break;
   }
   const bool dock_open = bool(dock);
   const auto up = [current, dock_open, back, allowed, close_panel, select_target, enter, crop_page,
@@ -2787,6 +2818,8 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
       break;
     case EditorTools::Clip:
       actions.push_back(utility(app::images::icons_split, "分割", split, can_split));
+      if (can_transition)
+        actions.push_back(utility(app::images::icons_transition, "转场", [panel] { panel = EditorPanel::Transition; }, true));
       if (crop_size) actions.push_back(utility(app::images::icons_crop, "裁剪", open_crop, true));
       actions.push_back(utility(app::images::icons_reverse, selection->placement.source.reverse ? "正放" : "倒放", reverse, true));
       if (selected_kind == media::TrackKind::Video)

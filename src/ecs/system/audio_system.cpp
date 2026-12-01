@@ -63,7 +63,7 @@ void AudioSystem::update(entityx::EntityManager& entities, entityx::EventManager
     auto first = *live.begin();
     auto next = live.begin();
     ++next;
-    if (next == live.end() && !Robot(first)) {
+    if (next == live.end() && IsEnabled(first) && !Robot(first)) {
       const auto& pcm = first.component<LivePcmInput>()->frame;
       if (pcm.pts == block->start && pcm.sample_count == block->samples && pcm.format == format) {
         block->output = pcm;
@@ -76,7 +76,7 @@ void AudioSystem::update(entityx::EntityManager& entities, entityx::EventManager
   if (sources) {
     entities.each<MediaSource, TimeRange, SourceTiming, AudioMix>([&](entityx::Entity clip,
         const MediaSource& media, const TimeRange& range, const SourceTiming& timing, const AudioMix& mix) {
-      if (!media.audio_track) return;
+      if (!IsEnabled(clip) || !media.audio_track) return;
       const auto& track = *media.audio_track;
       const auto begin = AtScale(range.start, format.sample_rate).ticks;
       const auto finish = AtScale(range.end, format.sample_rate).ticks;
@@ -111,6 +111,7 @@ void AudioSystem::update(entityx::EntityManager& entities, entityx::EventManager
   }
 
   entities.each<LivePcmInput>([&](entityx::Entity input, const LivePcmInput& pcm) {
+    if (!IsEnabled(input)) return;
     const auto& frame = pcm.frame;
     if (frame.pts != block->start || frame.sample_count != block->samples || frame.format != format)
       throw std::invalid_argument("Live PCM must match the current audio block");

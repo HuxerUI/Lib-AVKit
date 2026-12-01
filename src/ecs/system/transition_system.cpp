@@ -2,6 +2,7 @@
 
 #include "ecs/scene_evaluation.h"
 #include "ecs/decoded_image_cache.h"
+#include "ecs/scene_events.h"
 
 #include <huxerui/avkit/component.h>
 
@@ -31,8 +32,9 @@ float FeatherAt(const MaskTransition& spec, MediaTimestamp offset) {
 
 } // namespace
 
-void TransitionSystem::update(entityx::EntityManager& entities, entityx::EventManager&, entityx::TimeDelta) {
+void TransitionSystem::update(entityx::EntityManager& entities, entityx::EventManager& events, entityx::TimeDelta) {
   auto root = SceneRoot(entities);
+  const auto at = root.component<const SceneFrameContext>()->time;
   auto& resources = *root.component<DecodedImageCache>();
   const auto& catalog = SceneCatalog(root);
   ClearComponents<render::MaskTransitionSample, render::PagTransitionSample>(entities);
@@ -43,14 +45,12 @@ void TransitionSystem::update(entityx::EntityManager& entities, entityx::EventMa
   for (auto entity : entities.entities_with_components<TransitionLocalTime, TransitionLink, InstanceId>()) {
     const auto& active = *entity.component<TransitionLocalTime>();
     auto& link = *entity.component<TransitionLink>();
-    if (!link.from || !link.to || !link.from_root || !link.to_root) {
-      if (link.from_root && link.from_root.has_component<TransitionSideRoot>()) link.from_root.remove<TransitionSideRoot>();
-      if (link.to_root && link.to_root.has_component<TransitionSideRoot>()) link.to_root.remove<TransitionSideRoot>();
-      continue;
-    }
+    if (!IsTransitionEnabled(entity, link)) continue;
     entity.component<LayerCompositing>()->order = link.from.component<const LayerCompositing>()->order;
     if (!has_picture(link.from) || !has_picture(link.to))
       throw std::runtime_error("Transition requires both source pictures");
+    events.emit<TransitionSampleEvent>(entity, link.from, link.to, at, NormalizedProgress(active.elapsed, active.duration));
+    if (entity.has_component<Script>()) continue;
     if (const auto pag = entity.component<PagTransition>()) {
       const auto& metadata = catalog.Get<PagMetadata>(pag->resource);
       if (!metadata.transition_slots) throw std::invalid_argument("A PAG transition needs two named image slots");

@@ -15,7 +15,7 @@ std::vector<VideoClipSource> CollectSources(entityx::EntityManager& entities, co
   entities.each<MediaSource, TimeRange, SourceTiming, EffectiveClipRange>([&](entityx::Entity clip,
       const MediaSource& source, const TimeRange& range, const SourceTiming& timing,
       const EffectiveClipRange& visibility) {
-    if (!source.video_track) return;
+    if (!IsEnabled(clip) || !source.video_track) return;
     const auto& movie = sources.movie(source.resource);
     ValidateMediaTrack(*source.video_track, timing.trim, movie, media::TrackKind::Video);
     result.push_back({clip, &movie, *source.video_track, range, timing, visibility});

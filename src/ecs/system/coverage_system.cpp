@@ -31,6 +31,7 @@ void CoverageSystem::update(entityx::EntityManager& entities, entityx::EventMana
   auto& resources = *root.component<DecodedImageCache>();
   ClearComponents<render::BackgroundReplacementSample, DepthOcclusionSample>(entities);
   for (auto entity : entities.entities_with_components<BackgroundReplacement>()) {
+    if (!IsEnabled(entity)) continue;
     const int sources = entity.has_component<PortraitSegmentation>() +
                         entity.has_component<StaticMask>() + entity.has_component<AnimatedMask>();
     if (sources != 1) throw std::invalid_argument("Background replacement requires exactly one mask source");
@@ -47,13 +48,14 @@ void CoverageSystem::update(entityx::EntityManager& entities, entityx::EventMana
   };
   std::set<entityx::Entity> depth_sources;
   for (auto sticker : entities.entities_with_components<ClipAttachment, OcclusionDepth>()) {
+    if (!IsLayerEnabled(sticker)) continue;
     const auto clip = sticker.component<ClipAttachment>()->clip;
     if (clip && clip.has_component<ClipId>()) depth_sources.insert(clip);
   }
   std::erase_if(depths_, [&](const auto& entry) { return !depth_sources.contains(entry.first); });
   std::erase_if(masks_, [](const auto& entry) {
     const auto clip = entry.first;
-    if (!clip) return true;
+    if (!IsEnabled(clip)) return true;
     const auto id = clip.template component<const ClipId>();
     const auto portrait = clip.template component<const PortraitSegmentation>();
     return !id || *id != entry.second.id || !clip.template has_component<BackgroundReplacement>() ||
@@ -62,6 +64,7 @@ void CoverageSystem::update(entityx::EntityManager& entities, entityx::EventMana
   std::vector<std::pair<entityx::Entity, std::unique_ptr<SourceMask::Request>>> masks;
   std::vector<std::pair<entityx::Entity, std::unique_ptr<SourceDepth::Request>>> depths;
   for (auto entity : entities.entities_with_components<VideoFrameRef, ClipId, ClipSourceMapping>()) {
+    if (!IsEnabled(entity)) continue;
     const auto& sample = *entity.component<VideoFrameRef>();
     if (!sample.picture) continue;
     const auto id = *entity.component<ClipId>();
@@ -97,7 +100,7 @@ void CoverageSystem::update(entityx::EntityManager& entities, entityx::EventMana
     const auto clip_to_depth = Compose(depth->source_to_texture_uv, clip.component<ClipSourceMapping>()->draw_to_source);
     entities.each<ClipAttachment, OcclusionDepth>([&](entityx::Entity entity, const ClipAttachment& attachment,
                                                     const OcclusionDepth& spec) {
-      if (attachment.clip == clip)
+      if (attachment.clip == clip && IsLayerEnabled(entity))
         entity.assign<DepthOcclusionSample>(clip, depth->input, clip_to_depth, depth->valid_uv, spec.meters);
     });
   }
@@ -111,11 +114,13 @@ void CoverageSystem::update(entityx::EntityManager& entities, entityx::EventMana
   };
   for (auto entity : entities.entities_with_components<BackgroundReplacement, StaticMask, ClipSourceMapping,
                                                        ClipLocalTime>()) {
+    if (!IsEnabled(entity)) continue;
     const auto& mask = *entity.component<const StaticMask>();
     sample_packaged(entity, resources.LoadMask(catalog, mask.image), mask.inverted);
   }
   for (auto entity : entities.entities_with_components<BackgroundReplacement, AnimatedMask, ClipSourceMapping,
                                                        ClipLocalTime>()) {
+    if (!IsEnabled(entity)) continue;
     const auto& mask = *entity.component<const AnimatedMask>();
     const auto elapsed = Add(entity.component<const ClipLocalTime>()->elapsed, mask.animation_offset);
     const auto& sequence = catalog.Get<MaskSequenceData>(mask.resource);

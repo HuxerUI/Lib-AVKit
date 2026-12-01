@@ -36,6 +36,7 @@ constexpr Rect kUnitRect{0, 0, 1, 1};
 
 struct SpatialResolver {
   entityx::EntityManager& entities;
+  std::span<const entityx::Entity> transition_roots;
   std::vector<entityx::Entity> ancestry;
 
   bool Owns(entityx::Entity entity) {
@@ -57,7 +58,7 @@ struct SpatialResolver {
       if (std::ranges::find(ancestry, entity) != ancestry.end()) return std::nullopt;
       ancestry.push_back(entity);
       apply_delta |= entity == request.target;
-      if (entity.has_component<TransitionSideRoot>()) {
+      if (std::ranges::find(transition_roots, entity) != transition_roots.end()) {
         result.group = entity;
         break;
       }
@@ -147,15 +148,24 @@ void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManag
   const auto target = root.component<const SceneFrameContext>()->target;
   auto plan = std::make_shared<render::RenderPlan>();
   plan->target = target;
-  SpatialResolver state{entities, {}};
+  const auto transitions = entities.entities_with_components<TransitionLocalTime, TransitionLink, LayerCompositing>();
+  std::vector<entityx::Entity> side_roots;
+  for (auto entity : transitions) {
+    const auto& link = *entity.component<const TransitionLink>();
+    if (!IsTransitionEnabled(entity, link)) continue;
+    side_roots.push_back(link.from_root);
+    side_roots.push_back(link.to_root);
+  }
+  SpatialResolver state{entities, side_roots, {}};
   std::vector<OrderedNode> ordered;
   for (auto entity : entities.entities_with_components<LayerCompositing>()) {
-    if (entity.has_component<HiddenLayer>()) continue;
+    if (!IsLayerEnabled(entity) || entity.has_component<HiddenLayer>()) continue;
     const auto tracking = entity.component<LandmarkAttachment>();
-    if (tracking && (!state.Owns(tracking->anchor) || !tracking->anchor.has_component<Affine2D>())) continue;
+    if (tracking && (!state.Owns(tracking->anchor) || !IsEnabled(tracking->anchor) ||
+                     !tracking->anchor.has_component<Affine2D>())) continue;
     const auto depth = entity.component<DepthOcclusionSample>();
     if (!depth && entity.has_component<OcclusionDepth>()) continue;
-    const auto& style = *entity.component<LayerCompositing>();
+    const auto& style = *entity.component<const LayerCompositing>();
     ResolvedLayer resolved;
     auto node = Drawable(root, entity, style, state, target.size, *request, resolved);
     if (!node) continue;
@@ -194,34 +204,39 @@ void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManag
     }
   }
 
-  for (auto entity : entities.entities_with_components<TransitionLocalTime, TransitionLink, LayerCompositing>()) {
+  for (auto entity : transitions) {
+    const auto& link = *entity.component<const TransitionLink>();
+    if (!IsTransitionEnabled(entity, link)) continue;
     const auto mask = entity.component<render::MaskTransitionSample>();
     const auto pag = entity.component<render::PagTransitionSample>();
-    if (!mask && !pag) continue;
-    const auto& link = *entity.component<TransitionLink>();
+    const auto script = entity.component<const render::ScriptTransitionSample>();
+    if (!mask && !pag && !script) continue;
     if (!state.Owns(link.from_root) || !state.Owns(link.to_root) || link.from_root == link.to_root)
       throw std::invalid_argument("A transition needs two distinct live scene roots");
     const auto resolved = state.Resolve(entity, target.size, *request);
     if (!resolved || resolved->group)
       throw std::invalid_argument("A transition requires valid top-level placement");
-    const auto& style = *entity.component<LayerCompositing>();
+    const auto& style = *entity.component<const LayerCompositing>();
     const render::NodePlacement placement{style.blend, resolved->local_to_target, style.opacity};
     std::array<render::CompositeNode, 2> sides;
     std::vector<TargetLayoutEntry> layouts;
-    const std::array side_roots{link.from_root, link.to_root};
+    const std::array roots_for_transition{link.from_root, link.to_root};
     for (std::size_t index = 0; index < sides.size(); ++index) {
-      auto group = groups.extract(side_roots[index].id().id());
+      auto group = groups.extract(roots_for_transition[index].id().id());
       if (group.empty()) continue;
       sides[index] = std::move(group.mapped().composition);
       for (auto& item : group.mapped().layouts) {
-        item.layout.transform = Compose(placement.local_to_target, item.layout.transform);
+        const auto local = script ? Compose(UvRect(script->sides[index]), item.layout.transform)
+                                  : item.layout.transform;
+        item.layout.transform = Compose(placement.local_to_target, local);
         layouts.push_back(std::move(item));
       }
     }
     if (entity.has_component<HiddenLayer>()) continue;
     std::unique_ptr<const render::RenderNode> node;
     if (mask) node = std::make_unique<render::MaskTransitionNode>(std::move(sides), *mask, placement);
-    else node = std::make_unique<render::PagTransitionNode>(std::move(sides), *pag, placement);
+    else if (pag) node = std::make_unique<render::PagTransitionNode>(std::move(sides), *pag, placement);
+    else node = std::make_unique<render::ScriptTransitionNode>(std::move(sides), *script, placement);
     roots.push_back({style.order, {}, std::move(node), std::move(layouts)});
   }
   if (!groups.empty()) throw std::invalid_argument("Visible instance references an unevaluated transition side");

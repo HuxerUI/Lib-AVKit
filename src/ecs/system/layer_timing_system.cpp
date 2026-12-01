@@ -10,7 +10,7 @@ void LayerTimingSystem::update(entityx::EntityManager& entities, entityx::EventM
   ClearComponents<LayerLocalTime>(entities);
   for (auto layer : entities.entities_with_components<LayerCompositing>()) {
     // Timeline clips use their resolved presentation interval, including transition coverage.
-    if (layer.has_component<ClipId>()) continue;
+    if (!IsLayerEnabled(layer) || layer.has_component<ClipId>()) continue;
     if (!layer.has_component<PagOverlay>() && !layer.has_component<StillImageSource>() &&
         !layer.has_component<render::Texture>() && !layer.has_component<render::ImagePixels>()) continue;
     auto local = at;

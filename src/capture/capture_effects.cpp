@@ -107,7 +107,7 @@ private:
             scene.emplace(resources_);
             scene->Root().assign<detail::SceneRenderDevice>(detail::CompositorAccess::Device(*renderer));
             detail::InstallCaptureSystems(*scene);
-            camera_layer = scene->Entities().create();
+            camera_layer = scene->CreateEntity();
             camera_layer.assign<LayerCompositing>(0, render::Blend::Replace);
           }
           auto [overlays, beauty] = impl_->VisualSettings();
@@ -116,7 +116,7 @@ private:
             overlay_layers.clear();
             std::int32_t order = 0;
             overlays->ForEach([&](const auto& overlay) {
-              auto layer = scene->Entities().create();
+              auto layer = scene->CreateEntity();
               detail::ProjectOverlay(layer, overlay, ++order);
               overlay_layers.push_back(layer);
             });

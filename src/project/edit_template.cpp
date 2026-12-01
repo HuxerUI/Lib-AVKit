@@ -96,6 +96,7 @@ EditTemplatePlan PlanEditTemplate(const Project& project, const EditTemplateReci
 
   auto prepared = project.PrepareEdit([&](ProjectEdit& edit) {
     std::map<std::string, ClipId, std::less<>> clips;
+    std::vector<EditTarget> targets;
     for (const auto& track : recipe.tracks) {
       const auto track_id = edit.AddTrack(track.kind);
       std::optional<TrackId> original_audio;
@@ -117,12 +118,17 @@ EditTemplatePlan PlanEditTemplate(const Project& project, const EditTemplateReci
         const TimeRange range{detail::Add(source->presentation.start, clip.source.start),
                               detail::Add(source->presentation.start, source_end)};
         const auto id = edit.InsertClip(track_id, {{resource, source->id, range, clip.reverse}, timeline});
+        if (recipe.script) targets.push_back(EditTarget::ForClip(id));
         if (!clip.key.empty() && !clips.emplace(clip.key, id).second)
           throw std::invalid_argument("Duplicate template clip key: " + clip.key);
+        if (!clip.key.empty()) edit.SetClipName(id, clip.key);
         edit.SetLayout(id, clip.destination);
         if (clip.source_crop) edit.SetSourceCrop(id, clip.source_crop);
         if (clip.background) edit.SetBackground(id, clip.background);
-        clip.stickers.ForEach([&](const auto& sticker) { edit.AddSticker(id, sticker); });
+        clip.stickers.ForEach([&](const auto& sticker) {
+          const auto instance = edit.AddSticker(id, sticker);
+          if (recipe.script) targets.push_back(EditTarget::ForOverlay(instance));
+        });
         if (clip.include_original_audio) {
           if (track.kind != media::TrackKind::Video) throw std::invalid_argument("Only video can request original audio");
           const auto sound = std::ranges::find(asset.tracks, media::TrackKind::Audio, &AssetTrack::kind);
@@ -142,7 +148,11 @@ EditTemplatePlan PlanEditTemplate(const Project& project, const EditTemplateReci
       if (from == clips.end() || to == clips.end()) throw std::invalid_argument("A template transition references an unknown clip");
       edit.SetTransition(from->second, to->second, std::move(transition.spec));
     }
-    recipe.overlays.ForEach([&](const auto& overlay) { edit.AddOverlay(overlay); });
+    recipe.overlays.ForEach([&](const auto& overlay) {
+      const auto id = edit.AddOverlay(overlay);
+      if (recipe.script) targets.push_back(EditTarget::ForOverlay(id));
+    });
+    if (recipe.script) edit.AddScript(*recipe.script, std::move(targets));
   });
   return EditTemplatePlan(std::move(prepared));
 }

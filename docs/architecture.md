@@ -599,6 +599,8 @@ The muxer gets track descriptions and parameter sets from encoder format events.
 
 The project snapshot owns its media catalog, `TimelineTrack` entries, and `TimelineClip` entries. Clips carry stable IDs, authored ranges, resource keys, and edit parameters. The timeline projects each new revision into an EntityX scene. The workbench frame processor uses the same overlay projection as the editor. Components can be ordinary C++ structs, including types defined by an application. The entity manager and its entities belong to one execution sequence. ECS entities are session-local and project I/O continues to use stable project identifiers. [Scene API](../include/huxerui/avkit/scene.h) · [Scene components](../include/huxerui/avkit/component.h) · [EntityX 1.3.0](https://github.com/alecthomas/entityx/tree/1.3.0)
 
+Create scene entities with `RenderScene::CreateEntity()`. It attaches `EntityProperties` with an optional name and an enabled state that defaults to true. A native EntityX clone of an AVKit entity retains its `EntityProperties` when copying components. A disabled entity remains available for lookup and editing. Change `EntityProperties::enabled` before evaluating the next full video frame or audio block. Built-in systems skip its content, including attached overlays and its linked audio. A disabled transition makes a hard cut at the end of its overlap. If one side is disabled, the other side plays on its own interval. These properties belong to the running scene. [Scene API](../include/huxerui/avkit/scene.h)
+
 `avkit/component.h` groups AVKit's ECS declarations by ownership. Applications can attach public layer and source inputs to their entities. Extension systems can read public scene state and layer results on the owning sequence. These include `SceneFrameContext`, `SpatialParent`, and the evaluated clip and overlay clocks. Use `RenderScene::SetSpatialParent` to edit the parent relationship. Implementation components such as transition links, prepared depth, and evaluation requests live in `huxerui::avkit::detail`. Rendering values such as `PagLayerSample` remain public for callers that build render nodes directly.
 
 Project, timeline, and PAG headers share the component declarations. A drawable overlay attaches its content as `StillImageSource` or `PagOverlay`. Static clips use the same `StillImageSource` and take their display dimensions from the catalog's imported media metadata. An optional `TimeRange` gates it on the scene clock, or on the owning clip's local project clock when the layer has `ClipAttachment`. A layer without a range follows its selected clock from zero. Spatial parenting, tracking, and depth are independent components. `avkit/types.h` supplies the stable IDs, intervals, and affine mapping shared with the render API.
@@ -626,6 +628,76 @@ Timeline audio publishes an `AudioBlockEvaluation` on the root. A third-party sy
 The spatial system borrows the current picture from the timeline video source and resolves still pixels from the scene resource cache. It combines those inputs and external pictures with `LayerCompositing` to build a full-canvas `CompositeNode` in `RenderPlan`. Camera and shared decoder textures use `TextureNode`. Decoded still images and fitted software video frames use `ImageNode` with retained `ImagePixels`. PAG compositions use `PagNode`. Background replacement and depth occlusion are separate operations on their corresponding inputs. `TransitionLink` supplies the scene relationships for the two sides. Each transition node owns two canvas-sized composites, including their attached artwork, and its evaluated mask or PAG sample. The renderer lowers the typed tree to GPU passes, uploads retained CPU inputs, and batches compatible adjacent PAG nodes at the target size in compositing order. [Render API](../include/huxerui/avkit/render.h) · [Timeline API](../include/huxerui/avkit/timeline.h)
 
 Pass a `SceneModule` in the `module` field of the timeline sampling, preview, or export options. AVKit calls it for each new projected scene before evaluation. Register one EntityX system per concrete type. Query `SceneFrameContext` for exact media time during an update. An explicitly supplied positive `continuous_step` is passed to video systems in seconds as EntityX `TimeDelta`. Random-access evaluations, spatial recompilation, and separate audio or preroll stages receive zero delta. `RenderScene::Root()` exposes the root for scene-wide extension components, and `RenderScene::Frame()` reads its frame context. Components share EntityX's pool of 64 registered types across scenes in a process. Each scene owns its data on one execution sequence. AVKit makes upstream family ID allocation atomic so preview, capture, and export can register types on different sequences. [EntityX build integration](../cmake/AVKitEntityX.cmake)
+
+### JavaScript evaluation
+
+Register an ES module with `ResourceInputs::RegisterScript` from a file or bundled raw asset, or register `ScriptData` directly. In a live scene, attach a `Script` of kind `Frame` to an entity. An edit recipe can supply the same component with `EditTemplateRecipe::script`. Clip keys and overlay parameter names initialize `EntityProperties::name` during projection. A recipe script can query the entities assembled by its own application, using stable edit targets to restore that scope on project reopen. Project documents keep format `v1` and retain the source of registered scripts. [Resources](../include/huxerui/avkit/resources.h) · [Edit templates](../include/huxerui/avkit/edit_template.h)
+
+`ScriptSystem` runs before spatial compilation, including paused recomposition. A frame module can export `onInit(ctx)` to register event callbacks and `onUpdate(ctx)` for frame logic. AVKit calls `onInit` once for each fresh script context. Matching events are delivered in emission order before `onUpdate`. Callbacks for the same event run in registration order. The built-in `TransitionSampleEvent` exposes `transitionEntity`, the two clip entities (`from` and `to`), `sceneTime`, and normalized `progress`. Seeking directly into the overlap samples the event at that time.
+
+`ctx.scriptEntity` is the entity that owns the `Script` component. `ctx.sceneTime` carries the exact project or capture time as `{ ticks, timescale }`, with decimal string ticks. `ctx.localSeconds` uses the script owner's local clock when it has one and the scene clock otherwise. `ctx.params` contains scalar parameters sampled on that local clock.
+
+`ctx.ecs.find(name)` resolves a nonempty `EntityProperties.name` within the scope. `findById({clipId})` and `findById({instanceId})` accept decimal ID strings. `query({all: [...]})` filters actual entities by the named components. `get` returns a component's readable data, `patch` changes an existing component, and `assign` attaches a supported missing component. The built-in bindings include `Transform2D`, `LayerCompositing.opacity`, writable `EntityProperties.enabled`, and read-only `EntityProperties.name`. Frame writes affect the ECS values that spatial compilation reads and are restored after the render tree is built. An `onUpdate` write to `enabled` controls composition of the current frame after source sampling. Audio mixing uses the enabled state in its audio evaluation. Each invocation uses a fresh, bounded QuickJS context with no host file or network APIs. A failed invocation restores its own writes. [Script component](../include/huxerui/avkit/component.h)
+
+Each scene owns a `JsBindingRegistry` for its ECS, event, and utility bindings. Include `js_binding.h` in an extension that registers a component, event, or utility. Exposed component fields are read-write by default. Pass `ScriptAccess::ReadOnly` for a field that only supports reading. The generated binding calls the component's `bool Validate() const` when present, after converting the fields and before writing the completed value. Assignment requires an explicit opt-in and uses the component's default values for omitted fields. Event bindings use the same member declarations to copy payloads for JavaScript callbacks. [JS binding API](../include/huxerui/avkit/js_binding.h)
+
+```cpp
+struct Glow {
+    float amount{};
+
+    bool Validate() const noexcept {
+        return amount >= 0.0F && amount <= 1.0F;
+    }
+};
+
+void InstallGlow(huxerui::avkit::RenderScene& scene) {
+    using namespace huxerui::avkit;
+    scene.JsBindings().RegisterComponent<Glow>(
+        "Glow",
+        {.allow_assign = true},
+        ScriptField("amount", &Glow::amount));
+}
+```
+
+Set the same `SceneModule` on preview and export to register the same extensions. A system scheduled in `BeforeSpatial` after the built-in script system can consume the frame's component writes. Register a typed native function with `RegisterFunction(group, name, function)` to expose it under `ctx[group][name]`. Functions are synchronous and should derive their results from their arguments. The built-in `ctx.math.smoothstep(minimum, maximum, value)` uses this path. Registration closes when evaluation starts.
+
+```cpp
+struct BeatEvent {
+    entityx::Entity subject;
+    float strength;
+};
+
+void InstallBeatEvent(huxerui::avkit::RenderScene& scene) {
+    using namespace huxerui::avkit;
+    scene.JsBindings().RegisterEvent<BeatEvent>(
+        "BeatEvent", {.subjects = {&BeatEvent::subject}},
+        ScriptField("subject", &BeatEvent::subject),
+        ScriptField("strength", &BeatEvent::strength));
+}
+```
+
+A native system emits `events.emit<BeatEvent>(BeatEvent{entity, strength})` during the video evaluation stages through `ResolveVisuals`. In `onInit`, call `ctx.ecs.subscribe("BeatEvent", callback)`. The callback receives the frame context and an event payload whose `kind` matches the registered name. A targeted event is delivered only when at least one of its declared subjects is visible to the script. An empty subject list broadcasts within the scene. Produce events from the current media time for consistent playback, seek, and export. Paused spatial recompilation registers callbacks in a fresh context and reuses the retained events for that frame. Repeating a visual stage replaces the events from that stage.
+
+```js
+export function onInit(ctx) {
+  ctx.ecs.subscribe("TransitionSampleEvent", (frame, event) => {
+    const title = frame.ecs.find("title")
+    if (title) frame.ecs.patch(title, "LayerCompositing", { opacity: 1 - event.progress })
+  })
+}
+
+export function onTransition(ctx) {
+  const { progress } = ctx.transition
+  return {
+    mode: "wipe",
+    angleDegrees: ctx.params.angle,
+    softness: 0.08,
+    progress: progress * progress,
+  }
+}
+```
+
+For a programmable transition, place a `Script` of kind `Transition` in `TransitionSpec::effect`. `onTransition` receives `ctx.transition` with the input clip entities `from` and `to` and normalized overlap `progress`. It returns a crossfade or a directional wipe with optional easing, softness, and normalized placement rectangles for the two sides. Each side owns its full clip composition, including attached overlays. bgfx blends the two GPU results. If the module is missing, throws, or exceeds its budget, the transition uses the authored overlap as a linear crossfade. Resizing the overlap retimes the parameter keyframes and retains the transition ID. The module may export both entry points so a template and its transition can use the same resource. [Render API](../include/huxerui/avkit/render.h)
 
 ```cpp
 #include <huxerui/avkit/component.h>

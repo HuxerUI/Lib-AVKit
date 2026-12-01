@@ -13,6 +13,7 @@ void CameraLayoutSystem::update(entityx::EntityManager& entities, entityx::Event
   const auto target = SceneRoot(entities).component<SceneFrameContext>()->target.size;
   entities.each<CameraFrameGeometry, render::Texture>([&](entityx::Entity layer, const CameraFrameGeometry& input,
                                                              const render::Texture& image) {
+    if (!IsEnabled(layer)) return;
     const auto source = image.Info().size;
     const auto crop = input.crop.Intersection({0, 0, 1, 1});
     if (crop.IsEmpty()) throw std::invalid_argument("Camera frame has no visible area");

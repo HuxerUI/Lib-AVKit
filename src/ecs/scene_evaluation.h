@@ -32,6 +32,16 @@ inline entityx::Entity SceneRoot(entityx::EntityManager& entities) {
   return *root;
 }
 
+inline bool IsLayerEnabled(entityx::Entity layer) {
+  if (!IsEnabled(layer)) return false;
+  const auto attachment = layer.component<const ClipAttachment>();
+  return !attachment || IsEnabled(attachment->clip);
+}
+
+inline bool IsTransitionEnabled(entityx::Entity transition, const TransitionLink& link) {
+  return IsEnabled(transition) && IsEnabled(link.from) && IsEnabled(link.to) && link.from_root && link.to_root;
+}
+
 template<class... Components>
 void ClearComponents(entityx::EntityManager& entities) {
   const auto clear = [&]<class C> {

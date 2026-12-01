@@ -21,6 +21,7 @@ bool Contains(TimeRange range, MediaTimestamp at) {
 
 void EffectiveClipRangeSystem::update(entityx::EntityManager& entities, entityx::EventManager&, entityx::TimeDelta) {
   const auto has_picture_source = [](entityx::Entity clip) {
+    if (!IsEnabled(clip)) return false;
     const auto media = clip.component<const MediaSource>();
     return clip.has_component<StillImageSource>() || (media && media->video_track && clip.has_component<SourceTiming>());
   };
@@ -31,36 +32,36 @@ void EffectiveClipRangeSystem::update(entityx::EntityManager& entities, entityx:
   entities.each<ClipId, TimeRange>([&](entityx::Entity clip, const ClipId&, const TimeRange& range) {
     if (has_picture_source(clip)) clip.replace<EffectiveClipRange>(range);
   });
-  entities.each<TransitionLink, TimeRange>([](entityx::Entity, const TransitionLink& link, const TimeRange& range) {
+  entities.each<TransitionLink, TimeRange>([](entityx::Entity transition, const TransitionLink& link, const TimeRange& range) {
     auto from = link.from, to = link.to;
     if (!from || !to || !link.from_root || !link.to_root) return;
     auto outgoing = from.component<EffectiveClipRange>();
     auto incoming = to.component<EffectiveClipRange>();
     if (!outgoing || !incoming) return;
     outgoing->range.end = std::min(outgoing->range.end, range.end, Before);
-    incoming->range.start = range.start;
-    incoming->starts_in_transition = true;
+    const auto enabled = IsEnabled(transition);
+    incoming->range.start = enabled ? range.start : range.end;
+    incoming->starts_in_transition = enabled;
   });
 }
 
 void TimelineSystem::update(entityx::EntityManager& entities, entityx::EventManager&, entityx::TimeDelta) {
   auto root = SceneRoot(entities);
   const auto at = root.component<SceneFrameContext>()->time;
-  ClearComponents<ClipLocalTime, TransitionLocalTime, TransitionSideRoot>(entities);
+  ClearComponents<ClipLocalTime, TransitionLocalTime>(entities);
   entities.each<TimeRange, EffectiveClipRange>(
       [&](entityx::Entity clip, const TimeRange& range, const EffectiveClipRange& visibility) {
-        if (Contains(visibility.range, at)) clip.assign<ClipLocalTime>(Difference(at, range.start));
+        if (IsEnabled(clip) && Contains(visibility.range, at))
+          clip.assign<ClipLocalTime>(Difference(at, range.start));
       });
   for (auto entity : entities.entities_with_components<TransitionLink, TimeRange>()) {
     auto& link = *entity.component<TransitionLink>();
-    if (!link.from || !link.to || !link.from_root || !link.to_root ||
+    if (!IsTransitionEnabled(entity, link) ||
         !link.from.has_component<EffectiveClipRange>() || !link.to.has_component<EffectiveClipRange>()) continue;
     const auto& range = *entity.component<TimeRange>();
     if (!Contains(range, at)) continue;
     entity.assign<TransitionLocalTime>(Difference(at, range.start),
                                       Difference(range.end, range.start));
-    link.from_root.assign<TransitionSideRoot>();
-    link.to_root.assign<TransitionSideRoot>();
   }
 }
 

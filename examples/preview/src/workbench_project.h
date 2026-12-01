@@ -9,7 +9,22 @@
 
 #include <huxerui/avkit/project.h>
 
+#include "app_resources.h"
+
 namespace avkit_preview {
+
+struct WorkbenchTransition {
+  const char* key;
+  const char* label;
+  huxerui::RawResource script;
+  huxerui::ImageResource icon;
+};
+
+inline const std::array<WorkbenchTransition, 3> kWorkbenchTransitions{{
+    {"transition/zoom", "变焦穿越", app::raw::transitions_zoom_js, app::images::icons_transition_zoom},
+    {"transition/diagonal", "对角扫入", app::raw::transitions_diagonal_js, app::images::icons_transition_diagonal},
+    {"transition/push", "弹性推屏", app::raw::transitions_push_js, app::images::icons_transition_push},
+}};
 
 struct WorkbenchCaption {
   double begin, end;
@@ -53,6 +68,11 @@ WorkbenchDocument OpenWorkbenchProject(const huxerui::File& file, const huxerui:
 std::vector<WorkbenchCaption> ReadWorkbenchCaptions(const huxerui::File& file);
 
 void AppendWorkbenchMovie(WorkbenchDocument& document, huxerui::avkit::AssetSource asset);
+
+bool CanAddWorkbenchTransition(const huxerui::avkit::ProjectSnapshot& project, huxerui::avkit::ClipId outgoing);
+
+std::optional<huxerui::avkit::TimeRange> SetWorkbenchTransition(huxerui::avkit::Project& project,
+    huxerui::avkit::ClipId outgoing, std::optional<huxerui::avkit::ResourceRef> script);
 
 void InsertWorkbenchLayer(WorkbenchDocument& document, huxerui::avkit::AssetSource asset,
                           huxerui::media::TrackKind kind, huxerui::media::MediaTimestamp position,

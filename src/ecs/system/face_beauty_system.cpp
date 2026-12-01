@@ -498,6 +498,10 @@ void FaceBeautySystem::update(entityx::EntityManager& entities, entityx::EventMa
   std::optional<SourceFrame> next_readback;
   SourceState* next_state = nullptr;
   entities.each<FaceBeauty>([&](entityx::Entity entity, const FaceBeauty& effect) {
+    if (!IsLayerEnabled(entity)) {
+      impl_->sources.erase(entity);
+      return;
+    }
     if (!HasFaceBeauty(effect)) {
       if (realtime) impl_->sources.erase(entity);
       return;

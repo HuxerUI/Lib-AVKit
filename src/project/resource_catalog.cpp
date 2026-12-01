@@ -190,6 +190,32 @@ void ResourceCatalog::Register(ResourceRef reference, RawAsset asset) {
   Insert(std::move(reference), std::make_shared<FileData>(std::move(asset)));
 }
 
+namespace {
+
+constexpr std::size_t kMaxScriptBytes = 128 * 1024;
+
+ScriptData ReadScriptSource(InputStream stream) {
+  std::array<std::byte, 4096> buffer;
+  std::string source;
+  for (;;) {
+    const auto read = stream.Read(buffer);
+    if (!read.Succeeded()) throw std::runtime_error(read.Error().message);
+    const auto size = read.Value();
+    if (!size) break;
+    if (size > kMaxScriptBytes - source.size()) throw std::length_error("JavaScript source exceeds the resource limit");
+    source.append(reinterpret_cast<const char*>(buffer.data()), size);
+  }
+  return ScriptData(std::move(source));
+}
+
+} // namespace
+
+void ResourceCatalog::Register(ResourceRef reference, ScriptData script) {
+  if (script.source.empty() || script.source.size() > kMaxScriptBytes || script.source.find('\0') != std::string::npos)
+    throw std::invalid_argument("JavaScript requires nonempty source text within the resource limit");
+  Insert(std::move(reference), std::make_shared<ScriptData>(std::move(script)));
+}
+
 void ResourceCatalog::Register(ResourceRef reference, File file, PagMetadata metadata) {
   ValidatePagMetadata(metadata);
   Insert(std::move(reference), std::make_shared<PagData>(std::move(file), std::move(metadata)));
@@ -264,6 +290,20 @@ void ResourceInputs::RegisterResource(ResourceRef reference, File file) {
 
 void ResourceInputs::RegisterResource(ResourceRef reference, RawAsset asset) {
   Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(asset)); });
+}
+
+void ResourceInputs::RegisterResource(ResourceRef reference, ScriptData script) {
+  Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(script)); });
+}
+
+void ResourceInputs::RegisterScript(ResourceRef reference, File file) {
+  auto stream = file.OpenRead();
+  if (!stream.Succeeded()) throw std::runtime_error(stream.Error().message);
+  RegisterResource(std::move(reference), ReadScriptSource(std::move(stream).Value()));
+}
+
+void ResourceInputs::RegisterScript(ResourceRef reference, RawAsset asset) {
+  RegisterResource(std::move(reference), ReadScriptSource(asset.OpenRead()));
 }
 
 void ResourceInputs::RegisterResource(ResourceRef reference, File file, PagMetadata metadata) {

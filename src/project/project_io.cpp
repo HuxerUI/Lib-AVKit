@@ -92,7 +92,11 @@ std::vector<PagEditableSlot> ReadSlots(std::istream& input) {
 
 void PutResources(std::ostream& output, const ResourceCatalog& resources, const File& destination) {
   for (const auto& [key, data] : resources.Entries()) {
-    if (const auto file = resources.FindLocalFile(key); file && !resources.FindMedia(key)) {
+    if (const auto* script = dynamic_cast<const ScriptData*>(data.get())) {
+      output << "script_source ";
+      Put(output, key);
+      output << ' ' << std::quoted(script->source) << '\n';
+    } else if (const auto file = resources.FindLocalFile(key); file && !resources.FindMedia(key)) {
       if (*file == destination) throw std::invalid_argument("A project document cannot replace a resource file");
       const auto* metadata = resources.Find<PagMetadata>(key);
       output << (metadata ? "pag_file " : "resource_file ");
@@ -136,7 +140,9 @@ void PutResources(std::ostream& output, const ResourceCatalog& resources, const 
 void ReadResources(std::istream& input, ResourceCatalog& resources) {
   for (auto tag = Read<std::string>(input); tag != "end"; tag = Read<std::string>(input)) {
     auto key = ReadResource(input);
-    if (tag == "resource_file") {
+    if (tag == "script_source") {
+      resources.Register(std::move(key), ScriptData(Text(input)));
+    } else if (tag == "resource_file") {
       resources.Register(std::move(key), File(Text(input)));
     } else if (tag == "pag_file") {
       auto file = File(Text(input));
@@ -171,6 +177,39 @@ bool ReadExtension(std::istream& input) {
   if (input.peek() != '@') return false;
   input.get();
   return true;
+}
+
+void PutScript(std::ostream& output, const Script& script) {
+  Put(output, script.resource);
+  output << ' ' << script.parameters.size() << '\n';
+  for (const auto& parameter : script.parameters) {
+    output << "param " << std::quoted(parameter.name) << ' ' << parameter.value << ' ' << parameter.keys.size() << '\n';
+    for (const auto& key : parameter.keys) {
+      output << "key ";
+      Put(output, key.time);
+      output << ' ' << key.value << ' ' << (key.interpolation == Interpolation::Hold ? 'h' : 'l') << '\n';
+    }
+  }
+}
+
+Script ReadScript(std::istream& input, ResourceRef resource, ScriptKind kind) {
+  Script script{std::move(resource), kind};
+  const auto count = Read<std::size_t>(input);
+  if (count > 32) throw std::runtime_error("Too many JavaScript parameters");
+  for (std::size_t i = 0; i != count; ++i) {
+    Tag(input, "param");
+    ScriptParameter parameter{Text(input), Read<float>(input)};
+    for (auto keys = Read<std::size_t>(input); keys; --keys) {
+      Tag(input, "key");
+      const auto time = ReadTime(input);
+      const auto value = Read<float>(input);
+      const auto interpolation = Read<char>(input);
+      if (interpolation != 'h' && interpolation != 'l') throw std::runtime_error("Invalid JavaScript parameter interpolation");
+      parameter.keys.push_back({time, value, interpolation == 'h' ? Interpolation::Hold : Interpolation::Linear});
+    }
+    script.parameters.push_back(std::move(parameter));
+  }
+  return script;
 }
 
 void PutAnimationOffset(std::ostream& output, media::MediaTimestamp offset) {
@@ -289,6 +328,7 @@ void PutOverlay(std::ostream& output, const Overlay& overlay) {
   }
   output << ' ' << params.depth.has_value();
   if (params.depth) output << ' ' << params.depth->meters;
+  if (!params.name.empty()) output << " @ " << std::quoted(params.name);
   output << ' ';
   PutOverlayContent(output, overlay);
   output << '\n';
@@ -310,6 +350,7 @@ void ReadOverlay(std::istream& input, Overlays& overlays) {
                                             axis.empty() ? std::nullopt : std::optional{std::move(axis)}};
   }
   if (Read<bool>(input)) params.depth = OcclusionDepth{Read<float>(input)};
+  if (ReadExtension(input)) params.name = Text(input);
   const auto kind = Read<char>(input);
   if (kind == 's') {
     overlays.Add(ImageOverlayInstance{id, std::move(params), {ReadResource(input)}});
@@ -412,6 +453,7 @@ void Project::Save(const File& destination) const {
           }
         }
       }
+      if (!clip.name.empty()) output << " name " << std::quoted(clip.name);
       output << '\n';
       clip.stickers.ForEach([&](const auto& sticker) {
         output << "sticker ";
@@ -433,6 +475,9 @@ void Project::Save(const File& destination) const {
         Put(output, key.time);
         output << ' ' << key.value << ' ' << (key.interpolation == Interpolation::Hold ? 'h' : 'l') << '\n';
       }
+    } else if (const auto* script = std::get_if<Script>(&spec.effect)) {
+      output << " s ";
+      PutScript(output, *script);
     } else {
       output << " p ";
       Put(output, std::get<PagTransition>(spec.effect).resource);
@@ -444,6 +489,17 @@ void Project::Save(const File& destination) const {
     output << "overlay ";
     PutOverlay(output, overlay);
   });
+  if (!project.scripts.empty()) {
+    output << "@ scripts " << project.scripts.size() << '\n';
+    for (const auto& script : project.scripts) {
+      output << "script " << script.id.value << ' ' << script.targets.size() << ' ';
+      PutScript(output, script.script);
+      for (const auto& target : script.targets) {
+        const auto clip = target.AsClip();
+        output << "target " << (clip ? 'c' : 'o') << ' ' << (clip ? clip->value : target.AsOverlay()->value) << '\n';
+      }
+    }
+  }
   PutResources(output, *project.resources_, destination);
   output << "end\n";
   if (!output) throw std::runtime_error("Cannot serialize the project");
@@ -531,6 +587,10 @@ Project Project::Open(const File& source, const ResourceInputs& inputs) {
           }
         }
       }
+      if ((input >> std::ws).peek() == 'n') {
+        Tag(input, "name");
+        clip.name = Text(input);
+      }
       for (auto stickers = sticker_count; stickers; --stickers) {
         Tag(input, "sticker");
         ReadOverlay(input, clip.stickers);
@@ -545,10 +605,12 @@ Project Project::Open(const File& source, const ResourceInputs& inputs) {
     TransitionInstance transition{{Read<std::uint64_t>(input)}, {Read<std::uint64_t>(input)}, {Read<std::uint64_t>(input)},
                                   {ReadRange(input)}};
     const auto kind = Read<char>(input);
-    if (kind != 'm' && kind != 'p') throw std::runtime_error("Invalid transition effect");
+    if (kind != 'm' && kind != 'p' && kind != 's') throw std::runtime_error("Invalid transition effect");
     auto resource = ReadResource(input);
     if (kind == 'p') {
       transition.spec.effect = PagTransition{std::move(resource)};
+    } else if (kind == 's') {
+      transition.spec.effect = ReadScript(input, std::move(resource), ScriptKind::Transition);
     } else {
       MaskTransition mask{std::move(resource), Read<float>(input), Read<bool>(input)};
       for (auto keys = Read<std::size_t>(input); keys; --keys) {
@@ -567,6 +629,24 @@ Project Project::Open(const File& source, const ResourceInputs& inputs) {
   for (auto count = Read<std::size_t>(input); count; --count) {
     Tag(input, "overlay");
     ReadOverlay(input, project.overlays);
+  }
+  if (ReadExtension(input)) {
+    Tag(input, "scripts");
+    for (auto count = Read<std::size_t>(input); count; --count) {
+      Tag(input, "script");
+      const InstanceId id{Read<std::uint64_t>(input)};
+      const auto targets = Read<std::size_t>(input);
+      if (targets > 256) throw std::runtime_error("Too many script targets");
+      ProjectScript script{id, ReadScript(input, ReadResource(input), ScriptKind::Frame)};
+      for (std::size_t i = 0; i != targets; ++i) {
+        Tag(input, "target");
+        const auto kind = Read<char>(input);
+        const auto value = Read<std::uint64_t>(input);
+        if (kind != 'c' && kind != 'o') throw std::runtime_error("Invalid JavaScript target");
+        script.targets.push_back(kind == 'c' ? EditTarget::ForClip({value}) : EditTarget::ForOverlay({value}));
+      }
+      project.scripts.push_back(std::move(script));
+    }
   }
   ReadResources(input, *resources);
   if (const auto& supplied = detail::ResourceAccess::Catalog(inputs)) {

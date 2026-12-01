@@ -38,8 +38,33 @@ public:
     }
     for (const auto& transition : project.transitions) AddTransition(transition);
     project.overlays.ForEach([&](const auto& overlay) {
-      ProjectOverlay(entities.create(), overlay, TakeOrder());
+      ProjectOverlay(scene.CreateEntity(), overlay, TakeOrder());
     });
+    for (const auto& instance : project.scripts) {
+      auto owner = scene.CreateEntity();
+      owner.assign<InstanceId>(instance.id);
+      owner.assign<Script>(instance.script);
+      owner.assign<ScriptScope>(owner);
+      for (const auto& target : instance.targets) {
+        entityx::Entity entity;
+        if (const auto clip = target.AsClip()) {
+          for (auto candidate : entities.entities_with_components<ClipId>()) {
+            if (*candidate.component<const ClipId>() == *clip) {
+              entity = candidate;
+              break;
+            }
+          }
+        } else if (const auto overlay = target.AsOverlay()) {
+          for (auto candidate : entities.entities_with_components<InstanceId, LayerCompositing>()) {
+            if (!candidate.has_component<TransitionLink>() && *candidate.component<const InstanceId>() == *overlay) {
+              entity = candidate;
+              break;
+            }
+          }
+        }
+        if (entity) entity.assign<ScriptScope>(owner);
+      }
+    }
   }
 
 private:
@@ -48,8 +73,8 @@ private:
     return next_order++;
   }
 
-  entityx::Entity AddLayer(Rect destination, render::Blend blend, float rotation_degrees = 0) {
-    auto layer = entities.create();
+  entityx::Entity AddLayer(Rect destination, render::Blend blend, float rotation_degrees = 0, std::string name = {}) {
+    auto layer = scene.CreateEntity({.name = std::move(name)});
     layer.assign<Transform2D>(Transform2D{{destination.x, destination.y},
                                                {destination.width, destination.height}, rotation_degrees});
     layer.assign<LayerCompositing>(TakeOrder(), blend);
@@ -58,7 +83,7 @@ private:
 
   void AddVideo(const TimelineClip& clip, const AssetSource& asset, bool match_source) {
     const auto blend = asset.still_image ? render::Blend::PremultipliedOver : render::Blend::Replace;
-    auto layer = AddLayer(clip.destination, blend, clip.rotation_degrees);
+    auto layer = AddLayer(clip.destination, blend, clip.rotation_degrees, clip.name);
     layer.assign<ClipId>(clip.id);
     const auto& source = clip.placement.source;
     layer.assign<TimeRange>(clip.placement.timeline);
@@ -77,11 +102,11 @@ private:
     ProjectFaceBeauty(layer, clip.beauty);
     if (clip.source_crop) layer.assign<SourceCrop>(*clip.source_crop);
     clip.stickers.ForEach([&](const auto& instance) {
-      auto entity = entities.create();
+      auto entity = scene.CreateEntity();
       ProjectOverlay(entity, instance, TakeOrder());
       entityx::Entity anchor = entityx::Entity{};
       if (instance.params.anchor) {
-        anchor = entities.create();
+        anchor = scene.CreateEntity();
         scene.SetSpatialParent(anchor, layer);
         entity.assign<LandmarkAttachment>(anchor, *instance.params.anchor);
       }
@@ -102,7 +127,7 @@ private:
     auto from = FindClip(transition.from), to = FindClip(transition.to);
     const auto transition_root = [&](entityx::Entity clip) {
       if (const auto parent = clip.component<SpatialParent>()) return parent->entity;
-      const auto root = entities.create();
+      const auto root = scene.CreateEntity();
       scene.SetSpatialParent(clip, root);
       return root;
     };
@@ -122,7 +147,7 @@ private:
       entity = FindClip(*clip.audio_of);
       offset = Difference(source.range.start, entity.component<const SourceTiming>()->trim.start);
     } else {
-      entity = entities.create();
+      entity = scene.CreateEntity({.name = clip.name});
       entity.assign<ClipId>(clip.id);
       entity.assign<TimeRange>(clip.placement.timeline);
       entity.assign<MediaSource>(source.asset);
@@ -147,6 +172,7 @@ void SetOverlayComponents(entityx::Entity layer, InstanceId id, const OverlayPar
   ProjectOverlayAppearance(layer, params, order);
   if (params.range != TimeRange{}) layer.assign<TimeRange>(params.range);
   layer.assign<InstanceId>(id);
+  layer.component<EntityProperties>()->name = params.name;
 }
 
 } // namespace
@@ -167,6 +193,7 @@ void ProjectTimeline(RenderScene& scene, const ProjectSnapshot& project) {
 
 bool UpdateTimelineVisuals(RenderScene& scene, const ProjectSnapshot& previous, const ProjectSnapshot& next) {
   if (previous.canvas_size != next.canvas_size || previous.transitions != next.transitions ||
+      previous.scripts != next.scripts ||
       previous.tracks.size() != next.tracks.size() || previous.overlays.Size() != next.overlays.Size()) return false;
 
   auto& entities = scene.Entities();

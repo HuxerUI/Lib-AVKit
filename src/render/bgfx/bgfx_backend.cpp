@@ -188,6 +188,7 @@ public:
     input_color_ = bgfx::createUniform("u_input_color", bgfx::UniformType::Vec4);
     mask_parameters_ = bgfx::createUniform("u_mask_parameters", bgfx::UniformType::Vec4);
     mask_region_ = bgfx::createUniform("u_mask_region", bgfx::UniformType::Vec4);
+    script_transition_ = bgfx::createUniform("u_script_transition", bgfx::UniformType::Vec4, 3);
     sampling_ = bgfx::createUniform("u_sampling", bgfx::UniformType::Vec4, 6);
     occlusion_ = bgfx::createUniform("u_occlusion", bgfx::UniformType::Vec4, 5);
     beauty_ = bgfx::createUniform("u_face_beauty", bgfx::UniformType::Vec4, 8);
@@ -204,6 +205,7 @@ public:
         !bgfx::isValid(incoming_sampler_) || !bgfx::isValid(mask_sampler_) || !bgfx::isValid(input_flips_) ||
         !bgfx::isValid(input_color_) || !bgfx::isValid(mask_parameters_) || !bgfx::isValid(mask_region_) || !bgfx::isValid(destination_) ||
         !bgfx::isValid(off_diagonal_) || !bgfx::isValid(top_left_) || !bgfx::isValid(sampling_) ||
+        !bgfx::isValid(script_transition_) ||
         !bgfx::isValid(depth_sampler_) || !bgfx::isValid(occlusion_) || !bgfx::isValid(beauty_) ||
         !bgfx::isValid(face_sampler_) || !bgfx::isValid(face_reference_) || !bgfx::isValid(skin_brightening_) ||
         !bgfx::isValid(eye_warp_) || !bgfx::isValid(eye_reference_) ||
@@ -257,6 +259,7 @@ public:
     Destroy(input_color_);
     Destroy(mask_parameters_);
     Destroy(mask_region_);
+    Destroy(script_transition_);
     Destroy(sampling_);
     Destroy(occlusion_);
     Destroy(beauty_);
@@ -692,8 +695,14 @@ private:
         }
         if (!draw.masked_blend) return true;
         const auto& mask = *draw.masked_blend;
+        if (!has_color(mask.incoming_image_slot)) return false;
+        if (mask.script) {
+          const auto& sample = *mask.script;
+          return sample.progress >= 0 && sample.progress <= 1 && sample.softness >= 0 && sample.softness <= 1 &&
+                 finite(sample.direction.x) && finite(sample.direction.y) && std::ranges::all_of(sample.sides, finite_rect);
+        }
         const auto& region = mask.mask_region;
-        return has_color(mask.incoming_image_slot) && is_data(mask.mask_slot, PixelFormat::R8Unorm) &&
+        return is_data(mask.mask_slot, PixelFormat::R8Unorm) &&
                std::isfinite(mask.feather) && mask.feather >= 0 && mask.feather <= 1 && finite_rect(region);
       });
     };
@@ -876,15 +885,27 @@ private:
       if (draw.masked_blend) {
         const auto& blend = *draw.masked_blend;
         const std::array flips{flip(origin(draw.image_slot)), flip(origin(blend.incoming_image_slot)),
-                               flip(request.data_inputs[blend.mask_slot].Origin()), draw.opacity};
-        const std::array parameters{blend.feather, blend.inverted ? 1.0F : 0.0F, 0.0F, 0.0F};
+                               blend.script ? 0.0F : flip(request.data_inputs[blend.mask_slot].Origin()), draw.opacity};
+        const std::array parameters{blend.feather, blend.inverted ? 1.0F : 0.0F, blend.script ? 1.0F : 0.0F, 0.0F};
         const auto& rect = blend.mask_region;
         const std::array region{rect.x, rect.y, rect.width, rect.height};
         bgfx::setUniform(input_flips_, flips.data());
         bgfx::setUniform(mask_parameters_, parameters.data());
         bgfx::setUniform(mask_region_, region.data());
         bgfx::setTexture(1, incoming_sampler_, color(blend.incoming_image_slot));
-        bgfx::setTexture(2, mask_sampler_, handles[image_input_count + blend.mask_slot]);
+        if (const auto& script = blend.script) {
+          const auto& from = script->sides[0];
+          const auto& to = script->sides[1];
+          const std::array<std::array<float, 4>, 3> values{{
+              {script->direction.x, script->direction.y, script->progress, script->softness},
+              {from.x, from.y, from.width, from.height},
+              {to.x, to.y, to.width, to.height},
+          }};
+          bgfx::setUniform(script_transition_, values.data(), values.size());
+          bgfx::setTexture(2, mask_sampler_, color(draw.image_slot));
+        } else {
+          bgfx::setTexture(2, mask_sampler_, handles[image_input_count + blend.mask_slot]);
+        }
         program = masked_program_;
       } else {
         const auto sampling = draw.source_sampling.value_or(SourceSampling{});
@@ -1037,6 +1058,7 @@ private:
   bgfx::UniformHandle input_flips_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle input_color_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle mask_parameters_ = BGFX_INVALID_HANDLE;
+  bgfx::UniformHandle script_transition_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle mask_region_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle sampling_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle occlusion_ = BGFX_INVALID_HANDLE;

@@ -69,6 +69,7 @@ target_sources(huxerui_avkit PRIVATE
         src/ecs/scene.cpp
         src/ecs/system/layer_timing_system.cpp
         src/ecs/system/pag_system.cpp
+        src/ecs/system/script_system.cpp
         src/ecs/system/spatial_system.cpp
         src/project/edit_template.cpp
         src/project/project.cpp
@@ -79,6 +80,7 @@ target_sources(huxerui_avkit PRIVATE
         src/render/thumbnail_source.cpp
         src/render/timeline_renderer.cpp
         src/render/timeline_preview.cpp
+        src/script/js_binding.cpp
 )
 
 if (TARGET HuxerUI::huxerui_static)
@@ -100,6 +102,7 @@ include(cmake/AVKitBgfx.cmake)
 include(cmake/AVKitMedia.cmake)
 include(cmake/AVKitNCNN.cmake)
 include(cmake/AVKitPAG.cmake)
+include(cmake/AVKitQuickJS.cmake)
 
 if (IOS)
     # The HuxerUI iOS archive force-loads AVKit. Xcode links its third-party archives normally.
@@ -110,6 +113,7 @@ if (IOS)
 "$<TARGET_FILE:bimg>"
 "$<TARGET_FILE:bx>"
 "$<TARGET_FILE:ncnn>"
+"$<TARGET_FILE:qjs>"
 "$<TARGET_FILE:HuxerPAG::pag>"
 "$<TARGET_FILE:HuxerFFmpeg::avcodec>"
 "$<TARGET_FILE:HuxerFFmpeg::swresample>"

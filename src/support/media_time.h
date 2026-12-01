@@ -35,6 +35,12 @@ inline MediaTimestamp Difference(MediaTimestamp end, MediaTimestamp start) {
   return Add(end, {-start.ticks, start.timescale});
 }
 
+/// @brief Returns the clamped position of an elapsed media time within a positive duration.
+inline double NormalizedProgress(MediaTimestamp elapsed, MediaTimestamp duration) {
+  return std::clamp((double(elapsed.ticks) * duration.timescale) /
+                    (double(duration.ticks) * elapsed.timescale), 0.0, 1.0);
+}
+
 /// @brief Maps a project position to a source boundary at unit playback speed.
 /// @param project Authored project interval. Its start remains the origin during transitions.
 /// @param source Trim and direction on the source clock.

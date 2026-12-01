@@ -9,6 +9,7 @@
 #include <chrono>
 #include <charconv>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <sstream>
@@ -59,6 +60,40 @@ bool TrackAvailable(const TimelineTrack& track, TimeRange span) {
     const auto range = clip.placement.timeline;
     return range.start.Compare(span.end) == -1 && span.start.Compare(range.end) == -1;
   });
+}
+
+struct TransitionCut {
+  const TimelineTrack& track;
+  std::size_t incoming;
+  TimeRange range;
+  const TransitionInstance* existing{};
+};
+
+std::optional<TransitionCut> FindTransitionCut(const ProjectSnapshot& project, ClipId outgoing) {
+  const auto track = std::ranges::find(project.tracks, TrackKind::Video, &TimelineTrack::kind);
+  if (track == project.tracks.end()) return {};
+  const auto from = std::ranges::find(track->clips, outgoing, &TimelineClip::id);
+  if (from == track->clips.end() || std::next(from) == track->clips.end()) return {};
+  const auto to = std::next(from);
+  const auto incoming = static_cast<std::size_t>(to - track->clips.begin());
+  const auto* existing = [&]() -> const TransitionInstance* {
+    const auto effect = std::ranges::find(project.transitions, outgoing, &TransitionInstance::from);
+    return effect != project.transitions.end() && effect->to == to->id ? &*effect : nullptr;
+  }();
+  if (existing) return TransitionCut{*track, incoming, existing->spec.range, existing};
+
+  const auto left = from->placement.timeline;
+  const auto right = to->placement.timeline;
+  if (left.end != right.start || from->destination != to->destination) return {};
+  const auto left_start = from == track->clips.begin() ? Seconds(left.start) :
+      std::max(Seconds(left.start), Seconds(std::prev(from)->placement.timeline.end));
+  const auto right_end = std::next(to) == track->clips.end() ? Seconds(right.end) :
+      std::min(Seconds(right.end), Seconds(std::next(to)->placement.timeline.start));
+  // Use a shared frame grid for video and the supported audio clocks.
+  const auto available = std::min(Seconds(left.end) - left_start, right_end - Seconds(right.start));
+  const auto ticks = static_cast<std::int64_t>(std::floor(std::min(0.5, available * 0.5) * 12 + 1e-7));
+  if (ticks < 2) return {};
+  return TransitionCut{*track, incoming, {AddWorkbenchTime(left.end, {-ticks, 12}), left.end}};
 }
 
 } // namespace
@@ -201,6 +236,44 @@ void AppendWorkbenchMovie(WorkbenchDocument& document, AssetSource asset) {
     if (audio_source) edit.BindAudio(insert(*audio_source, audio), owner);
   });
   if (before->Assets().empty()) document.title = name;
+}
+
+bool CanAddWorkbenchTransition(const ProjectSnapshot& project, ClipId outgoing) {
+  return FindTransitionCut(project, outgoing).has_value();
+}
+
+std::optional<TimeRange> SetWorkbenchTransition(Project& project, ClipId outgoing, std::optional<ResourceRef> script) {
+  const auto before = project.Snapshot();
+  const auto cut = FindTransitionCut(*before, outgoing);
+  if (!cut) throw std::invalid_argument("请选择主轨上紧邻下一段的素材");
+  if (!script && !cut->existing) return {};
+  const auto& clips = cut->track.clips;
+  const auto& incoming = clips[cut->incoming];
+  const auto& from = clips[cut->incoming - 1];
+  const auto distance = [](MediaTimestamp end, MediaTimestamp start) {
+    return AddWorkbenchTime(end, {-start.ticks, start.timescale});
+  };
+  const auto shift = script ? (cut->existing ? MediaTimestamp{} : distance(cut->range.start, cut->range.end))
+                            : distance(from.placement.timeline.end, incoming.placement.timeline.start);
+  const auto shift_range = [shift](TimeRange range) {
+    return TimeRange{AddWorkbenchTime(range.start, shift), AddWorkbenchTime(range.end, shift)};
+  };
+
+  project.Edit([&](ProjectEdit& edit) {
+    if (shift.ticks) {
+      for (auto position = cut->incoming; position != clips.size(); ++position) {
+        const auto& clip = clips[position];
+        auto placement = clip.placement;
+        placement.timeline = shift_range(placement.timeline);
+        edit.SetClip(clip.id, std::move(placement));
+        const auto effect = std::ranges::find(before->transitions, clip.id, &TransitionInstance::from);
+        if (effect != before->transitions.end()) edit.SetTransitionRange(effect->id, shift_range(effect->spec.range));
+      }
+    }
+    if (script) edit.SetTransition(outgoing, incoming.id, {cut->range, Script{*script, ScriptKind::Transition}});
+    else edit.RemoveTransition(cut->existing->id);
+  });
+  return script ? std::optional{cut->range} : std::nullopt;
 }
 
 void InsertWorkbenchLayer(WorkbenchDocument& document, AssetSource asset, TrackKind kind, MediaTimestamp position,

@@ -66,6 +66,8 @@ public:
   /// @param asset Retained resource. Keep the SDK resource source alive for lazy reads.
   void Register(ResourceRef reference, RawAsset asset);
 
+  void Register(ResourceRef reference, ScriptData script);
+
   /// @brief Registers a local PAG file and its metadata under one key.
   /// @param reference Key unique in the catalog.
   /// @param file Local PAG file.
@@ -106,13 +108,14 @@ public:
   /// @return Metadata borrowed from the catalog, or null when missing or of another type.
   template<class T>
     requires (std::same_as<T, PagMetadata> || std::same_as<T, MaskSequenceData> || std::same_as<T, EditTemplateRecipe> ||
-              std::same_as<T, NcnnModelResource>)
+              std::same_as<T, NcnnModelResource> || std::same_as<T, ScriptData>)
   const T* Find(const ResourceRef& reference) const {
     const auto* data = Lookup(reference);
     if constexpr (std::same_as<T, PagMetadata>) {
       const auto* entry = dynamic_cast<const PagData*>(data);
       return entry ? &entry->metadata : nullptr;
-    } else if constexpr (std::same_as<T, MaskSequenceData> || std::same_as<T, NcnnModelResource>) {
+    } else if constexpr (std::same_as<T, MaskSequenceData> || std::same_as<T, NcnnModelResource> ||
+                         std::same_as<T, ScriptData>) {
       return dynamic_cast<const T*>(data);
     } else {
       const auto* entry = dynamic_cast<const EditTemplateData*>(data);

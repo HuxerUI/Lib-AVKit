@@ -1,4 +1,5 @@
 #include "workbench_overlay.h"
+#include "workbench_project.h"
 
 #include <huxerui/avkit/edit_template.h>
 
@@ -36,6 +37,8 @@ std::shared_ptr<const ResourceInputs> LoadWorkbenchResources(const Resources& re
   add_template("portrait", {360, 640}, 5, false);
   add_template("picture-in-picture", {640, 360}, 6, true);
   const auto raw = [&](RawResource resource) { return resources.GetRawResource(resource); };
+  for (const auto& transition : kWorkbenchTransitions)
+    catalog.RegisterScript({transition.key}, raw(transition.script));
   const auto add_model = [&](const char* key, NcnnModelKind kind, RawResource parameters, RawResource weights) {
     const ResourceRef param{std::string(key) + "/param"}, bin{std::string(key) + "/weights"};
     catalog.RegisterResource(param, raw(parameters));
