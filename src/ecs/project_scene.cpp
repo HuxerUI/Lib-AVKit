@@ -9,6 +9,7 @@
 #include "project/project_internal.h"
 
 #include <huxerui/avkit/timeline.h>
+#include <huxerui/avkit/template.h>
 
 namespace huxerui::avkit::detail {
 namespace {
@@ -28,7 +29,7 @@ public:
       if (track.kind != media::TrackKind::Video) continue;
       for (const auto& clip : track.clips) {
         const bool match_source = inset && clip.destination != Rect{0, 0, 1, 1};
-        AddVideo(clip, detail::FindAsset(project, clip.placement.source.asset), match_source);
+        AddVideo(project, clip, match_source);
       }
       inset = true;
     }
@@ -81,18 +82,22 @@ private:
     return layer;
   }
 
-  void AddVideo(const TimelineClip& clip, const AssetSource& asset, bool match_source) {
-    const auto blend = asset.still_image ? render::Blend::PremultipliedOver : render::Blend::Replace;
+  void AddVideo(const ProjectSnapshot& project, const TimelineClip& clip, bool match_source) {
+    const auto& source = clip.placement.source;
+    const auto* composition = project.FindComposition(source.asset);
+    const bool still = !composition && detail::FindAsset(project, source.asset).still_image;
+    const auto blend = composition || still ? render::Blend::PremultipliedOver : render::Blend::Replace;
     auto layer = AddLayer(clip.destination, blend, clip.rotation_degrees, clip.name);
     layer.assign<ClipId>(clip.id);
-    const auto& source = clip.placement.source;
     layer.assign<TimeRange>(clip.placement.timeline);
     if (clip.voice_effect) layer.assign<VoiceEffect>(*clip.voice_effect);
     layer.assign<ClipFit>(clip.fill, match_source);
-    if (asset.still_image) {
+    if (composition) {
+      AddComposition(layer, clip.placement, *composition);
+    } else if (still) {
       layer.assign<StillImageSource>(source.asset);
     } else {
-      layer.assign<MediaSource>(source.asset, source.track);
+      layer.assign<MediaSource>(source.asset, *source.track);
       layer.assign<SourceTiming>(source.range, source.reverse, clip.sampling_range);
     }
     if (const auto& background = clip.background) {
@@ -114,6 +119,46 @@ private:
       entity.assign<ClipAttachment>(layer);
       if (const auto& depth = instance.params.depth) entity.assign<OcclusionDepth>(*depth);
     });
+  }
+
+  void AddComposition(entityx::Entity layer, const ClipTiming& placement, const CompositionData& composition) {
+    const auto& definition = composition.scene;
+    const auto root = definition.EntityKeys().front();
+    layer.assign<CompositionExtent>(definition.canvas_size);
+    layer.assign<PagOverlay>(*definition.Find<PagOverlay>(root));
+    layer.assign<SourceTiming>(placement.source.range, placement.source.reverse);
+    const auto project_interval = [&](TimeRange local) {
+      const auto& trim = placement.source.range;
+      const auto offset = placement.source.reverse
+          ? TimeRange{Difference(trim.end, local.end), Difference(trim.end, local.start)}
+          : TimeRange{Difference(local.start, trim.start), Difference(local.end, trim.start)};
+      return TimeRange{Add(placement.timeline.start, offset.start), Add(placement.timeline.start, offset.end)};
+    };
+    for (const auto key : definition.EntityKeys(root)) {
+      auto input = scene.CreateEntity({.name = std::string(key)});
+      scene.SetSpatialParent(input, layer);
+      const auto local = *definition.Find<TimeRange>(key);
+      const auto visibility = project_interval(local);
+      input.assign<CompositionMember>(visibility);
+      if (const auto* slot = definition.Find<PagInputSlot>(key)) input.assign<PagInputSlot>(*slot);
+      if (const auto* still = definition.Find<StillImageSource>(key)) {
+        input.assign<StillImageSource>(*still);
+        input.assign<TimeRange>(visibility);
+      } else {
+        auto timing = *definition.Find<SourceTiming>(key);
+        const auto duration = Difference(timing.trim.end, timing.trim.start);
+        input.assign<TimeRange>(project_interval({local.start, Add(local.start, duration)}));
+        timing.reverse ^= placement.source.reverse;
+        input.assign<SourceTiming>(timing);
+        input.assign<MediaSource>(*definition.Find<MediaSource>(key));
+      }
+      if (const auto* mix = definition.Find<AudioMix>(key)) {
+        auto oriented = *mix;
+        if (placement.source.reverse) std::swap(oriented.fade_in, oriented.fade_out);
+        input.assign<AudioMix>(oriented);
+      }
+      if (const auto* voice = definition.Find<VoiceEffect>(key)) input.assign<VoiceEffect>(*voice);
+    }
   }
 
   entityx::Entity FindClip(ClipId id) {
@@ -154,7 +199,7 @@ private:
       entity.assign<SourceTiming>(source.range, source.reverse);
       if (clip.voice_effect) entity.assign<VoiceEffect>(*clip.voice_effect);
     }
-    entity.component<MediaSource>()->audio_track = AudioTrack{source.track, offset, clip.sampling_range};
+    entity.component<MediaSource>()->audio_track = AudioTrack{*source.track, offset, clip.sampling_range};
     entity.assign<AudioMix>(clip.audio_mix);
   }
 

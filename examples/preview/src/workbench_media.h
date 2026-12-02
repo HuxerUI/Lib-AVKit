@@ -73,16 +73,19 @@ struct EditorMonitorViews {
   std::shared_ptr<const huxerui::avkit::ProjectSnapshot> prepared_preview;
   std::function<bool()> finish_preview_edit;
   const char* back_label{"返回工作台"};
+  huxerui::State<std::shared_ptr<huxerui::avkit::TimelinePreviewSession>> strip_preview;
 };
 
 [[huxerui::composable]] huxerui::View WorkbenchCropEditor(const CropPage& page,
     huxerui::State<huxerui::avkit::SourceCrop> draft, EditorTransport transport,
     std::optional<huxerui::avkit::PreviewFrame> frame, const huxerui::avkit::TimelinePreviewStatus& status,
-    bool wide, std::function<void()> toggle_play, std::function<void()> pause,
+    bool wide, std::shared_ptr<huxerui::avkit::TimelinePreviewSession> preview,
+    std::function<void()> toggle_play, std::function<void()> pause,
     std::function<void(std::optional<huxerui::avkit::SourceCrop>)> commit, std::function<void()> cancel);
 
 std::shared_ptr<const StripResult> UseEditorStrip(
-    std::shared_ptr<const huxerui::avkit::ProjectSnapshot> project, StripViewport visible);
+    std::shared_ptr<const huxerui::avkit::ProjectSnapshot> project, StripViewport visible,
+    std::shared_ptr<huxerui::avkit::TimelinePreviewSession> preview = {});
 
 [[huxerui::composable]] huxerui::View EditorMonitor(WorkbenchContext context,
     std::shared_ptr<const huxerui::avkit::ProjectSnapshot> project, EditorTransport transport, bool wide,

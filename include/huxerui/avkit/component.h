@@ -368,6 +368,13 @@ struct PagOverlay {
   bool operator==(const PagOverlay&) const = default;
 };
 
+/// @brief Selects the editable PAG image supplied by this child entity.
+/// Attach to a video or image directly below the PAG entity in a scene template.
+struct PagInputSlot {
+  /// Image slot name in the parent's registered PAG metadata.
+  std::string name;
+};
+
 /// @brief A resource supplying a drawable static image.
 /// On a clip, TimeRange controls its project duration. On an overlay, the layer clock controls visibility.
 struct StillImageSource {
@@ -594,6 +601,17 @@ struct EffectiveClipRange {
   TimeRange range;
   /// Indicates that transition sampling owns the clip's initial pictures.
   bool starts_in_transition{};
+};
+
+/// @brief Inspected extent of the PAG file used as a timeline source.
+struct CompositionExtent {
+  PixelSize size;
+};
+
+/// @brief Projects a child of a composite clip onto the project clock.
+/// The child's TimeRange is the actual media interval. A visual slot can remain visible past it.
+struct CompositionMember {
+  TimeRange visibility;
 };
 
 /// @brief Local clock of a visible transition.

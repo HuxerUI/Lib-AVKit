@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 #include "analysis/analysis.h"
@@ -40,6 +42,15 @@ inline bool IsLayerEnabled(entityx::Entity layer) {
 
 inline bool IsTransitionEnabled(entityx::Entity transition, const TransitionLink& link) {
   return IsEnabled(transition) && IsEnabled(link.from) && IsEnabled(link.to) && link.from_root && link.to_root;
+}
+
+/// @brief Fits an oriented PAG input to the output pixel budget while preserving its aspect ratio.
+/// @param limit Physical preview or export dimensions.
+/// @param source Visible dimensions of the input after orientation and pixel aspect correction.
+inline PixelSize FitPagInputExtent(PixelSize limit, PixelSize source) {
+  const auto scale = std::min({1.0, double(limit.width) / source.width, double(limit.height) / source.height});
+  return {std::max(1U, static_cast<std::uint32_t>(std::lround(source.width * scale))),
+          std::max(1U, static_cast<std::uint32_t>(std::lround(source.height * scale)))};
 }
 
 template<class... Components>

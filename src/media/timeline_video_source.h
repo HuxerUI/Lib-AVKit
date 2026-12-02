@@ -20,6 +20,10 @@ struct VideoClipSource {
   SourceTiming timing;
   /// Derived project interval that includes any transition overlap.
   EffectiveClipRange visibility;
+
+  /// @brief Maps project time to the boundary accepted by this source's decoder cursor.
+  /// @param at Project time. A visible hold frame is sampled at the appropriate edge of the trim.
+  media::MediaTimestamp PresentationTime(media::MediaTimestamp at) const;
 };
 
 inline constexpr std::size_t kVideoPrerollLimit = 2;

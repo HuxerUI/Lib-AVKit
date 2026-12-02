@@ -132,7 +132,7 @@ std::unique_ptr<PagGpuTarget> CreatePagGpuTarget(render::RenderBackend& backend,
   return std::make_unique<PagGlesTarget>(backend, size);
 }
 
-std::shared_ptr<pag::PAGImage> ImportPagTransitionImage(render::RenderBackend& backend, const render::Texture& image) {
+std::shared_ptr<pag::PAGImage> ImportPagImage(render::RenderBackend& backend, const render::Texture& image) {
   const auto name = static_cast<GLuint>(render::detail::GetBgfxInteropTexture(backend, image));
   if (!name || image.Info().format != render::PixelFormat::Rgba8Unorm)
     throw std::runtime_error("PAG requires an RGBA8 texture from the Android compositor");

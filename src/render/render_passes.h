@@ -67,14 +67,27 @@ struct Draw {
   bool operator==(const Draw&) const = default;
 };
 
-struct PagPass : PagTransitionSample {
-  std::uint32_t outgoing_pass, incoming_pass;
+struct PagPass {
+  struct Input {
+    std::string name;
+    PassImageSlot image;
+  };
+
+  ResourceRef resource;
+  InstanceId instance;
+  media::MediaTimestamp time;
+  /// An overlap remaps PAG time to this duration. Empty uses the authored clock.
+  std::optional<media::MediaTimestamp> duration;
+  std::vector<Input> inputs;
+  std::shared_ptr<const PagReplacements> replacements;
 };
 
-/// @brief Draw commands or a PAG composition of two earlier passes.
+/// @brief Draw commands or a PAG composition of inputs produced earlier in the plan.
 struct OffscreenPass {
   std::vector<Draw> draws;
   std::optional<PagPass> pag;
+  /// PAG input passes can use an extent independent of the main canvas.
+  std::optional<PixelSize> extent;
 };
 
 /// @brief Transient execution order lowered from the scene's render tree.

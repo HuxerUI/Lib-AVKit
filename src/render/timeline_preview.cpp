@@ -1,6 +1,8 @@
 #include <huxerui/avkit/timeline.h>
+#include <huxerui/bitmap.h>
 
 #include "media/timeline_internal.h"
+#include "render/bgfx/backend.h"
 #include "render/render_iteration.h"
 #include "render/target_layout.h"
 #include "support/geometry.h"
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -50,6 +53,29 @@ std::unique_ptr<render::PreviewTexture> OpenTexture(PixelSize size) {
   auto result = render::OpenPreviewTexture(size);
   if (!result.Succeeded()) throw std::runtime_error(result.Error().message);
   return std::move(result).Value();
+}
+
+Bitmap ThumbnailBitmap(render::Compositor& compositor, const render::Texture& picture) {
+  const auto size = picture.Info().size;
+  auto read = render::ReadBgfxPixels(CompositorAccess::Device(compositor), picture);
+  if (!read.Succeeded()) throw std::runtime_error(read.Error().message);
+  const auto source = read.Value().AsBytes();
+  const auto stride = std::size_t(size.width) * 4;
+  Bytes pixels(source.size());
+  for (std::uint32_t y = 0; y < size.height; ++y) {
+    const auto row = picture.Origin() == render::RowOrigin::BottomLeft ? size.height - 1 - y : y;
+    for (std::size_t x = 0; x < stride; x += 4) {
+      const auto input = row * stride + x;
+      const auto output = y * stride + x;
+      const auto alpha = std::to_integer<unsigned>(source[input + 3]);
+      pixels[output + 3] = source[input + 3];
+      for (std::size_t channel = 0; channel < 3; ++channel) {
+        const auto value = std::to_integer<unsigned>(source[input + channel]);
+        pixels[output + channel] = std::byte(alpha ? std::min(255U, (value * 255 + alpha / 2) / alpha) : 0);
+      }
+    }
+  }
+  return Bitmap::FromRgba8(size.width, size.height, std::move(pixels));
 }
 
 } // namespace
@@ -113,6 +139,14 @@ struct TimelinePreviewSession::Impl {
     bool play{};
     std::optional<TransformRequest> transform;
     std::stop_source presentation;
+  };
+
+  struct ThumbnailWork {
+    std::shared_ptr<const render::RenderPlan> plan;
+    std::stop_token stop;
+    Bitmap image;
+    std::exception_ptr error;
+    bool done{};
   };
 
   Impl(PixelSize size, Present on_frame, TimelinePreviewOptions options)
@@ -234,26 +268,89 @@ struct TimelinePreviewSession::Impl {
     else changed.notify_all();
   }
 
+  Bitmap DrawThumbnail(std::shared_ptr<const render::RenderPlan> plan, std::stop_token stop) {
+    auto work = std::make_shared<ThumbnailWork>(ThumbnailWork{std::move(plan), stop});
+    std::unique_lock lock(mutex);
+    changed.wait(lock, stop, [&] { return closed || !thumbnail; });
+    detail::CheckCancelled(stop);
+    if (closed) throw std::runtime_error("Thumbnail preview session closed");
+    if (!status.error.empty() && !pending) throw std::runtime_error(status.error);
+    thumbnail = work;
+    changed.notify_all();
+    changed.wait(lock, stop, [&] { return closed || work->done || (!status.error.empty() && !pending); });
+    if (thumbnail == work) thumbnail.reset();
+    changed.notify_all();
+    detail::CheckCancelled(stop);
+    if (closed) throw std::runtime_error("Thumbnail preview session closed");
+    if (!work->done) throw std::runtime_error(status.error);
+    if (work->error) std::rethrow_exception(work->error);
+    return std::move(work->image);
+  }
+
+  bool RenderThumbnail(render::Compositor& renderer, std::unique_ptr<render::Compositor>& compositor,
+                       std::optional<render::ImageInfo>& extent, std::optional<std::chrono::milliseconds> slack) {
+    const auto now = std::chrono::steady_clock::now();
+    std::shared_ptr<ThumbnailWork> work;
+    {
+      std::scoped_lock lock(mutex);
+      if (!thumbnail || pending || suspensions || closed ||
+          (slack && (*slack < thumbnail_cost + 6ms || now < next_thumbnail))) return false;
+      work = std::exchange(thumbnail, {});
+      changed.notify_all();
+    }
+    Bitmap image;
+    std::exception_ptr error;
+    try {
+      detail::CheckCancelled(work->stop);
+      if (!compositor || extent != work->plan->target) {
+        compositor = CompositorAccess::ShareDevice(renderer, work->plan->target);
+        extent = work->plan->target;
+      }
+      image = ThumbnailBitmap(*compositor, compositor->Draw(*work->plan));
+    } catch (...) {
+      error = std::current_exception();
+    }
+    std::scoped_lock lock(mutex);
+    if (!error && !work->stop.stop_requested()) {
+      thumbnail_cost = std::max(10ms, std::chrono::ceil<std::chrono::milliseconds>(std::chrono::steady_clock::now() - now));
+      next_thumbnail = now + 100ms;
+    }
+    work->image = std::move(image);
+    work->error = std::move(error);
+    work->done = true;
+    changed.notify_all();
+    return true;
+  }
+
   void Run(std::stop_token stop) {
     render::detail::RunRenderIteration([&] {
       std::unique_ptr<render::Compositor> renderer;
+      std::unique_ptr<render::Compositor> thumbnail_renderer;
+      std::optional<render::ImageInfo> thumbnail_extent;
       std::unique_ptr<TimelineSampler> timeline;
       std::shared_ptr<const ProjectSnapshot> installed;
       std::optional<TimelineFrame> retained;
       std::vector<detail::TargetLayoutEntry> retained_layouts;
       while (render::detail::RunRenderIteration([&] {
         std::unique_lock lock(mutex);
-        if (!changed.wait(lock, stop, [&] { return suspensions || pending; }) || stop.stop_requested()) return false;
+        if (!changed.wait(lock, stop, [&] { return suspensions || pending || (renderer && thumbnail); }) ||
+            stop.stop_requested()) return false;
         if (suspensions) {
           lock.unlock();
           retained.reset();
           timeline.reset();
           installed.reset();
+          thumbnail_renderer.reset();
           renderer.reset();
           lock.lock();
           released = true;
           changed.notify_all();
           return changed.wait(lock, stop, [&] { return !suspensions; });
+        }
+        if (!pending) {
+          lock.unlock();
+          RenderThumbnail(*renderer, thumbnail_renderer, thumbnail_extent, {});
+          return true;
         }
         auto request = std::move(*pending);
         pending.reset();
@@ -342,7 +439,9 @@ struct TimelinePreviewSession::Impl {
             detail::TimelineSamplerAccess::PlayClocked(*timeline, range, at, seek, token,
                 [&](MediaTimestamp time) { return draw(time, true); },
                 [&](const render::Texture& image, MediaTimestamp time) { publish(image, time, true); },
-                render::detail::RunRenderIteration);
+                render::detail::RunRenderIteration, [&](std::chrono::milliseconds slack) {
+                  return RenderThumbnail(*renderer, thumbnail_renderer, thumbnail_extent, slack);
+                });
             if (!token.stop_requested()) publish(draw(*last, false), *last, false);
           } else {
             if (!retained || retained->pts != at) {
@@ -368,6 +467,7 @@ struct TimelinePreviewSession::Impl {
           if (!token.stop_requested() && !request.presentation.stop_requested()) {
             requested.play = false;
             status = {request.at, false, false, error.what()};
+            changed.notify_all();
           }
         }
         {
@@ -391,6 +491,9 @@ struct TimelinePreviewSession::Impl {
   std::condition_variable_any changed;
   Request requested;
   std::optional<Request> pending;
+  std::shared_ptr<ThumbnailWork> thumbnail;
+  std::chrono::milliseconds thumbnail_cost{20};
+  std::chrono::steady_clock::time_point next_thumbnail;
   std::shared_ptr<const ProjectSnapshot> active;
   std::stop_source operation;
   TimelinePreviewStatus status;
@@ -412,6 +515,10 @@ TimelinePreviewSession::TimelinePreviewSession(std::shared_ptr<const ProjectSnap
 }
 
 TimelinePreviewSession::~TimelinePreviewSession() = default;
+
+Bitmap TimelinePreviewSession::DrawThumbnail(std::shared_ptr<const render::RenderPlan> plan, std::stop_token stop) {
+  return impl_->DrawThumbnail(std::move(plan), stop);
+}
 
 void TimelinePreviewSession::ApplyProject(std::shared_ptr<const ProjectSnapshot> project, std::optional<MediaTimestamp> at) {
   if (!project) throw std::invalid_argument("Preview needs a project");

@@ -80,11 +80,24 @@ void AudioSystem::update(entityx::EntityManager& entities, entityx::EventManager
       const auto& track = *media.audio_track;
       const auto begin = AtScale(range.start, format.sample_rate).ticks;
       const auto finish = AtScale(range.end, format.sample_rate).ticks;
-      const auto from = std::max(start, begin), to = std::min(end, finish);
+      auto from = std::max(start, begin), to = std::min(end, finish);
+      const bool in_composition = clip.has_component<CompositionMember>();
+      if (in_composition) {
+        const auto owner = clip.component<const SpatialParent>()->entity;
+        if (!owner || !IsEnabled(owner)) return;
+        const auto& bounds = *owner.component<const TimeRange>();
+        from = std::max(from, AtScale(bounds.start, format.sample_rate).ticks);
+        to = std::min(to, AtScale(bounds.end, format.sample_rate).ticks);
+      }
       if (from >= to || mix.muted || !mix.gain) return;
       const auto& movie = sources->movie(media.resource);
       const TimeRange source{Add(timing.trim.start, track.source_offset), Add(timing.trim.end, track.source_offset)};
-      const auto sampling = track.sampling_range.value_or(source);
+      auto sampling = track.sampling_range.value_or(source);
+      if (in_composition) {
+        sampling.start = std::max(sampling.start, movie.audio_range.start, Before);
+        sampling.end = std::min(sampling.end, movie.audio_range.end, Before);
+        if (!Before(sampling.start, sampling.end)) return;
+      }
       ValidateMediaTrack(track.track, sampling, movie, media::TrackKind::Audio);
       const auto trim = AtScale(sampling.start, movie.pcm.sample_rate).ticks;
       const auto length = AtScale(sampling.end, movie.pcm.sample_rate).ticks - trim;
@@ -96,6 +109,11 @@ void AudioSystem::update(entityx::EntityManager& entities, entityx::EventManager
       const auto sample_end = Add(sample_start, Difference(sampling.end, sampling.start));
       const auto sample_begin = AtScale(sample_start, format.sample_rate).ticks;
       const auto sample_finish = AtScale(sample_end, format.sample_rate).ticks;
+      if (in_composition) {
+        from = std::max(from, sample_begin);
+        to = std::min(to, sample_finish);
+        if (from >= to) return;
+      }
       const auto fade_begin = AtScale(Difference(range.start, mix.fade_in_elapsed), format.sample_rate).ticks;
       const auto fade_end = AtScale(Add(range.end, mix.fade_out_remaining), format.sample_rate).ticks;
       const ClipEnvelope envelope{fade_begin, fade_end, AtScale(mix.fade_in, format.sample_rate).ticks,

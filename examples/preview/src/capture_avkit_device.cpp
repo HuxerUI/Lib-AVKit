@@ -3,6 +3,7 @@
 #include "workbench_overlay.h"
 
 #include <huxerui/avkit/capture.h>
+#include <huxerui/avkit/template.h>
 
 #include <algorithm>
 #include <chrono>
@@ -54,13 +55,16 @@ CaptureDevice UseCaptureDevice(State<bool> robot, State<bool> sticker, FaceBeaut
 
   Lifecycle([=] {
     try {
-      auto capture_effects = std::make_shared<CaptureEffects>(canvas, *LoadWorkbenchResources(*resources));
+      const auto catalog = LoadWorkbenchResources(*resources);
+      auto stage = OpenSceneTemplate(*catalog, kStageSceneTemplate);
+      stage.scene.Assign(stage.media_slots.front().entity_keys.front(), beauty);
+      auto capture_effects = std::make_shared<CaptureEffects>(canvas, *catalog, stage, TemplateInputs{});
+      Overlays overlays;
       if (sticker.Get()) {
-        Overlays overlays;
         overlays.Add(CaptureSticker(canvas));
-        capture_effects->SetOverlays(std::move(overlays));
       }
-      if (robot.Get()) capture_effects->SetVoiceEffect(VoiceEffect::Robot);
+      capture_effects->SetOverlays(std::move(overlays));
+      capture_effects->SetVoiceEffect(robot.Get() ? std::optional{VoiceEffect::Robot} : std::nullopt);
       effect_state = std::move(capture_effects);
     } catch (const std::exception& error) {
       startup_error = std::string(error.what());

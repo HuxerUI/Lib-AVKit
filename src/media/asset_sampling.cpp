@@ -9,8 +9,11 @@
 #include <type_traits>
 
 #include <huxerui/external_texture.h>
+#include <huxerui/avkit/timeline.h>
 
 #include "project/project_internal.h"
+#include "project/resource_catalog.h"
+#include "media/audio_beats.h"
 #include "media/image_asset.h"
 #include "support/cancellation.h"
 #include "support/media_time.h"
@@ -73,6 +76,93 @@ struct ThumbnailKey {
   bool operator==(const ThumbnailKey&) const = default;
 };
 
+std::vector<ResourceRef> CompositionDependencies(const ResourceCatalog& catalog, const ResourceRef& source,
+                                                 const CompositionData& composition) {
+  const auto& scene = composition.scene;
+  const auto root = scene.EntityKeys().front();
+  const auto& pag = *scene.Find<PagOverlay>(root);
+  std::vector<ResourceRef> keys{source, pag.resource};
+  const auto& metadata = catalog.Get<PagMetadata>(pag.resource);
+  if (metadata.font) keys.push_back(*metadata.font);
+  for (const auto& replacement : pag.replacements.texts)
+    if (replacement.font) keys.push_back(*replacement.font);
+  for (const auto& replacement : pag.replacements.images) keys.push_back(replacement.image);
+  for (const auto key : scene.EntityKeys(root)) {
+    if (!scene.Find<PagInputSlot>(key)) continue;
+    if (const auto* still = scene.Find<StillImageSource>(key)) keys.push_back(still->resource);
+    else keys.push_back(scene.Find<MediaSource>(key)->resource);
+  }
+  std::ranges::sort(keys);
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  return keys;
+}
+
+struct CompositionVersion {
+  struct Dependency {
+    std::shared_ptr<const ResourceData> record;
+    std::optional<AssetFileStamp> stamp;
+
+    bool operator==(const Dependency&) const = default;
+  };
+  std::vector<Dependency> dependencies;
+
+  bool operator==(const CompositionVersion&) const = default;
+};
+
+CompositionVersion ResolveComposition(const ResourceCatalog& catalog, std::span<const ResourceRef> keys) {
+  CompositionVersion version;
+  for (const auto& key : keys) {
+    const auto file = catalog.FindLocalFile(key);
+    version.dependencies.push_back({catalog.FindRecord(key), file ? std::optional{InspectFile(*file)} : std::nullopt});
+  }
+  return version;
+}
+
+std::shared_ptr<const ProjectSnapshot> CompositionSource(const ResourceCatalog& catalog, const ResourceRef& resource,
+                                                         const CompositionData& composition) {
+  const auto& original = composition.scene;
+  const auto root = original.EntityKeys().front();
+  CompositionData visual;
+  visual.duration = composition.duration;
+  visual.scene.canvas_size = original.canvas_size;
+  visual.scene.AddEntity(std::string(root));
+  visual.scene.Assign(root, *original.Find<PagOverlay>(root));
+  for (const auto key : original.EntityKeys(root)) {
+    const auto* slot = original.Find<PagInputSlot>(key);
+    if (!slot) continue;
+    visual.scene.AddEntity(std::string(key), std::string(root));
+    visual.scene.Assign(key, *slot);
+    visual.scene.Assign(key, *original.Find<TimeRange>(key));
+    if (const auto* still = original.Find<StillImageSource>(key)) {
+      visual.scene.Assign(key, *still);
+    } else {
+      auto media = *original.Find<MediaSource>(key);
+      media.audio_track.reset();
+      visual.scene.Assign(key, std::move(media));
+      visual.scene.Assign(key, *original.Find<SourceTiming>(key));
+    }
+  }
+  auto assets = std::make_shared<ResourceCatalog>(catalog);
+  assets->RemoveComposition(resource);
+  assets->Register(resource, std::move(visual));
+  auto source = std::make_shared<ProjectSnapshot>();
+  detail::ResourceAccess::SetCatalog(*source, std::move(assets));
+  source->canvas_size = original.canvas_size;
+  const TimeRange range{{}, composition.duration};
+  TimelineClip clip{{2}, {{resource, {}, range}, range}};
+  clip.fill = true;
+  source->tracks.push_back({{1}, TrackKind::Video, {std::move(clip)}});
+  return source;
+}
+
+struct CompositionThumbnailKey {
+  CompositionVersion version;
+  PixelSize size;
+  MediaTimestamp time;
+
+  bool operator==(const CompositionThumbnailKey&) const = default;
+};
+
 struct BucketKey {
   AssetVersion version;
   std::uint32_t track;
@@ -108,16 +198,58 @@ void Include(WaveformPeak& peak, float sample) {
 } // namespace
 
 struct AssetSampler::Impl {
+  ThumbnailStrip ReadComposition(const ProjectSnapshot& project, const ThumbnailRequest& request,
+                                 TimelinePreviewSession* preview, std::stop_token stop, const OnThumbnail& ready) {
+    const auto* composition = project.FindComposition(request.asset);
+    if (!composition || !request.size.width || !request.size.height)
+      throw std::invalid_argument("Thumbnail needs a composition and size");
+    const auto& catalog = *detail::ResourceAccess::Catalog(project);
+    const auto keys = CompositionDependencies(catalog, request.asset, *composition);
+    const auto version = ResolveComposition(catalog, keys);
+    for (const auto at : request.source_times)
+      if (Before(at, {}) || !Before(at, composition->duration)) throw std::out_of_range("Thumbnail time is outside the composition");
+    std::vector<std::size_t> order(request.source_times.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::ranges::sort(order, [&](auto a, auto b) { return Before(request.source_times[a], request.source_times[b]); });
+    ThumbnailStrip result(order.size());
+    std::unique_ptr<TimelineSampler> timeline;
+    std::optional<MediaTimestamp> previous;
+    for (const auto index : order) {
+      CheckCancelled(stop);
+      const auto at = request.source_times[index];
+      const CompositionThumbnailKey key{version, request.size, at};
+      result[index] = composition_thumbnails.Find(key);
+      if (!result[index] && preview) {
+        if (!timeline) timeline = std::make_unique<TimelineSampler>(CompositionSource(catalog, request.asset, *composition),
+            TimelineSamplingOptions{.policy = CodecPolicy::SoftwareOnly},
+            render::ImageInfo{request.size, render::PixelFormat::Rgba8Unorm});
+        if (previous && Before(Add(*previous, {1, 1}), at)) timeline->Seek(at);
+        auto frame = timeline->SampleVideo(at, stop);
+        previous = at;
+        auto image = preview->DrawThumbnail(std::move(frame.plan), stop);
+        CheckCancelled(stop);
+        if (ResolveComposition(catalog, keys) != version) throw std::runtime_error("Composition source changed during sampling");
+        result[index] = Thumbnail{frame.pts, std::move(image), request.size};
+        composition_thumbnails.Put(key, *result[index]);
+      }
+      CheckCancelled(stop);
+      if (ready) ready(index, result[index]);
+    }
+    return result;
+  }
+
   ThumbnailStrip ReadThumbnails(const ProjectSnapshot& project, const ThumbnailRequest& request,
-                                std::stop_token stop, const OnThumbnail& ready) {
+                                std::stop_token stop, const OnThumbnail& ready, TimelinePreviewSession* preview) {
     CheckCancelled(stop);
+    if (!request.track) return ReadComposition(project, request, preview, stop, ready);
     if (!make_thumbnail || !request.size.width || !request.size.height)
       throw std::invalid_argument("Thumbnail needs an image adapter and size");
-    const auto version = Resolve(project, request.asset, request.track, TrackKind::Video);
+    const auto track = *request.track;
+    const auto version = Resolve(project, request.asset, track, TrackKind::Video);
     if (version.media->still_image) {
       ThumbnailStrip result(request.source_times.size());
       if (result.empty()) return result;
-      const auto key = ThumbnailKey{version, request.track, request.size, {}};
+      const auto key = ThumbnailKey{version, track, request.size, {}};
       auto image = thumbnails.Find(key);
       if (!image) {
         const auto decoded = render::detail::DecodeResourceImage(version.media->file);
@@ -143,7 +275,7 @@ struct AssetSampler::Impl {
       return result;
     }
     const auto movie = ImportMovie(version.media->file);
-    if (movie.video.id != request.track) throw std::invalid_argument("Video track changed after import");
+    if (movie.video.id != track) throw std::invalid_argument("Video track changed after import");
     for (const auto at : request.source_times) {
       if (Before(at, movie.video_range.start) || !Before(at, movie.video_range.end))
         throw std::out_of_range("Thumbnail source time is outside the video track");
@@ -160,7 +292,7 @@ struct AssetSampler::Impl {
       if (ready) ready(index, result[index]);
     };
     for (std::size_t index = 0; index < result.size(); ++index) {
-      const auto hit = thumbnails.Find({version, request.track, request.size, request.source_times[index]});
+      const auto hit = thumbnails.Find({version, track, request.size, request.source_times[index]});
       if (!hit) continue;
       cached[index] = true;
       result[index] = *hit;
@@ -207,7 +339,7 @@ struct AssetSampler::Impl {
       publish(index);
     }
     CheckVersion(version, stop);
-    for (const auto index : decoded) thumbnails.Put({version, request.track, request.size, request.source_times[index]}, result[index]);
+    for (const auto index : decoded) thumbnails.Put({version, track, request.size, request.source_times[index]}, result[index]);
     return result;
   }
 
@@ -219,9 +351,9 @@ struct AssetSampler::Impl {
     if (movie.audio.id != request.track || Before(request.source_range.start, movie.audio_range.start) ||
         Before(movie.audio_range.end, request.source_range.end) || !Before(request.source_range.start, request.source_range.end))
       throw std::invalid_argument("Waveform interval or audio track is unavailable");
-    const auto bucket = ExactTicks(request.bucket_interval, rate);
+    const auto bucket = AtScale(request.bucket_interval, rate).ticks;
     if (bucket <= 0) throw std::invalid_argument("Waveform needs a positive bucket interval");
-    const auto origin = ExactTicks(movie.audio_range.start, rate);
+    const auto origin = AtScale(movie.audio_range.start, rate).ticks;
     const auto start = Difference(request.source_range.start, movie.audio_range.start);
     const auto stop_at = Difference(request.source_range.end, movie.audio_range.start);
     const auto start_tick = AtScale(start, rate), stop_tick = AtScale(stop_at, rate);
@@ -302,10 +434,26 @@ struct AssetSampler::Impl {
     return left;
   }
 
+  std::vector<MediaTimestamp> ReadBeats(const ProjectSnapshot& project, const ResourceRef& asset,
+                                       std::uint32_t track, std::stop_token stop) {
+    CheckCancelled(stop);
+    const auto version = Resolve(project, asset, track, TrackKind::Audio);
+    const auto key = std::pair{version, track};
+    if (auto cached = beats.Find(key)) return std::move(*cached);
+    const auto movie = ImportMovieAudio(version.media->file);
+    if (movie.audio.id != track) throw std::invalid_argument("Audio track changed after import");
+    auto result = detail::AnalyzeBeats(movie, policy, stop);
+    CheckVersion(version, stop);
+    beats.Put(key, result);
+    return result;
+  }
+
   MakeThumbnail make_thumbnail;
   CodecPolicy policy;
   Cache<ThumbnailKey, std::optional<Thumbnail>, 96> thumbnails;
+  Cache<CompositionThumbnailKey, Thumbnail, 96> composition_thumbnails;
   Cache<BucketKey, std::vector<WaveformPeak>, 4096> buckets;
+  Cache<std::pair<AssetVersion, std::uint32_t>, std::vector<MediaTimestamp>, 8> beats;
 };
 
 AssetSampler::AssetSampler(MakeThumbnail make_thumbnail, CodecPolicy policy)
@@ -314,12 +462,29 @@ AssetSampler::AssetSampler(MakeThumbnail make_thumbnail, CodecPolicy policy)
 AssetSampler::~AssetSampler() = default;
 
 ThumbnailStrip AssetSampler::ReadThumbnails(const ProjectSnapshot& project, const ThumbnailRequest& request,
-                                            std::stop_token stop, const OnThumbnail& ready) {
-  return impl_->ReadThumbnails(project, request, stop, ready);
+                                            std::stop_token stop, const OnThumbnail& ready, TimelinePreviewSession* preview) {
+  return impl_->ReadThumbnails(project, request, stop, ready, preview);
+}
+
+bool AssetSampler::SameThumbnailSource(const ProjectSnapshot& before, const ProjectSnapshot& after, const ResourceRef& source) {
+  if (const auto asset = before.FindAsset(source)) return asset == after.FindAsset(source);
+  const auto* composition = before.FindComposition(source);
+  if (!composition || composition != after.FindComposition(source)) return false;
+  const auto& old = *detail::ResourceAccess::Catalog(before);
+  const auto& current = *detail::ResourceAccess::Catalog(after);
+  if (&old == &current) return true;
+  return std::ranges::all_of(CompositionDependencies(old, source, *composition), [&](const auto& key) {
+    return old.FindRecord(key) == current.FindRecord(key);
+  });
 }
 
 Waveform AssetSampler::ReadWaveform(const ProjectSnapshot& project, const WaveformRequest& request, std::stop_token stop) {
   return impl_->ReadWaveform(project, request, stop);
+}
+
+std::vector<MediaTimestamp> AssetSampler::ReadBeats(const ProjectSnapshot& project, const ResourceRef& asset,
+                                                   std::uint32_t track, std::stop_token stop) {
+  return impl_->ReadBeats(project, asset, track, stop);
 }
 
 } // namespace huxerui::avkit

@@ -58,7 +58,7 @@ std::unique_ptr<PagGpuTarget> CreatePagGpuTarget(render::RenderBackend& backend,
   return std::make_unique<PagMetalTarget>(backend, size);
 }
 
-std::shared_ptr<pag::PAGImage> ImportPagTransitionImage(render::RenderBackend& backend, const render::Texture& image) {
+std::shared_ptr<pag::PAGImage> ImportPagImage(render::RenderBackend& backend, const render::Texture& image) {
   const auto origin = image.Origin() == render::RowOrigin::TopLeft ? pag::ImageOrigin::TopLeft : pag::ImageOrigin::BottomLeft;
   return pag::PAGImage::FromTexture(PagTexture(backend, image), origin);
 }

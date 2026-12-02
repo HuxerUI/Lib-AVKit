@@ -11,6 +11,7 @@
 #include "render/target_layout.h"
 #include "support/cancellation.h"
 #include "support/geometry.h"
+#include "support/media_time.h"
 
 namespace huxerui::avkit::detail {
 namespace {
@@ -114,6 +115,42 @@ std::unique_ptr<const render::RenderNode> Drawable(entityx::Entity root, entityx
       return texture ? make_drawable(*texture, uv) : make_drawable(*image, uv);
     }
     const auto uv = mapping ? mapping->picture_sampling : std::nullopt;
+    if (clip_active && entity.has_component<CompositionExtent>()) {
+      const auto& context = *root.component<const SceneFrameContext>();
+      const auto& timing = *entity.component<const SourceTiming>();
+      auto local = SourceTime(*entity.component<const TimeRange>(), timing, context.time);
+      if (timing.reverse) {
+        auto boundary = FloorOnGrid(local, 1'000'000);
+        if (boundary == local) --boundary.ticks;
+        local = std::max(boundary, media::MediaTimestamp{}, Before);
+      }
+      std::vector<render::PagCompositionNode::Slot> slots;
+      const std::array scope{entity};
+      SpatialResolver inputs{resolver.entities, scope, {}};
+      const auto& catalog = SceneCatalog(root);
+      resolver.entities.each<PagInputSlot, SpatialParent, ClipLocalTime>([&](entityx::Entity child,
+          const PagInputSlot& slot, const SpatialParent& parent, const ClipLocalTime&) {
+        if (parent.entity != entity || !IsEnabled(child)) return;
+        ResolvedLayer ignored;
+        auto picture = Drawable(root, child, LayerCompositing{0, render::Blend::Replace}, inputs, canvas, {}, ignored);
+        if (!picture) return;
+        const auto still = child.component<const StillImageSource>();
+        const auto media = child.component<const MediaSource>();
+        const auto asset = catalog.FindMedia(still ? still->resource : media->resource);
+        const auto track = std::ranges::find(asset->tracks, still ? asset->tracks.front().id : *media->video_track, &AssetTrack::id);
+        const auto extent = track->display_size ? FitPagInputExtent(canvas, *track->display_size) : canvas;
+        render::PagCompositionNode::Slot input{slot.name, {}, extent};
+        input.picture.children.push_back(std::move(picture));
+        slots.push_back(std::move(input));
+      });
+      const auto& overlay = *entity.component<const PagOverlay>();
+      auto node = std::make_unique<render::PagCompositionNode>(overlay.resource,
+          InstanceId{entity.component<const ClipId>()->value}, local, std::move(slots), placement());
+      if (overlay.replacements != PagReplacements{})
+        node->replacements = std::make_shared<const PagReplacements>(overlay.replacements);
+      node->sampling = uv;
+      return node;
+    }
     if (const auto still = entity.component<const StillImageSource>()) {
       CheckCancelled(request.stop);
       auto& resources = *root.component<DecodedImageCache>();

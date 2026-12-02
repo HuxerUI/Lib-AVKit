@@ -16,7 +16,7 @@ void LayerTimingSystem::update(entityx::EntityManager& entities, entityx::EventM
     auto local = at;
     if (const auto attachment = layer.component<ClipAttachment>()) {
       if (!attachment->clip || (!attachment->clip.has_component<VideoFrameRef>() &&
-          !attachment->clip.has_component<StillImageSource>())) continue;
+          !attachment->clip.has_component<StillImageSource>() && !attachment->clip.has_component<CompositionExtent>())) continue;
       const auto clock = attachment->clip.component<const ClipLocalTime>();
       if (!clock) continue;
       local = clock->elapsed;

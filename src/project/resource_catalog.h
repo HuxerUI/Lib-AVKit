@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include <huxerui/avkit/edit_template.h>
+#include <huxerui/avkit/template.h>
 #include <huxerui/avkit/resources.h>
 #include <huxerui/stream.h>
 
@@ -55,6 +55,8 @@ public:
 
   bool Contains(const ResourceRef& reference) const { return Lookup(reference) != nullptr; }
 
+  std::shared_ptr<const ResourceData> FindRecord(const ResourceRef& reference) const;
+
   void Register(ResourceRef reference, NcnnModelResource model);
 
   const NcnnModelResource* FindModel(NcnnModelKind kind) const;
@@ -85,10 +87,11 @@ public:
   /// @param sequence Frame references, channels, and timing.
   void Register(ResourceRef reference, MaskSequenceData sequence);
 
-  /// @brief Registers an edit template with the supplied resource identity.
-  /// @param reference Catalog key of the template.
-  /// @param recipe Template tracks, resource references, and assembly rules.
-  void Register(ResourceRef reference, EditTemplateRecipe recipe);
+  void Register(ResourceRef reference, SceneTemplate source);
+
+  void Register(ResourceRef reference, CompositionData source);
+
+  void RemoveComposition(const ResourceRef& reference);
 
   /// @brief Opens an independent input stream for a readable resource.
   /// @param reference Exact identity of a plain or PAG file.
@@ -107,19 +110,20 @@ public:
   /// @param reference Exact resource identity.
   /// @return Metadata borrowed from the catalog, or null when missing or of another type.
   template<class T>
-    requires (std::same_as<T, PagMetadata> || std::same_as<T, MaskSequenceData> || std::same_as<T, EditTemplateRecipe> ||
-              std::same_as<T, NcnnModelResource> || std::same_as<T, ScriptData>)
+    requires (std::same_as<T, PagMetadata> || std::same_as<T, MaskSequenceData> ||
+              std::same_as<T, NcnnModelResource> || std::same_as<T, ScriptData> || std::same_as<T, SceneTemplate> ||
+              std::same_as<T, CompositionData>)
   const T* Find(const ResourceRef& reference) const {
     const auto* data = Lookup(reference);
     if constexpr (std::same_as<T, PagMetadata>) {
       const auto* entry = dynamic_cast<const PagData*>(data);
       return entry ? &entry->metadata : nullptr;
     } else if constexpr (std::same_as<T, MaskSequenceData> || std::same_as<T, NcnnModelResource> ||
-                         std::same_as<T, ScriptData>) {
+                         std::same_as<T, ScriptData> || std::same_as<T, CompositionData>) {
       return dynamic_cast<const T*>(data);
     } else {
-      const auto* entry = dynamic_cast<const EditTemplateData*>(data);
-      return entry ? &entry->metadata : nullptr;
+      const auto* entry = dynamic_cast<const SceneTemplateData*>(data);
+      return entry ? &entry->source : nullptr;
     }
   }
 
@@ -159,11 +163,10 @@ private:
     PagMetadata metadata;
   };
 
-  /// @brief Edit template recipe stored under its catalog key.
-  struct EditTemplateData final : ResourceData {
-    explicit EditTemplateData(EditTemplateRecipe value);
+  struct SceneTemplateData final : ResourceData {
+    explicit SceneTemplateData(SceneTemplate value) : source(std::move(value)) {}
 
-    EditTemplateRecipe metadata;
+    SceneTemplate source;
   };
 
   void Insert(ResourceRef reference, std::shared_ptr<const ResourceData> data);
@@ -177,6 +180,10 @@ private:
 struct ResourceAccess {
   static std::shared_ptr<const ResourceCatalog> Catalog(const ResourceInputs& inputs) { return inputs.resources_; }
   static const std::shared_ptr<const ResourceCatalog>& Catalog(const ProjectSnapshot& snapshot) { return snapshot.resources_; }
+
+  static void SetCatalog(ProjectSnapshot& snapshot, std::shared_ptr<const ResourceCatalog> resources) {
+    snapshot.resources_ = std::move(resources);
+  }
 };
 
 } // namespace huxerui::avkit::detail

@@ -44,14 +44,15 @@ MediaTimestamp Midpoint(TimeRange range) {
 }
 
 void ReadStrip(AssetSampler& sampler, TrackKind kind, const ProjectSnapshot& project, StripResult& strip,
-               std::stop_token stop, const std::function<void()>& progress = {}) {
+               std::stop_token stop, const std::function<void()>& progress = {},
+               bool compositions = false, TimelinePreviewSession* preview = nullptr) {
   for (const auto& track : project.tracks) {
     if (track.kind != kind) continue;
     for (const auto& clip : track.clips) {
       CheckCancelled(stop);
       const auto& placement = clip.placement;
       const auto visible = Intersection(placement.timeline, strip.viewport.range);
-      if (!visible) continue;
+      if (!visible || compositions == placement.source.track.has_value()) continue;
       if (track.kind == TrackKind::Video) {
         ThumbnailRequest request{placement.source.asset, placement.source.track, {}, {96, 54}};
         const auto interval = strip.viewport.thumbnail_step;
@@ -69,19 +70,24 @@ void ReadStrip(AssetSampler& sampler, TrackKind kind, const ProjectSnapshot& pro
           at = next;
         }
         bool first_picture = true;
-        sampler.ReadThumbnails(project, request, stop, [&](std::size_t index, const auto& picture) {
-          auto& cell = strip.thumbnails[first + index];
-          cell.thumbnail = picture;
-          if (!picture) return;
-          cell.placeholder_source = std::exchange(first_picture, false);
-          if (progress) progress();
-        });
+        try {
+          sampler.ReadThumbnails(project, request, stop, [&](std::size_t index, const auto& picture) {
+            auto& cell = strip.thumbnails[first + index];
+            cell.thumbnail = picture;
+            if (!picture) return;
+            cell.placeholder_source = std::exchange(first_picture, false);
+            if (progress) progress();
+          }, preview);
+        } catch (const std::exception& error) {
+          CheckCancelled(stop);
+          if (strip.error.empty()) strip.error = error.what();
+        }
         continue;
       }
 
       if (track.kind != TrackKind::Audio) continue;
 
-      const auto wave = sampler.ReadWaveform(project, {placement.source.asset, placement.source.track,
+      const auto wave = sampler.ReadWaveform(project, {placement.source.asset, *placement.source.track,
           MapClipToSource(placement, *visible), strip.viewport.bucket_step}, stop);
       auto at = wave.start;
       const auto first = strip.waveform.size();
@@ -112,7 +118,7 @@ bool SameStripInputs(const ProjectSnapshot& before, const ProjectSnapshot& after
                 [&](const TimelineClip& first, const TimelineClip& second) {
                   const auto& resource = first.placement.source.asset;
                   return first.id == second.id && first.placement == second.placement &&
-                      before.FindAsset(resource) == after.FindAsset(resource);
+                      AssetSampler::SameThumbnailSource(before, after, resource);
                 });
           });
 }
@@ -128,9 +134,7 @@ std::shared_ptr<const StripResult> RetainStripSamples(const StripResult& display
       const auto clip = std::ranges::find(track->clips, previous.id, &TimelineClip::id);
       if (clip == track->clips.end() || clip->placement != previous.placement) continue;
       const auto asset_id = clip->placement.source.asset;
-      const auto old_asset = before.FindAsset(asset_id);
-      const auto new_asset = after->FindAsset(asset_id);
-      if (old_asset && old_asset == new_asset)
+      if (AssetSampler::SameThumbnailSource(before, *after, asset_id))
         unchanged.insert(clip->id.value);
     }
   }
@@ -169,7 +173,7 @@ std::shared_ptr<const StripResult> UpdateStripSamples(std::shared_ptr<const Stri
       next.placeholder_source = cell.placeholder_source;
     }
   }
-  if (!complete) {
+  if (!complete && result->waveform.empty()) {
     std::ranges::copy_if(current->waveform, std::back_inserter(result->waveform), [&](const auto& bucket) {
       return Intersection(bucket.project, incoming->viewport.range).has_value();
     });
@@ -184,11 +188,12 @@ struct StripWorker::Impl {
     StripViewport viewport;
     Publish publish;
     Publish progress;
+    std::shared_ptr<TimelinePreviewSession> preview;
   };
 
   explicit Impl(MakeThumbnail make_thumbnail)
       : thumbnails(static_cast<bool>(make_thumbnail)), pictures(std::move(make_thumbnail)),
-        waveforms({}, CodecPolicy::SoftwareOnly),
+        waveforms({}, CodecPolicy::Auto),
         thread([this](std::stop_token stop) { Run(stop); }) {}
 
   ~Impl() {
@@ -217,11 +222,12 @@ struct StripWorker::Impl {
       }
 
       auto result = std::make_shared<StripResult>(StripResult{work->generation, work->project, work->viewport});
+      const auto progress = [&] {
+        if (work->progress && !request.stop_requested()) work->progress(std::make_shared<StripResult>(*result));
+      };
       try {
         if (thumbnails) {
-          ReadStrip(pictures, TrackKind::Video, *work->project, *result, request, [&] {
-            if (work->progress && !request.stop_requested()) work->progress(std::make_shared<StripResult>(*result));
-          });
+          ReadStrip(pictures, TrackKind::Video, *work->project, *result, request, progress);
         }
       } catch (const std::exception& error) {
         result->error = error.what();
@@ -232,6 +238,14 @@ struct StripWorker::Impl {
         catch (const std::exception& error) {
           if (result->error.empty()) result->error = error.what();
           result->waveform.clear();
+        }
+      }
+      if (!request.stop_requested()) {
+        try {
+          if (!result->waveform.empty()) progress();
+          ReadStrip(pictures, TrackKind::Video, *work->project, *result, request, progress, true, work->preview.get());
+        } catch (const std::exception& error) {
+          if (result->error.empty()) result->error = error.what();
         }
       }
       {
@@ -263,13 +277,14 @@ StripWorker::StripWorker(MakeThumbnail make_thumbnail)
 StripWorker::~StripWorker() = default;
 
 std::uint64_t StripWorker::Schedule(std::shared_ptr<const ProjectSnapshot> project, StripViewport viewport,
-                                    Publish publish, Publish progress) {
+                                    Publish publish, Publish progress, std::shared_ptr<TimelinePreviewSession> preview) {
   if (!project || !Before(viewport.range.start, viewport.range.end) || !Before({}, viewport.thumbnail_step) ||
       !viewport.bucket_step.timescale || viewport.bucket_step.ticks < 0)
     throw std::invalid_argument("Timeline strip needs a visible interval, a positive thumbnail step, and a nonnegative waveform step");
   std::scoped_lock lock(impl_->mutex);
   impl_->active.request_stop();
-  impl_->pending = Impl::Work{++impl_->generation, std::move(project), viewport, std::move(publish), std::move(progress)};
+  impl_->pending = Impl::Work{++impl_->generation, std::move(project), viewport, std::move(publish), std::move(progress),
+                             std::move(preview)};
   impl_->changed.notify_one();
   return impl_->generation;
 }

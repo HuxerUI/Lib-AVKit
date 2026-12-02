@@ -23,6 +23,9 @@
 
 namespace huxerui::avkit {
 
+namespace detail { struct SceneTemplateAccess; }
+struct CompositionData;
+
 /// @brief A track ID in an imported file with its available presentation interval.
 struct AssetTrack {
   /// Track identifier in the source container.
@@ -49,12 +52,12 @@ struct AssetSource {
   bool operator==(const AssetSource&) const = default;
 };
 
-/// @brief Trim and playback direction for a clip's selected source track.
+/// @brief Trim and playback direction for a clip's selected source.
 struct ClipSource {
-  /// Imported asset to resolve in the current project.
+  /// Imported media or a composition resource in the current project.
   ResourceRef asset;
-  /// Track identifier in that asset's container.
-  std::uint32_t track;
+  /// Track identifier in a media file. Empty for a composition.
+  std::optional<std::uint32_t> track;
   /// Half-open trim on the source presentation clock.
   TimeRange range;
   /// Reads the trim in descending source time while project time advances.
@@ -317,6 +320,10 @@ struct ProjectSnapshot {
   /// @param resource Stable resource key used by clips.
   std::shared_ptr<const AssetSource> FindAsset(const ResourceRef& resource) const;
 
+  /// @brief Borrows a composite source from this snapshot, or returns null for another resource type.
+  /// @param resource Key used in the clip's source selection.
+  const CompositionData* FindComposition(const ResourceRef& resource) const;
+
   /// @brief Returns PAG metadata borrowed from this snapshot, or null if absent.
   /// @param resource Key of the composition whose editable slots are needed.
   const PagMetadata* FindPagMetadata(const ResourceRef& resource) const;
@@ -360,8 +367,15 @@ public:
 
   /// @brief Creates a clip on the supplied track and returns its stable ID.
   /// @param track ID of an existing track whose kind matches the source.
-  /// @param placement Selected asset track, trim, direction, and project interval. The intervals must have equal duration.
+  /// @param placement Selected source, trim, direction, and project interval. The intervals must have equal duration.
   ClipId InsertClip(TrackId track, ClipTiming placement);
+
+  /// @brief Replaces one visual slot in this clip's own copy of its composition.
+  /// @param clip Stable ID of the composite clip to edit.
+  /// @param entity_key Authored key of the immediate child carrying the PAG input slot.
+  /// @param source Imported visual source and its track. Video starts at the selected trim and holds its last frame
+  /// if the slot is longer. A still is displayed throughout the slot's authored local interval.
+  void SetCompositionSlotSource(ClipId clip, std::string_view entity_key, ClipSource source);
 
   /// @brief Places a still image on a visual track without opening a video decoder.
   /// @param track Destination visual track.
@@ -546,8 +560,11 @@ public:
 
 private:
   friend class Project;
+  friend struct detail::SceneTemplateAccess;
 
   ProjectEdit(ProjectSnapshot& draft, std::uint64_t& next_id) : draft_(draft), next_id_(next_id) {}
+
+  ResourceRef AddComposition(CompositionData composition);
 
   std::uint64_t AllocateId();
   TimelineClip& Clip(ClipId clip);
@@ -574,12 +591,14 @@ public:
 
 private:
   friend class Project;
+  friend struct detail::SceneTemplateAccess;
 
   PreparedEdit(std::shared_ptr<const ProjectSnapshot> base, std::shared_ptr<const ProjectSnapshot> snapshot,
       std::uint64_t generation, std::uint64_t next_id);
 
   std::shared_ptr<const ProjectSnapshot> base_, snapshot_;
   std::uint64_t generation_, next_id_;
+  bool require_available_media_{};
 };
 
 /// @brief Owns project revisions and in-memory undo and redo history on one sequence.

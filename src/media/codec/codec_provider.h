@@ -105,4 +105,9 @@ const CodecProvider& LibMediaCodecs();
 /// @brief Returns the stateless adapter for FFmpeg software codecs.
 const CodecProvider& FFmpegCodecs();
 
+/// @brief Opens a software decoder to identify PCM from self-describing audio packets.
+/// @param codec Coding of the complete compressed frames to submit.
+/// @return A session whose first format event reports the decoded rate and layout, or a codec error.
+media::CodecResult<std::unique_ptr<AudioDecoderSession>> OpenFFmpegAudioProbe(media::CodecId codec);
+
 } // namespace huxerui::avkit::detail

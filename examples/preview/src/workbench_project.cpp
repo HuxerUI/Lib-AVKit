@@ -2,7 +2,7 @@
 
 #include <huxerui/avkit/resources.h>
 
-#include <huxerui/avkit/edit_template.h>
+#include <huxerui/avkit/template.h>
 
 #include <algorithm>
 #include <atomic>
@@ -108,6 +108,21 @@ MediaTimestamp AddWorkbenchTime(MediaTimestamp a, MediaTimestamp b) {
       (second->ticks < 0 && first->ticks < std::numeric_limits<std::int64_t>::min() - second->ticks))
     throw std::runtime_error("Clip time exceeds the project range");
   return {first->ticks + second->ticks, first->timescale};
+}
+
+std::vector<MediaTimestamp> MapBeatPositions(const ClipTiming& clip, std::span<const MediaTimestamp> beats) {
+  const auto& source = clip.source;
+  const auto before = [](MediaTimestamp a, MediaTimestamp b) { return a.Compare(b) == -1; };
+  std::vector<MediaTimestamp> mapped;
+  auto first = std::ranges::lower_bound(beats, source.range.start, before);
+  for (; first != beats.end() && before(*first, source.range.end); ++first) {
+    const auto origin = source.reverse ? *first : source.range.start;
+    const auto point = source.reverse ? source.range.end : *first;
+    const auto at = AddWorkbenchTime(clip.timeline.start, AddWorkbenchTime(point, {-origin.ticks, origin.timescale}));
+    if (before(at, clip.timeline.end)) mapped.push_back(at);
+  }
+  if (source.reverse) std::ranges::reverse(mapped);
+  return mapped;
 }
 
 File WorkbenchDirectory(const File& base, std::string_view name) {
@@ -330,9 +345,10 @@ void InsertWorkbenchLayer(WorkbenchDocument& document, AssetSource asset, TrackK
 
 std::optional<PixelSize> WorkbenchVideoSize(const ProjectSnapshot& project, const TimelineClip& clip) {
   const auto source = clip.placement.source;
+  if (const auto* composition = project.FindComposition(source.asset)) return composition->scene.canvas_size;
   const auto asset = project.FindAsset(source.asset);
   if (!asset) return {};
-  const auto track = std::ranges::find(asset->tracks, source.track, &AssetTrack::id);
+  const auto track = std::ranges::find(asset->tracks, *source.track, &AssetTrack::id);
   return track == asset->tracks.end() ? std::nullopt : track->display_size;
 }
 
@@ -342,7 +358,9 @@ Rect FitWorkbenchInset(Rect bounds, PixelSize canvas, std::optional<PixelSize> s
 
 WorkbenchDocument MakeWorkbenchTemplate(const ResourceInputs& resources, const ResourceRef& reference,
                                         std::string title, std::vector<AssetSource> assets) {
-  auto project = std::make_shared<Project>(CreateTemplateProject(resources, reference, std::move(assets)));
+  TemplateInputs inputs;
+  for (auto& asset : assets) inputs.AddMedia(std::move(asset));
+  auto project = std::make_shared<Project>(CreateTemplateProject(resources, OpenSceneTemplate(resources, reference), inputs));
   return {project, project->Snapshot(), {}, std::move(title)};
 }
 

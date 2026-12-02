@@ -21,6 +21,8 @@
 #include <huxerui/avkit/project.h>
 #include <huxerui/avkit/render.h>
 
+namespace huxerui { class Bitmap; }
+
 namespace huxerui::avkit {
 
 namespace detail { struct TimelineSamplerAccess; }
@@ -269,8 +271,11 @@ public:
   void Close();
 
 private:
+  friend class AssetSampler;
   friend void ExportProject(std::shared_ptr<const ProjectSnapshot>, const File&, const FileExportSettings&,
                             const TimelineExportOptions&);
+
+  Bitmap DrawThumbnail(std::shared_ptr<const render::RenderPlan> plan, std::stop_token stop);
 
   void Suspend();
 

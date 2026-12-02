@@ -114,6 +114,7 @@ struct Target {
   std::shared_ptr<const TextureBacking> storage;
   bgfx::TextureHandle texture = BGFX_INVALID_HANDLE;
   bgfx::FrameBufferHandle framebuffer = BGFX_INVALID_HANDLE;
+  PixelSize size;
 };
 
 enum class Transfer : std::uint8_t { Identity, Bt709ToSrgb, SrgbToBt709 };
@@ -224,16 +225,13 @@ public:
     for (auto& target : targets_) InitializeOutput(target);
   }
 
-  void ReserveOutputSlots(std::size_t count) {
-    while (targets_.size() < count) {
-      auto& target = targets_.emplace_back();
-      try {
-        InitializeOutput(target);
-      } catch (...) {
-        DestroyTarget(target);
-        targets_.pop_back();
-        throw;
-      }
+  void ReserveOutputSlots(PixelSize size, std::size_t count) {
+    // Auxiliary extents allocate reusable targets on demand as outputs are leased.
+    if (size != image_.size) return;
+    auto primary = static_cast<std::size_t>(std::ranges::count(targets_, image_.size, &Target::size));
+    while (primary < count) {
+      AppendOutput(image_);
+      ++primary;
     }
   }
 
@@ -297,14 +295,36 @@ public:
       if (!CanSample(input))
         return SubmitResult::Failure({RenderErrorCode::InvalidFrame, "Invalid data surface or texture device"});
     }
-    for (const auto& target : targets_) {
-      if (target.storage.use_count() == 1) {
-        const RenderTicket ticket{next_ticket_++};
-        job_.emplace(Job{ticket, request, &target});
-        return SubmitResult::Success(ticket);
+    const auto size = request.plan->target.size;
+    auto found = std::ranges::find_if(targets_, [&](const auto& target) {
+      return target.size == size && target.storage.use_count() == 1;
+    });
+    if (found == targets_.end() && size != image_.size) {
+      found = std::ranges::find_if(targets_, [&](const auto& target) {
+        return target.size != image_.size && target.storage.use_count() == 1;
+      });
+      if (found == targets_.end() && targets_.size() + std::max(offscreen_targets_.size(), request.plan->offscreen_passes.size()) >=
+          bgfx::getCaps()->limits.maxFrameBuffers)
+        return SubmitResult::Failure({RenderErrorCode::OutOfMemory, "Too many leased composite framebuffers"});
+      if (found == targets_.end()) {
+        AppendOutput(request.plan->target);
+        found = std::prev(targets_.end());
+      } else {
+        Target target;
+        try {
+          InitializeOutput(target, request.plan->target);
+        } catch (...) {
+          DestroyTarget(target);
+          throw;
+        }
+        DestroyTarget(*found);
+        *found = std::move(target);
       }
     }
-    return SubmitResult::Success(std::nullopt);
+    if (found == targets_.end()) return SubmitResult::Success(std::nullopt);
+    const RenderTicket ticket{next_ticket_++};
+    job_.emplace(Job{ticket, request, &*found});
+    return SubmitResult::Success(ticket);
   }
 
   void Pump() override {
@@ -333,7 +353,7 @@ public:
       job_.reset();
       return TakeResult::Failure({RenderErrorCode::OutOfMemory, "Could not prepare composite textures"});
     }
-    auto output = TextureAccess::Make(image_, TargetOrigin(), job_->target->storage);
+    auto output = TextureAccess::Make(job_->request.plan->target, TargetOrigin(), job_->target->storage);
     job_.reset();
     return TakeResult::Success(std::move(output));
   }
@@ -399,7 +419,7 @@ public:
 
   detail::EncoderPicture Encode(const Texture& surface, const media::VideoEncoderConfig& config,
                                 media::MediaTimestamp pts, std::optional<media::MediaTimestamp> duration) {
-    if (!FindTarget(surface)) {
+    if (surface.Info() != image_ || !FindTarget(surface)) {
       return detail::EncoderPicture::Failure({RenderErrorCode::InvalidFrame, "Expected a completed output lease"});
     }
     using R = detail::EncoderPicture;
@@ -425,16 +445,16 @@ public:
     using ResultType = Result<BufferReference, RenderError>;
     const auto* target = FindTarget(surface);
     if (!target) return ResultType::Failure({RenderErrorCode::InvalidFrame, "Expected a completed output lease"});
-    const auto size = std::uint64_t(image_.size.width) * image_.size.height * 4;
+    const auto size = std::uint64_t(target->size.width) * target->size.height * 4;
     if (size > std::numeric_limits<std::size_t>::max()) {
       return ResultType::Failure({RenderErrorCode::OutOfMemory, "Readback size exceeds addressable memory"});
     }
     auto pixels = std::make_shared<std::vector<std::byte>>(static_cast<std::size_t>(size));
-    const auto staging = CreateReadback(image_.size);
+    const auto staging = CreateReadback(target->size);
     if (!bgfx::isValid(staging)) {
       return ResultType::Failure({RenderErrorCode::Unsupported, "Could not allocate a readback texture"});
     }
-    ReadTexture(target->texture, staging, image_.size, pixels->data(), 0);
+    ReadTexture(target->texture, staging, target->size, pixels->data(), 0);
     Destroy(staging);
     return ResultType::Success(BufferReference(*pixels, pixels));
   }
@@ -566,7 +586,19 @@ private:
     InitializeOutput(target, image_);
   }
 
+  void AppendOutput(ImageInfo image) {
+    auto& target = targets_.emplace_back();
+    try {
+      InitializeOutput(target, image);
+    } catch (...) {
+      DestroyTarget(target);
+      targets_.pop_back();
+      throw;
+    }
+  }
+
   void InitializeOutput(Target& target, ImageInfo image) {
+    target.size = image.size;
     target.storage = bridge_ ? bridge_->CreateOutput(image) : std::make_shared<TextureBacking>();
     const auto handle = bridge_
         ? bridge_->GetTexture(TextureAccess::Make(image, TargetOrigin(), target.storage)) : 0;
@@ -582,12 +614,12 @@ private:
   }
 
   const Target* FindTarget(const Texture& surface) const {
-    if (!surface || surface.Info() != image_ || surface.Origin() != TargetOrigin()) return nullptr;
+    if (!surface || surface.Info().format != image_.format || surface.Origin() != TargetOrigin()) return nullptr;
     const auto& backing = TextureAccess::Backing(surface);
     const auto* transfer = dynamic_cast<const TransferTextureStorage*>(backing.get());
     const auto& storage = transfer ? transfer->texture : backing;
     for (const auto& target : targets_) {
-      if (target.storage == storage) return &target;
+      if (target.size == surface.Info().size && target.storage == storage) return &target;
     }
     return nullptr;
   }
@@ -612,7 +644,7 @@ private:
   }
 
   bool ValidPlan(const PassRequest& request) const {
-    if (!request.plan || request.plan->target != image_) return false;
+    if (!request.plan || request.plan->target.format != image_.format || !FitsDevice(request.plan->target.size)) return false;
     const auto& limits = bgfx::getCaps()->limits;
     const auto& plan = *request.plan;
     const auto passes = plan.offscreen_passes.size();
@@ -804,7 +836,7 @@ private:
       EncodePass(view, offscreen_targets_[view].framebuffer, pass.draws, job.request, handles, image_.size);
       ++view;
     }
-    EncodePass(view, job.target->framebuffer, plan.final_draws, job.request, handles, image_.size);
+    EncodePass(view, job.target->framebuffer, plan.final_draws, job.request, handles, plan.target.size);
     for (auto handle : imported) Destroy(handle);
     return true;
   }
@@ -1125,10 +1157,10 @@ std::unique_ptr<RenderBackend> detail::OpenBgfxBackend(ImageInfo target, RenderP
   return CreatePlatformBgfxBackend(target, init, stop);
 }
 
-void detail::ReserveBgfxOutputSlots(RenderBackend& backend, std::size_t count) {
+void detail::ReserveBgfxOutputSlots(RenderBackend& backend, PixelSize size, std::size_t count) {
   auto* bgfx = dynamic_cast<BgfxBackend*>(&backend);
   if (!bgfx) throw std::invalid_argument("Expected a bgfx backend");
-  bgfx->ReserveOutputSlots(count);
+  bgfx->ReserveOutputSlots(size, count);
 }
 
 Result<BufferReference, RenderError> ReadBgfxPixels(RenderBackend& backend, const Texture& surface) {

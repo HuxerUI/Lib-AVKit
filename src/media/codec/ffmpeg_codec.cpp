@@ -118,6 +118,17 @@ bool SupportedPcm(const AudioFormat& format) {
          (format.channel_layout == AudioChannelLayout::Mono || format.channel_layout == AudioChannelLayout::Stereo);
 }
 
+AVChannelLayout PcmLayout(AudioChannelLayout layout) {
+  switch (layout) {
+    case AudioChannelLayout::Mono: return AV_CHANNEL_LAYOUT_MONO;
+    case AudioChannelLayout::Stereo: return AV_CHANNEL_LAYOUT_STEREO;
+    case AudioChannelLayout::Surround51Back: return AV_CHANNEL_LAYOUT_5POINT1_BACK;
+    case AudioChannelLayout::Surround51Side: return AV_CHANNEL_LAYOUT_5POINT1;
+    case AudioChannelLayout::Surround71: return AV_CHANNEL_LAYOUT_7POINT1;
+  }
+  return {};
+}
+
 bool MatchesAacLc(std::span<const std::byte> data, const AudioFormat& pcm) {
   if (data.size() != 2 || !SupportedPcm(pcm)) return false;
   const auto expected_rate_index = pcm.sample_rate == 48000 ? 3u : 4u;
@@ -134,6 +145,10 @@ AVCodecID AudioCodec(CodecId codec) {
     case Opus: return AV_CODEC_ID_OPUS;
     case Vorbis: return AV_CODEC_ID_VORBIS;
     case Mp3: return AV_CODEC_ID_MP3;
+    case Flac: return AV_CODEC_ID_FLAC;
+    case Ac3: return AV_CODEC_ID_AC3;
+    case Eac3: return AV_CODEC_ID_EAC3;
+    case Dts: return AV_CODEC_ID_DTS;
     case PcmU8: return AV_CODEC_ID_PCM_U8;
     case PcmS16Le: return AV_CODEC_ID_PCM_S16LE;
     case PcmS24Le: return AV_CODEC_ID_PCM_S24LE;
@@ -169,7 +184,7 @@ void SetAudioExtra(AVCodecContext& context, CodecId codec, const Bytes& bytes) {
     atom.insert(atom.end(), bytes.begin(), bytes.end());
     SetExtra(context, atom);
   } else if (!bytes.empty() && (codec == CodecId::Aac || codec == CodecId::Alac ||
-                               codec == CodecId::Opus || codec == CodecId::Vorbis)) {
+                               codec == CodecId::Opus || codec == CodecId::Vorbis || codec == CodecId::Flac)) {
     SetExtra(context, bytes);
   }
 }
@@ -257,13 +272,25 @@ VideoFrame ReadPicture(const AVFrame& decoded, const VideoDecoderConfig& config)
   return {format, timing.pts, timing.duration, std::move(planes)};
 }
 
+AudioFormat DecodedAudioFormat(const AVFrame& decoded) {
+  auto layout = decoded.ch_layout.order == AV_CHANNEL_ORDER_NATIVE &&
+                decoded.ch_layout.u.mask <= std::numeric_limits<std::uint32_t>::max()
+      ? AudioFormat::LayoutFromSpeakerMask(static_cast<std::uint32_t>(decoded.ch_layout.u.mask)) : std::nullopt;
+  if (!layout && decoded.ch_layout.nb_channels == 1) layout = AudioChannelLayout::Mono;
+  if (!layout && decoded.ch_layout.nb_channels == 2) layout = AudioChannelLayout::Stereo;
+  if (!layout || decoded.sample_rate < 8000 || decoded.sample_rate > 192000)
+    Fail(CodecErrorCode::Unsupported, "Decoded audio rate or speaker layout is unsupported");
+  return {static_cast<std::uint32_t>(decoded.sample_rate), AudioSampleFormat::S16, AudioPacking::Interleaved, *layout};
+}
+
 AudioFrame ReadPcm(const AVFrame& decoded, const AudioDecoderConfig& config) {
-  const auto& format = config.output;
+  const auto format = config.output.sample_rate ? config.output : DecodedAudioFormat(decoded);
   if (decoded.sample_rate != static_cast<int>(format.sample_rate) ||
       decoded.ch_layout.nb_channels != static_cast<int>(format.ChannelCount()) || decoded.nb_samples <= 0) {
     Fail(CodecErrorCode::InvalidData, "Decoded PCM differs from the negotiated format");
   }
-  auto resampler = MakeResampler(decoded.ch_layout, AV_SAMPLE_FMT_S16, decoded.ch_layout,
+  const auto layout = PcmLayout(format.channel_layout);
+  auto resampler = MakeResampler(layout, AV_SAMPLE_FMT_S16, decoded.ch_layout,
                                  static_cast<AVSampleFormat>(decoded.format), decoded.sample_rate);
   const auto samples = static_cast<std::uint32_t>(decoded.nb_samples);
   auto bytes = std::make_shared<Bytes>(std::size_t(samples) * format.ChannelCount() * sizeof(std::int16_t));
@@ -346,6 +373,22 @@ private:
   std::optional<MediaFrame> pending_;
   bool finishing_{}, draining_{}, ended_{};
 };
+
+std::unique_ptr<AudioDecoderSession> OpenAudioDecoder(const AudioDecoderConfig& config) {
+  using Session = Decoder<AudioDecoderSession, AudioDecoderConfig, AudioFrame, AudioFormat>;
+  const auto* codec = avcodec_find_decoder(AudioCodec(config.codec));
+  auto context = Allocate(codec);
+  context->pkt_timebase = {1, Session::kClock};
+  if (config.output.sample_rate) {
+    context->sample_rate = static_cast<int>(config.output.sample_rate);
+    context->ch_layout = PcmLayout(config.output.channel_layout);
+  }
+  context->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+  if (config.codec == CodecId::Opus) context->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
+  SetAudioExtra(*context, config.codec, config.initialization_data);
+  Check(avcodec_open2(context.get(), codec, nullptr), "Open FFmpeg audio decoder", CodecErrorCode::Unsupported);
+  return std::make_unique<Session>(std::move(context), config);
+}
 
 Bytes AvcConfiguration(const AVCodecContext& context, H264Profile profile) {
   auto data = std::span<const std::uint8_t>(context.extradata, context.extradata_size);
@@ -596,20 +639,11 @@ public:
 
   CodecResult<std::unique_ptr<AudioDecoderSession>> Open(const AudioDecoderConfig& config) const override {
     return Guard<std::unique_ptr<AudioDecoderSession>>([&]() -> std::unique_ptr<AudioDecoderSession> {
-      if (!SupportedPcm(config.output) || (config.codec == CodecId::Aac &&
-          !MatchesAacLc(config.initialization_data, config.output)))
-        Fail(CodecErrorCode::Unsupported, "FFmpeg file audio decode requires interleaved S16 mono or stereo");
-      using Session = Decoder<AudioDecoderSession, AudioDecoderConfig, AudioFrame, AudioFormat>;
-      const auto* codec = avcodec_find_decoder(AudioCodec(config.codec));
-      auto context = Allocate(codec);
-      context->pkt_timebase = {1, Session::kClock};
-      context->sample_rate = static_cast<int>(config.output.sample_rate);
-      av_channel_layout_default(&context->ch_layout, static_cast<int>(config.output.ChannelCount()));
-      context->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
-      if (config.codec == CodecId::Opus) context->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
-      SetAudioExtra(*context, config.codec, config.initialization_data);
-      Check(avcodec_open2(context.get(), codec, nullptr), "Open FFmpeg audio decoder", CodecErrorCode::Unsupported);
-      return std::make_unique<Session>(std::move(context), config);
+      const auto layout = PcmLayout(config.output.channel_layout);
+      if (config.output.sample_rate < 8000 || config.output.sample_rate > 192000 || !layout.nb_channels ||
+          config.output.sample_format != AudioSampleFormat::S16 || config.output.packing != AudioPacking::Interleaved)
+        Fail(CodecErrorCode::Unsupported, "FFmpeg audio decode requires a supported rate and layout in interleaved S16");
+      return OpenAudioDecoder(config);
     });
   }
 
@@ -708,6 +742,12 @@ public:
 const CodecProvider& FFmpegCodecs() {
   static const FFmpegProvider provider;
   return provider;
+}
+
+CodecResult<std::unique_ptr<AudioDecoderSession>> OpenFFmpegAudioProbe(CodecId codec) {
+  return Guard<std::unique_ptr<AudioDecoderSession>>([codec] {
+    return OpenAudioDecoder(AudioDecoderConfig{.codec = codec});
+  });
 }
 
 } // namespace huxerui::avkit::detail

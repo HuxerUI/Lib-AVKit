@@ -90,9 +90,17 @@ std::vector<PagEditableSlot> ReadSlots(std::istream& input) {
   return slots;
 }
 
+void PutComposition(std::ostream& output, const CompositionData& data);
+
+CompositionData ReadComposition(std::istream& input);
+
 void PutResources(std::ostream& output, const ResourceCatalog& resources, const File& destination) {
   for (const auto& [key, data] : resources.Entries()) {
-    if (const auto* script = dynamic_cast<const ScriptData*>(data.get())) {
+    if (const auto* composition = dynamic_cast<const CompositionData*>(data.get())) {
+      output << "composition ";
+      Put(output, key);
+      PutComposition(output, *composition);
+    } else if (const auto* script = dynamic_cast<const ScriptData*>(data.get())) {
       output << "script_source ";
       Put(output, key);
       output << ' ' << std::quoted(script->source) << '\n';
@@ -140,7 +148,9 @@ void PutResources(std::ostream& output, const ResourceCatalog& resources, const 
 void ReadResources(std::istream& input, ResourceCatalog& resources) {
   for (auto tag = Read<std::string>(input); tag != "end"; tag = Read<std::string>(input)) {
     auto key = ReadResource(input);
-    if (tag == "script_source") {
+    if (tag == "composition") {
+      resources.Register(std::move(key), ReadComposition(input));
+    } else if (tag == "script_source") {
       resources.Register(std::move(key), ScriptData(Text(input)));
     } else if (tag == "resource_file") {
       resources.Register(std::move(key), File(Text(input)));
@@ -299,6 +309,92 @@ PagReplacements ReadReplacements(std::istream& input) {
   return replacements;
 }
 
+void PutComposition(std::ostream& output, const CompositionData& data) {
+  const auto& scene = data.scene;
+  const auto root = scene.EntityKeys().front();
+  const auto& pag = *scene.Find<PagOverlay>(root);
+  output << ' ' << std::quoted(std::string(root)) << ' ';
+  Put(output, pag.resource);
+  output << ' ' << scene.canvas_size.width << ' ' << scene.canvas_size.height << ' ';
+  Put(output, data.duration);
+  PutReplacements(output, pag.replacements);
+  const auto children = scene.EntityKeys(root);
+  output << ' ' << children.size() << '\n';
+  for (const auto key : children) {
+    const auto* slot = scene.Find<PagInputSlot>(key);
+    const auto* media = scene.Find<MediaSource>(key);
+    output << "input " << std::quoted(std::string(key)) << ' ' << std::quoted(slot ? slot->name : std::string{}) << ' ';
+    Put(output, *scene.Find<TimeRange>(key));
+    output << ' ' << bool(media) << ' ';
+    Put(output, media ? media->resource : scene.Find<StillImageSource>(key)->resource);
+    if (media) {
+      const auto& timing = *scene.Find<SourceTiming>(key);
+      output << ' ';
+      Put(output, timing.trim);
+      output << ' ' << timing.reverse;
+      if (slot) output << ' ' << *media->video_track;
+      output << ' ' << media->audio_track.has_value();
+      if (const auto& audio = media->audio_track) {
+        output << ' ' << audio->track << ' ';
+        Put(output, audio->source_offset);
+      }
+    }
+    const auto* mix = scene.Find<AudioMix>(key);
+    output << ' ' << bool(mix);
+    if (mix) {
+      output << ' ' << mix->gain << ' ' << mix->muted << ' ';
+      Put(output, mix->fade_in);
+      output << ' ';
+      Put(output, mix->fade_out);
+    }
+    const auto* voice = scene.Find<VoiceEffect>(key);
+    output << ' ' << (voice ? static_cast<int>(*voice) : 0) << '\n';
+  }
+}
+
+CompositionData ReadComposition(std::istream& input) {
+  CompositionData data;
+  auto& scene = data.scene;
+  const auto root = Text(input);
+  scene.AddEntity(root);
+  PagOverlay pag{ReadResource(input)};
+  scene.canvas_size = {Read<std::uint32_t>(input), Read<std::uint32_t>(input)};
+  data.duration = ReadTime(input);
+  pag.replacements = ReadReplacements(input);
+  pag.playback = AnimationPlayback::HoldLast;
+  scene.Assign(root, std::move(pag));
+  for (auto count = Read<std::size_t>(input); count; --count) {
+    Tag(input, "input");
+    const auto key = Text(input);
+    const auto slot = Text(input);
+    scene.AddEntity(key, root);
+    if (!slot.empty()) scene.Assign(key, PagInputSlot{slot});
+    scene.Assign(key, ReadRange(input));
+    const auto timed = Read<bool>(input);
+    auto resource = ReadResource(input);
+    if (timed) {
+      MediaSource media{std::move(resource)};
+      scene.Assign(key, SourceTiming{ReadRange(input), Read<bool>(input)});
+      if (!slot.empty()) media.video_track = Read<std::uint32_t>(input);
+      if (Read<bool>(input)) media.audio_track = AudioTrack{Read<std::uint32_t>(input), ReadTime(input)};
+      scene.Assign(key, std::move(media));
+    } else {
+      scene.Assign(key, StillImageSource{std::move(resource)});
+    }
+    if (Read<bool>(input)) scene.Assign(key, AudioMix{Read<float>(input), Read<bool>(input), ReadTime(input), ReadTime(input)});
+    const auto voice = Read<int>(input);
+    if (voice == static_cast<int>(VoiceEffect::Robot)) scene.Assign(key, VoiceEffect::Robot);
+    else if (voice != 0) throw std::runtime_error("Invalid PAG input voice effect");
+  }
+  return data;
+}
+
+std::optional<std::uint32_t> ReadClipTrack(std::istream& input) {
+  if ((input >> std::ws).peek() != '-') return Read<std::uint32_t>(input);
+  if (Read<std::string>(input) != "-") throw std::runtime_error("Invalid composition track marker");
+  return {};
+}
+
 void PutOverlayContent(std::ostream& output, const ImageOverlayInstance& overlay) {
   output << "s ";
   Put(output, overlay.image.resource);
@@ -405,7 +501,10 @@ void Project::Save(const File& destination) const {
       const auto& placement = clip.placement;
       output << "clip " << clip.id.value << ' ';
       Put(output, placement.source.asset);
-      output << ' ' << placement.source.track << ' ';
+      output << ' ';
+      if (placement.source.track) output << *placement.source.track;
+      else output << '-';
+      output << ' ';
       Put(output, placement.source.range);
       output << ' ';
       Put(output, placement.timeline);
@@ -553,7 +652,7 @@ Project Project::Open(const File& source, const ResourceInputs& inputs) {
     for (auto clips = Read<std::size_t>(input); clips; --clips) {
       Tag(input, "clip");
       TimelineClip clip{{Read<std::uint64_t>(input)},
-          {{ReadResource(input), Read<std::uint32_t>(input), ReadRange(input)}, ReadRange(input)},
+          {{ReadResource(input), ReadClipTrack(input), ReadRange(input)}, ReadRange(input)},
           ReadRect(input), {}};
       const auto sticker_count = Read<std::size_t>(input);
       clip.placement.source.reverse = Read<bool>(input);

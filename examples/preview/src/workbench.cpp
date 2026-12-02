@@ -1,6 +1,6 @@
 #include <algorithm>
 
-#include <huxerui/avkit/edit_template.h>
+#include <huxerui/avkit/template.h>
 #include <array>
 #include <cctype>
 #include <cmath>
@@ -69,6 +69,8 @@ const std::array kPresets{
     Preset{"stage-cut", "舞台快剪", "两段视频依次拼接，每段最多六秒。", "16:9  ·  2 段素材  ·  12 秒", app::images::workbench_stage},
     Preset{"portrait", "竖屏记录", "两段视频排进竖屏画布，每段最多五秒。", "9:16  ·  2 段素材", app::images::workbench_portrait},
     Preset{"picture-in-picture", "双镜头", "两段视频同时播放，保留主镜头音轨。", "画中画  ·  2 段素材", app::images::workbench_dissolve},
+    Preset{"pag-dissolve", "双镜渐变", "两份素材进入同一个 PAG 合成，可在剪辑中分别替换。", "PAG 合成  ·  2 份素材", app::images::workbench_dissolve},
+    Preset{"stage-scene", "舞台现场", "为一段视频加上星光、美颜和变声。", "16:9  ·  1 段素材", app::images::workbench_stage},
 };
 
 ThemeSpec WorkbenchTheme() {
@@ -238,7 +240,11 @@ View Templates(WorkbenchContext context, State<WorkbenchPage> page, State<bool> 
   std::vector<std::string> names;
   std::string template_error;
   try {
-    if (templates) names = OpenEditTemplate(*templates, reference).slots;
+    if (templates) {
+      const auto source = OpenSceneTemplate(*templates, reference);
+      for (const auto& slot : source.media_slots)
+        if (!slot.default_resource) names.push_back(slot.name);
+    }
   } catch (const std::exception& error) {
     template_error = error.what();
   }
@@ -270,12 +276,17 @@ View Templates(WorkbenchContext context, State<WorkbenchPage> page, State<bool> 
           detail = true;
         });
   };
-  View catalog = wide ? View(Column{card(0, 96.0F), card(1, 96.0F), card(2, 96.0F)}
-      .With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch))) :
-      View(Column{
-        card(0, 162.0F),
-        Row{card(1, 119.0F).With(Grow()), card(2, 119.0F).With(Grow())}.With(Spacing(10.0F)),
-      }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+  std::vector<View> cards;
+  if (wide) {
+    for (std::size_t i = 0; i < kPresets.size(); ++i) cards.push_back(card(i, 96.0F));
+  } else {
+    cards.push_back(card(0, 162.0F));
+    for (std::size_t i = 1; i < kPresets.size(); i += 2) {
+      auto next = i + 1 < kPresets.size() ? card(i + 1, 119.0F) : View(Spacer());
+      cards.push_back(Row{card(i, 119.0F).With(Grow()), std::move(next).With(Grow())}.With(Spacing(10.0F)));
+    }
+  }
+  View catalog = Column(std::move(cards)).With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
   if (!wide && !detail.Get())
     return ScrollView(std::move(catalog).With(Padding(16.0F)));
   auto bound = inputs.Get();
@@ -682,7 +693,9 @@ FilePickerFilter WorkbenchMovieFilter() {
 }
 
 FilePickerFilter WorkbenchAudioFilter() {
-  return {"音乐", {"mp3", "m4a", "wav"}, {"audio/mpeg", "audio/mp4", "audio/wav", "audio/x-wav"}};
+  return {"音乐", {"mp3", "m4a", "aac", "adts", "wav", "flac", "ogg", "opus", "aif", "aiff", "caf"},
+          {"audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/aac", "audio/x-aac", "audio/wav", "audio/x-wav", "audio/flac", "audio/x-flac",
+           "audio/ogg", "application/ogg", "audio/opus", "audio/aiff", "audio/x-aiff", "audio/x-caf"}};
 }
 
 FilePickerFilter WorkbenchProjectFilter() { return {"AVKit 工程", {"avkit"}, {}}; }

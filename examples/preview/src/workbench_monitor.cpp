@@ -206,7 +206,7 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
   const auto display_scale = UseService<Resources>()->Configuration().display_scale;
   const auto preview_texture_size = has_media
       ? std::optional(ChoosePreviewTextureSize(project->canvas_size, display_scale)) : std::nullopt;
-  Lifecycle([player, playback, presented, preview_texture_size, project, timeline, tasks] {
+  Lifecycle([player, playback, presented, preview_texture_size, project, timeline, tasks, strip_preview = views.strip_preview] {
     auto pending = std::make_shared<PendingPresentation>();
     auto present = [tasks, presented, pending](PreviewFrame frame) {
       {
@@ -239,9 +239,13 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
       initial.error = error.what();
     }
     player = PreviewSession{preview_texture_size.value_or(PixelSize{}), active, std::move(pending)};
+    strip_preview = active;
     playback = std::move(initial);
     presented = std::nullopt;
-    return [active] { if (active) active->Close(); };
+    return [active, strip_preview] {
+      if (active) active->Close();
+      if (strip_preview.Get() == active) strip_preview = std::shared_ptr<TimelinePreviewSession>{};
+    };
   }, preview_texture_size);
   const auto session = player.Get();
   const auto active = preview_texture_size && *preview_texture_size == session.size ? session.session : nullptr;
@@ -478,7 +482,7 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
   };
   if (views.crop) {
     auto frame = shown && shown->preview.project == picture ? std::optional{shown->preview} : std::nullopt;
-    return WorkbenchCropEditor(*views.crop, views.crop_draft, timeline, std::move(frame), status, wide, play,
+    return WorkbenchCropEditor(*views.crop, views.crop_draft, timeline, std::move(frame), status, wide, active, play,
         [active] { if (active) active->Pause(); }, std::move(views.commit_crop), std::move(views.cancel_crop));
   }
   auto stage = Column{
@@ -534,7 +538,15 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
   return monitor;
 }
 
-std::shared_ptr<const StripResult> UseEditorStrip(std::shared_ptr<const ProjectSnapshot> project, StripViewport visible) {
+std::shared_ptr<const StripResult> UseEditorStrip(std::shared_ptr<const ProjectSnapshot> project, StripViewport visible,
+                                                 std::shared_ptr<TimelinePreviewSession> preview) {
+  if (preview && (!project || !std::ranges::any_of(project->tracks, [&](const auto& track) {
+        return track.kind == media::TrackKind::Video && std::ranges::any_of(track.clips, [&](const auto& clip) {
+          const auto range = clip.placement.timeline;
+          return !clip.placement.source.track && range.start.Compare(visible.range.end) == -1 &&
+                 visible.range.start.Compare(range.end) == -1;
+        });
+      }))) preview.reset();
   const auto tasks = UseTaskScope();
   const auto worker = UseState(std::shared_ptr<StripWorker>{});
   const auto generation = UseState(std::uint64_t{});
@@ -582,11 +594,11 @@ std::shared_ptr<const StripResult> UseEditorStrip(std::shared_ptr<const ProjectS
         });
       };
       request = sampler->Schedule(project, visible, [deliver](auto strip) { deliver(std::move(strip), true); },
-                                                  [deliver](auto strip) { deliver(std::move(strip), false); });
+                                                  [deliver](auto strip) { deliver(std::move(strip), false); }, preview);
     }
     generation = request;
     return [sampler, request] { if (request) sampler->Cancel(request); };
-  }, sampler, project, visible);
+  }, sampler, project, visible, preview);
   return displayed;
 }
 

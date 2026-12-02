@@ -4,6 +4,7 @@
 #include "ecs/project_scene.h"
 #include "ecs/system/scene_systems.h"
 #include "media/timeline_internal.h"
+#include "project/scene_template_internal.h"
 #include "render/bgfx/backend.h"
 #include "render/render_iteration.h"
 #include "support/audio_effects.h"
@@ -53,6 +54,7 @@ struct CaptureEffects::Impl {
   std::mutex mutex;
   std::shared_ptr<const Overlays> overlays = std::make_shared<const Overlays>();
   FaceBeauty beauty;
+  std::string subject_name;
   std::atomic<std::optional<VoiceEffect>> voice{};
 };
 
@@ -107,7 +109,7 @@ private:
             scene.emplace(resources_);
             scene->Root().assign<detail::SceneRenderDevice>(detail::CompositorAccess::Device(*renderer));
             detail::InstallCaptureSystems(*scene);
-            camera_layer = scene->CreateEntity();
+            camera_layer = scene->CreateEntity({.name = impl_->subject_name});
             camera_layer.assign<LayerCompositing>(0, render::Blend::Replace);
           }
           auto [overlays, beauty] = impl_->VisualSettings();
@@ -211,6 +213,16 @@ CaptureEffects::CaptureEffects(PixelSize size, const ResourceInputs& resources)
         return std::make_unique<Impl::VoiceProcessor>(format, impl);
       })) {
   if (!size.width || !size.height) throw std::invalid_argument("Capture effects need a positive canvas size");
+}
+
+CaptureEffects::CaptureEffects(PixelSize size, const ResourceInputs& resources, const SceneTemplate& source,
+                               const TemplateInputs& inputs)
+    : CaptureEffects(size, resources) {
+  auto resolved = detail::ResolveCaptureTemplate(resources, source, inputs);
+  impl_->subject_name = std::move(resolved.subject_name);
+  SetOverlays(std::move(resolved.overlays));
+  SetFaceBeauty(resolved.beauty);
+  SetVoiceEffect(resolved.voice);
 }
 
 void CaptureEffects::SetOverlays(Overlays overlays) const {

@@ -10,6 +10,9 @@
 
 namespace huxerui::avkit {
 
+struct SceneTemplate;
+class TemplateInputs;
+
 /// @brief Supplies live effects for Lib-Camera and Lib-AudioCapture on macOS and Android.
 /// Factories are stable across setting changes and can outlive this handle. Each producer or reader
 /// owns its processing state. Camera retains ownership of recording, synchronization, and file output.
@@ -20,6 +23,14 @@ public:
   /// @param resources Registered resources for camera effects, retained by the processing factories.
   /// @throws std::invalid_argument If either canvas dimension is zero.
   CaptureEffects(PixelSize size, const ResourceInputs& resources = {});
+
+  /// @brief Initializes a capture session from a scene template.
+  /// @param size Physical output size of the composed camera picture.
+  /// @param resources Catalog containing the template's packaged effects.
+  /// @param source Template with a subject slot supplied by the camera and microphone.
+  /// @param inputs Optional replacements for the template's named text slots.
+  CaptureEffects(PixelSize size, const ResourceInputs& resources, const SceneTemplate& source,
+                 const TemplateInputs& inputs);
 
   /// @brief Replaces the live overlays for the next camera frame without restarting capture.
   /// @param overlays Canvas overlays in back-to-front order with unique, nonzero instance IDs.

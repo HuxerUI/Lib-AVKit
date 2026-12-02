@@ -17,6 +17,7 @@ using TimelineSeek = std::function<std::optional<media::MediaTimestamp>()>;
 using DrawTimelinePicture = std::function<render::Texture(media::MediaTimestamp)>;
 using PublishTimelinePicture = std::function<void(const render::Texture&, media::MediaTimestamp)>;
 using TimelineIterationScope = bool (*)(const std::function<bool()>&);
+using TimelineIdleWork = std::function<bool(std::chrono::milliseconds)>;
 
 struct TimelineSamplerAccess {
   /// Opens a sampler using the retained device on its owning render sequence.
@@ -31,7 +32,7 @@ struct TimelineSamplerAccess {
   /// Drives preview pictures from consumed PCM and handles seek requests in the same playback loop.
   static TimelinePlaybackStats PlayClocked(TimelineSampler& sampler, TimeRange range, media::MediaTimestamp at,
       const TimelineSeek& seek, std::stop_token stop, const DrawTimelinePicture& draw,
-      const PublishTimelinePicture& publish, TimelineIterationScope iteration_scope);
+      const PublishTimelinePicture& publish, TimelineIterationScope iteration_scope, const TimelineIdleWork& idle = {});
 };
 
 using ComposeTimelineFrame = std::function<media::VideoFrame(
@@ -56,6 +57,9 @@ struct CompositorAccess {
   static const render::Compositor::Impl& GetImpl(const render::Compositor& compositor);
 
   static render::RenderBackend& Device(render::Compositor& compositor);
+
+  /// Creates a separate cache and target on the existing device and render sequence.
+  static std::unique_ptr<render::Compositor> ShareDevice(render::Compositor& compositor, render::ImageInfo target);
 
   static render::Texture Draw(render::Compositor& compositor, const render::RenderPlan& plan,
                               std::vector<TargetLayoutEntry>& layouts);

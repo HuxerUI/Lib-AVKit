@@ -57,7 +57,8 @@ public:
   ~StripWorker();
 
   std::uint64_t Schedule(std::shared_ptr<const huxerui::avkit::ProjectSnapshot> project, StripViewport viewport,
-                         Publish publish, Publish progress = {});
+                         Publish publish, Publish progress = {},
+                         std::shared_ptr<huxerui::avkit::TimelinePreviewSession> preview = {});
 
   void Cancel(std::uint64_t generation);
 

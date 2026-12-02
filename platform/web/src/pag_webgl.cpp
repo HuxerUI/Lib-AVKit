@@ -77,7 +77,7 @@ std::unique_ptr<PagGpuTarget> CreatePagGpuTarget(render::RenderBackend& backend,
   return std::make_unique<PagWebGlTarget>(backend, size);
 }
 
-std::shared_ptr<pag::PAGImage> ImportPagTransitionImage(render::RenderBackend& backend, const render::Texture& image) {
+std::shared_ptr<pag::PAGImage> ImportPagImage(render::RenderBackend& backend, const render::Texture& image) {
   return pag::PAGImage::FromTexture(PagTexture(backend, image), PagOrigin(image));
 }
 

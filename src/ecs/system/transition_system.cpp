@@ -40,7 +40,8 @@ void TransitionSystem::update(entityx::EntityManager& entities, entityx::EventMa
   ClearComponents<render::MaskTransitionSample, render::PagTransitionSample>(entities);
   const auto has_picture = [](entityx::Entity clip) {
     return clip.has_component<VideoFrameRef>() ||
-           (clip.has_component<ClipLocalTime>() && clip.has_component<StillImageSource>());
+           (clip.has_component<ClipLocalTime>() &&
+            (clip.has_component<StillImageSource>() || clip.has_component<CompositionExtent>()));
   };
   for (auto entity : entities.entities_with_components<TransitionLocalTime, TransitionLink, InstanceId>()) {
     const auto& active = *entity.component<TransitionLocalTime>();

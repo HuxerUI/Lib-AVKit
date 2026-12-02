@@ -32,6 +32,7 @@ class RenderScene;
 class ResourceInputs;
 struct MaskImage;
 struct PagLayerSample;
+struct PagReplacements;
 
 namespace detail {
 class ResourceCatalog;
@@ -192,7 +193,7 @@ struct NodePlacement {
 /// @brief Operation performed by a render node.
 enum class RenderNodeKind {
   Image, Texture, Pag, Composite, BackgroundReplacement, DepthOcclusion, MaskTransition, PagTransition, FaceBeauty,
-  ScriptTransition,
+  ScriptTransition, PagComposition,
 };
 
 /// @brief Base of the operations supported by a render plan.
@@ -404,6 +405,39 @@ struct PagTransitionNode final : RenderNode {
   std::array<CompositeNode, 2> sides;
   PagTransitionSample sample;
   NodePlacement placement;
+};
+
+/// @brief Renders a PAG asset at its authored time with independently composed image slots.
+struct PagCompositionNode final : RenderNode {
+  struct Slot {
+    /// Named editable image registered in the asset's PAG metadata.
+    std::string name;
+    /// Picture for this frame in the slot's normalized coordinates.
+    CompositeNode picture;
+    /// Physical input extent. Empty uses the plan's target extent.
+    std::optional<PixelSize> extent;
+  };
+
+  /// @param asset Registered PAG composition.
+  /// @param id Unique instance in this plan, also used to retain the player's state across frames.
+  /// @param time Position on the original PAG clock, in [0, authored duration).
+  /// @param inputs Slots replaced on this frame. Other slots keep their authored content.
+  /// @param layout Placement of the whole PAG output in the parent target.
+  PagCompositionNode(ResourceRef asset, InstanceId id, media::MediaTimestamp time, std::vector<Slot> inputs,
+                     NodePlacement layout = {})
+      : resource(std::move(asset)), instance(id), local_time(time), slots(std::move(inputs)), placement(layout) {}
+
+  RenderNodeKind Kind() const noexcept override { return RenderNodeKind::PagComposition; }
+
+  ResourceRef resource;
+  InstanceId instance;
+  media::MediaTimestamp local_time;
+  std::vector<Slot> slots;
+  NodePlacement placement;
+  /// Named text and static image replacements for the same PAG instance.
+  std::shared_ptr<const PagReplacements> replacements;
+  /// Maps the placed clip into the PAG picture when source cropping is active.
+  std::optional<SourceSampling> sampling;
 };
 
 /// @brief Mixes two isolated compositions with evaluated script controls.

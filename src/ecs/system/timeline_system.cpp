@@ -23,7 +23,8 @@ void EffectiveClipRangeSystem::update(entityx::EntityManager& entities, entityx:
   const auto has_picture_source = [](entityx::Entity clip) {
     if (!IsEnabled(clip)) return false;
     const auto media = clip.component<const MediaSource>();
-    return clip.has_component<StillImageSource>() || (media && media->video_track && clip.has_component<SourceTiming>());
+    return clip.has_component<CompositionExtent>() || clip.has_component<StillImageSource>() ||
+           (media && media->video_track && clip.has_component<SourceTiming>());
   };
   for (auto clip : entities.entities_with_components<EffectiveClipRange>()) {
     if (!clip.has_component<ClipId>() || !clip.has_component<TimeRange>() ||
@@ -42,6 +43,14 @@ void EffectiveClipRangeSystem::update(entityx::EntityManager& entities, entityx:
     const auto enabled = IsEnabled(transition);
     incoming->range.start = enabled ? range.start : range.end;
     incoming->starts_in_transition = enabled;
+  });
+  entities.each<CompositionMember, PagInputSlot, SpatialParent>([](entityx::Entity slot, const CompositionMember& member,
+      const PagInputSlot&, const SpatialParent& parent) {
+    const auto owner = parent.entity.component<const EffectiveClipRange>();
+    if (!owner || !IsEnabled(slot)) return;
+    const TimeRange visible{std::max(member.visibility.start, owner->range.start, Before),
+                            std::min(member.visibility.end, owner->range.end, Before)};
+    if (Before(visible.start, visible.end)) slot.assign<EffectiveClipRange>(visible, owner->starts_in_transition);
   });
 }
 

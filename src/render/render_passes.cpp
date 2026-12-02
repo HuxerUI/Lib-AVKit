@@ -36,10 +36,10 @@ bool Identity(const NodePlacement& placement) {
 struct PassCompiler {
   CompiledRenderPlan result;
 
-  std::uint32_t AddPass(std::vector<Draw> draws) {
+  std::uint32_t AddPass(std::vector<Draw> draws, std::optional<PixelSize> extent = {}) {
     auto& passes = result.passes.offscreen_passes;
     const auto index = NextIndex(passes.size());
-    passes.push_back({std::move(draws)});
+    passes.push_back({std::move(draws), {}, extent});
     return index;
   }
 
@@ -47,6 +47,15 @@ struct PassCompiler {
     if (!Identity(sides[0].placement) || !Identity(sides[1].placement))
       throw std::invalid_argument("A transition side must use canvas coordinates");
     return {AddPass(Compile(sides[0])), AddPass(Compile(sides[1]))};
+  }
+
+  void AppendPag(std::vector<Draw>& draws, PagPass pass, NodePlacement layout,
+                 std::optional<SourceSampling> sampling = {}) {
+    auto& passes = result.passes.offscreen_passes;
+    const auto index = NextIndex(passes.size());
+    passes.push_back({{}, std::move(pass)});
+    draws.push_back({PassImageSlot::PassOutput(index), layout.blend, layout.local_to_target,
+                     {}, sampling, {}, layout.opacity});
   }
 
   std::uint32_t AddData(const PixelInput& source) {
@@ -159,12 +168,22 @@ struct PassCompiler {
       case RenderNodeKind::PagTransition: {
         const auto& transition = dynamic_cast<const PagTransitionNode&>(node);
         const auto [outgoing, incoming] = AddSides(transition.sides);
-        auto& passes = result.passes.offscreen_passes;
-        const auto index = NextIndex(passes.size());
-        passes.push_back({{}, PagPass{transition.sample, outgoing, incoming}});
-        const auto& layout = transition.placement;
-        draws.push_back({PassImageSlot::PassOutput(index), layout.blend, layout.local_to_target,
-                         {}, {}, {}, layout.opacity});
+        const auto& sample = transition.sample;
+        AppendPag(draws, {sample.resource, sample.instance, sample.offset, sample.duration,
+                         {{{}, PassImageSlot::PassOutput(outgoing)}, {{}, PassImageSlot::PassOutput(incoming)}}},
+                  transition.placement);
+        return;
+      }
+      case RenderNodeKind::PagComposition: {
+        const auto& composition = dynamic_cast<const PagCompositionNode&>(node);
+        PagPass pass{composition.resource, composition.instance, composition.local_time, {}, {}, composition.replacements};
+        pass.inputs.reserve(composition.slots.size());
+        for (const auto& slot : composition.slots) {
+          if (slot.name.empty() || !Identity(slot.picture.placement))
+            throw std::invalid_argument("A PAG input needs a name and slot coordinates");
+          pass.inputs.push_back({slot.name, PassImageSlot::PassOutput(AddPass(Compile(slot.picture), slot.extent))});
+        }
+        AppendPag(draws, std::move(pass), composition.placement, composition.sampling);
         return;
       }
       case RenderNodeKind::ScriptTransition: {

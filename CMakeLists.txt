@@ -39,7 +39,7 @@ else ()
     huxerui_use_library(huxerui_avkit PUBLIC
             TARGET HuxerUI::Media
             URL "https://github.com/HuxerUI/Lib-Media.git"
-            COMMIT "0cf9f33125bed200563e07626cbe7ae0eb978f38"
+            COMMIT "d9107c68da0b5f022065df20eec43ea5a621d784"
     )
 endif ()
 
@@ -71,10 +71,10 @@ target_sources(huxerui_avkit PRIVATE
         src/ecs/system/pag_system.cpp
         src/ecs/system/script_system.cpp
         src/ecs/system/spatial_system.cpp
-        src/project/edit_template.cpp
         src/project/project.cpp
         src/project/project_io.cpp
         src/project/resource_catalog.cpp
+        src/project/scene_template.cpp
         src/media/image_decode.cpp
         src/render/image_pixels.cpp
         src/render/thumbnail_source.cpp

@@ -1,7 +1,7 @@
 #include "workbench_overlay.h"
 #include "workbench_project.h"
 
-#include <huxerui/avkit/edit_template.h>
+#include <huxerui/avkit/template.h>
 
 #include <array>
 #include <utility>
@@ -20,18 +20,25 @@ constexpr MediaTimestamp kClipMaskFrameInterval{5, 48};
 std::shared_ptr<const ResourceInputs> LoadWorkbenchResources(const Resources& resources) {
   ResourceInputs catalog;
   const auto add_template = [&](std::string key, PixelSize canvas, std::int64_t seconds, bool inset) {
-    ResourceRef reference{std::move(key)};
-    const TemplateClip primary{.slot = "主镜头", .source = {{}, {seconds, 1}}, .include_original_audio = true};
-    TemplateClip second{.slot = "第二镜头", .source = {{}, {seconds, 1}}, .include_original_audio = !inset};
-    EditTemplateRecipe recipe{reference, canvas, {primary.slot, second.slot}};
-    recipe.placement = inset ? TemplatePlacement::Parallel : TemplatePlacement::Sequence;
+    SceneTemplate source;
+    source.scene.canvas_size = canvas;
+    source.placement = inset ? TemplatePlacement::Parallel : TemplatePlacement::Sequence;
+    source.scene.AddEntity("main-track");
+    source.scene.Assign("main-track", TrackKind::Video);
+    source.scene.AddEntity("first", "main-track");
     if (inset) {
-      second.destination = {0.66F, 0.63F, 0.30F, 0.30F};
-      recipe.tracks = {{TrackKind::Video, {primary}}, {TrackKind::Video, {second}}};
-    } else {
-      recipe.tracks = {{TrackKind::Video, {primary, second}}};
+      source.scene.AddEntity("inset-track");
+      source.scene.Assign("inset-track", TrackKind::Video);
     }
-    catalog.RegisterResource(std::move(reference), std::move(recipe));
+    source.scene.AddEntity("second", inset ? "inset-track" : "main-track");
+    const SourceTiming timing{{{}, {seconds, 1}}};
+    source.scene.Assign("first", timing);
+    source.scene.Assign("second", timing);
+    source.scene.Assign("first", AudioMix{});
+    if (inset) source.scene.Assign("second", avkit::Transform2D{{0.66F, 0.63F}, {0.30F, 0.30F}});
+    else source.scene.Assign("second", AudioMix{});
+    source.media_slots = {{"主镜头", {"first"}}, {"第二镜头", {"second"}}};
+    catalog.RegisterResource({std::move(key)}, std::move(source));
   };
   add_template("stage-cut", {640, 360}, 6, false);
   add_template("portrait", {360, 640}, 5, false);
@@ -59,6 +66,18 @@ std::shared_ptr<const ResourceInputs> LoadWorkbenchResources(const Resources& re
   catalog.RegisterResource({"pag-crossfade"}, raw(app::raw::transitions_crossfade_pag), PagMetadata{
       .image_slots = {{"outgoing", 1}, {"incoming", 0}},
       .transition_slots = std::array<std::string, 2>{"outgoing", "incoming"}});
+
+  SceneTemplate dissolve;
+  dissolve.scene.canvas_size = {640, 360};
+  dissolve.scene.AddEntity("双镜渐变");
+  dissolve.scene.Assign("双镜渐变", PagOverlay{{"pag-crossfade"}});
+  dissolve.scene.AddEntity("前景素材", "双镜渐变");
+  dissolve.scene.Assign("前景素材", PagInputSlot{"outgoing"});
+  dissolve.scene.AddEntity("后景素材", "双镜渐变");
+  dissolve.scene.Assign("后景素材", PagInputSlot{"incoming"});
+  dissolve.media_slots = {{"前景素材", {"前景素材"}}, {"后景素材", {"后景素材"}}};
+  catalog.RegisterResource({"pag-dissolve"}, std::move(dissolve));
+
   catalog.RegisterResource({"pag-replacement-image"}, raw(app::raw::stickers_replacement_png));
 
   const ResourceRef window{"static-window"};
@@ -79,6 +98,19 @@ std::shared_ptr<const ResourceInputs> LoadWorkbenchResources(const Resources& re
     frames.frames.push_back({reference});
   }
   catalog.RegisterResource({"wipe"}, std::move(frames));
+
+  SceneTemplate stage;
+  stage.scene.canvas_size = {640, 360};
+  stage.media_slots = {{.name = "主体视频", .entity_keys = {"subject"}, .live = true}};
+  stage.scene.AddEntity("subject");
+  stage.scene.Assign("subject", FaceBeauty{.smoothing = 0.25F});
+  stage.scene.Assign("subject", VoiceEffect::Robot);
+  const auto sticker = CaptureSticker(stage.scene.canvas_size);
+  stage.scene.AddEntity("spark");
+  stage.scene.Assign("spark", sticker.params.transform);
+  stage.scene.Assign("spark", sticker.pag);
+  catalog.RegisterResource(kStageSceneTemplate, std::move(stage));
+
   return std::make_shared<const ResourceInputs>(std::move(catalog));
 }
 

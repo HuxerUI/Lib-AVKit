@@ -24,7 +24,7 @@ public:
 
 std::unique_ptr<PagGpuTarget> CreatePagGpuTarget(render::RenderBackend& backend, PixelSize size);
 
-std::shared_ptr<pag::PAGImage> ImportPagTransitionImage(render::RenderBackend& backend, const render::Texture& texture);
+std::shared_ptr<pag::PAGImage> ImportPagImage(render::RenderBackend& backend, const render::Texture& texture);
 
 int PagFrameIndex(media::MediaTimestamp elapsed, AnimationPlayback playback, double rate, int count);
 

@@ -3,6 +3,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +47,12 @@ struct WorkbenchDocument {
 };
 
 huxerui::media::MediaTimestamp AddWorkbenchTime(huxerui::media::MediaTimestamp time, huxerui::media::MediaTimestamp offset);
+
+/// @brief Maps beats inside the clip's source trim to ascending project positions.
+/// @param clip Source selection, trim, direction, and placement.
+/// @param beats Ascending points on the source audio clock.
+std::vector<huxerui::media::MediaTimestamp> MapBeatPositions(const huxerui::avkit::ClipTiming& clip,
+    std::span<const huxerui::media::MediaTimestamp> beats);
 
 inline constexpr std::array<huxerui::Rect, 4> kWorkbenchInsetPositions{{
     {0.61F, 0.06F, 0.33F, 0.33F}, {0.61F, 0.61F, 0.33F, 0.33F},

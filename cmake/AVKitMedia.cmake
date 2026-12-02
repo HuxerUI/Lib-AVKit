@@ -11,6 +11,7 @@ target_sources(huxerui_avkit PRIVATE
         src/ecs/system/transition_system.cpp
         src/ecs/system/video_source_system.cpp
         src/media/asset_sampling.cpp
+        src/media/audio_beats.cpp
         src/media/codec/ffmpeg_codec.cpp
         src/media/codec/lib_media_codec.cpp
         src/media/file_movie.cpp

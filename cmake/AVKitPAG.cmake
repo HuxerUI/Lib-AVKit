@@ -129,7 +129,7 @@ target_sources(huxerui_avkit PRIVATE
     src/render/pag/pag_asset.cpp
     src/render/pag/pag_frame_renderer.cpp
     src/render/pag/pag_overlay_renderer.cpp
-    src/render/pag/pag_transition_renderer.cpp
+    src/render/pag/pag_composition_renderer.cpp
 )
 target_link_libraries(huxerui_avkit PRIVATE HuxerPAG::pag)
 if (EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -149,8 +149,8 @@ elseif (EMSCRIPTEN)
 elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Fontconfig REQUIRED)
     target_sources(huxerui_avkit PRIVATE platform/linux/src/pag_fonts.cpp src/render/pag/pag_gpu_unavailable.cpp
-        src/render/pag/pag_transition_pixels.cpp)
+        src/render/pag/pag_image_pixels.cpp)
     target_link_libraries(huxerui_avkit PRIVATE Fontconfig::Fontconfig)
 else ()
-    target_sources(huxerui_avkit PRIVATE src/render/pag/pag_gpu_unavailable.cpp src/render/pag/pag_transition_pixels.cpp)
+    target_sources(huxerui_avkit PRIVATE src/render/pag/pag_gpu_unavailable.cpp src/render/pag/pag_image_pixels.cpp)
 endif ()

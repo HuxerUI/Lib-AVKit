@@ -191,6 +191,25 @@ struct VideoPrerollSlot {
 
 } // namespace
 
+MediaTimestamp VideoClipSource::PresentationTime(MediaTimestamp at) const {
+  const auto time = SourceTime(project_range, timing, at);
+  if (!clip.has_component<PagInputSlot>()) return time;
+  const auto& trim = timing.trim;
+  const auto timescale = movie->video.timescale.value_or(1'000'000);
+  // A forward cursor includes the frame start. A reverse cursor includes its end boundary.
+  if (timing.reverse && !Before(trim.start, time)) {
+    auto start = FloorOnGrid(trim.start, timescale);
+    ++start.ticks;
+    return std::min(start, trim.end, Before);
+  }
+  if (!timing.reverse && !Before(time, trim.end)) {
+    auto end = FloorOnGrid(trim.end, timescale);
+    if (end == trim.end) --end.ticks;
+    return std::max(end, trim.start, Before);
+  }
+  return std::clamp(time, trim.start, trim.end, Before);
+}
+
 struct TimelineVideoSource::Impl {
   Impl(CodecPolicy selection, const OnCodecFallback& fallback, render::RenderBackend* backend)
       : policy(backend ? selection : CodecPolicy::SoftwareOnly), report(fallback), device(backend) {}
@@ -292,7 +311,7 @@ struct TimelineVideoSource::Impl {
   MediaTimestamp PictureStart(const VideoPlayback& clip) const { return clip.source.visibility.range.start; }
 
   MediaTimestamp EntrySource(const VideoPlayback& clip) const {
-    return SourceTime(clip.source.project_range, clip.source.timing, PictureStart(clip));
+    return clip.source.PresentationTime(PictureStart(clip));
   }
 
   VideoFrame* CachedEntry(VideoPlayback& clip) const {
@@ -530,14 +549,14 @@ struct TimelineVideoSource::Impl {
       if (!NeedsPicture(clip, start) || FindPreroll(&clip) != prerolls.end() || !clip.cursor.reverse_window) continue;
       const auto edge = clip.cursor.reverse_window->start;
       if (!Before(clip.source.timing.trim.start, edge)) continue;
-      const auto source = SourceTime(clip.source.project_range, clip.source.timing, start);
+      const auto source = clip.source.PresentationTime(start);
       auto deadline = Add(start, Difference(source, edge));
       auto next = edge;
       std::optional<MediaTimestamp> preview_origin;
 #if defined(__ANDROID__)
       // Cache only the decoded frames that intersect a preview tick. Seek and export keep exact sampling.
       deadline = PreviewGridAtOrAfter(deadline);
-      next = SourceTime(clip.source.project_range, clip.source.timing, deadline);
+      next = clip.source.PresentationTime(deadline);
       if (!Before(clip.source.timing.trim.start, next) || !NeedsPicture(clip, deadline)) continue;
       preview_origin = Add(start, source);
 #endif
@@ -632,7 +651,7 @@ struct TimelineVideoSource::Impl {
       if (FindPreroll(&clip) != prerolls.end()) {
         if (!CachedEntry(clip)) clip.cursor = {};
       } else if (seek && NeedsPicture(clip, *seek)) {
-        const auto source = SourceTime(clip.source.project_range, clip.source.timing, *seek);
+        const auto source = clip.source.PresentationTime(*seek);
         const auto reuse = clip.source.timing.reverse ? clip.cursor.CachedReverse(source) != nullptr
                                                      : clip.cursor.CanSeekForward(source);
         if (!reuse) clip.cursor = {};

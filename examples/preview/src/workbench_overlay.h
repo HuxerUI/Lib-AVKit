@@ -32,6 +32,7 @@ std::shared_ptr<const huxerui::avkit::ResourceInputs> LoadWorkbenchResources(con
 
 inline const huxerui::avkit::ResourceRef kPreviewPointTextResource{"point-text"};
 inline constexpr auto kPreviewPointTextSlot = "text";
+inline const huxerui::avkit::ResourceRef kStageSceneTemplate{"stage-scene"};
 
 /// @brief Authors a title using the workbench's packaged PAG master.
 /// @param text Replacement for the master's named text slot.

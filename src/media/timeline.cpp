@@ -67,32 +67,6 @@ ResourceRef ProjectEdit::Import(const File& file, TrackKind kind, ResourceRef re
   throw std::invalid_argument("Media import requires a video or audio track kind");
 }
 
-Project CreateTemplateProject(const ResourceInputs& resources, const ResourceRef& reference,
-                              std::vector<AssetSource> assets) {
-  const auto recipe = OpenEditTemplate(resources, reference);
-  const auto& catalog = *detail::ResourceAccess::Catalog(resources);
-  Project project(recipe.canvas_size, resources);
-  EditTemplateInputs inputs;
-  project.Edit([&](ProjectEdit& edit) {
-    for (auto& asset : assets) inputs.ordered_assets.push_back(edit.Import(std::move(asset)));
-    for (const auto& slot : recipe.resource_slots) {
-      if (const auto registered = catalog.FindMedia(slot.resource)) {
-        inputs.bindings.push_back({slot.slot, edit.Import(*registered, slot.resource)});
-        continue;
-      }
-      const auto file = catalog.FindLocalFile(slot.resource);
-      if (!file) throw std::invalid_argument("A template media slot needs a local file: " + slot.resource.key);
-      const auto visual = std::ranges::any_of(recipe.resource_slots, [&](const TemplateResourceSlot& other) {
-        return other.resource == slot.resource && other.kind == TrackKind::Video;
-      });
-      auto asset = visual ? InspectTimelineVisual(*file) : InspectTimelineAudio(*file);
-      inputs.bindings.push_back({slot.slot, edit.Import(std::move(asset), slot.resource)});
-    }
-  });
-  const auto plan = PlanEditTemplate(project, recipe, inputs);
-  return Project::FromSnapshot(*ApplyEditTemplate(project, plan));
-}
-
 void detail::ValidateMediaTrack(std::uint32_t track_id, TimeRange trim, const MovieAsset& movie, TrackKind kind) {
   const auto& track = kind == TrackKind::Video ? movie.video : movie.audio;
   const auto& available = kind == TrackKind::Video ? movie.video_range : movie.audio_range;
@@ -116,23 +90,46 @@ struct TimelineSampler::Impl {
     detail::InstallTimelineSystems(scene);
     range = project->Range();
     bool has_audio = false;
+    const auto add_pcm = [&](const MovieAsset& movie) {
+      const auto rate = movie.pcm.sample_rate == 44100 ? 44100U : 48000U;
+      if (!has_audio) {
+        pcm.sample_rate = rate;
+        has_audio = true;
+      }
+      pcm.sample_rate = std::max(pcm.sample_rate, rate);
+      if (movie.pcm.ChannelCount() > 1) pcm.channel_layout = AudioChannelLayout::Stereo;
+    };
     for (const auto& track : project->tracks) {
       for (const auto& clip : track.clips) {
         const auto& source = clip.placement.source;
+        if (const auto* composition = project->FindComposition(source.asset)) {
+          const auto& definition = composition->scene;
+          for (const auto key : definition.EntityKeys(definition.EntityKeys().front())) {
+            if (const auto* still = definition.Find<StillImageSource>(key)) {
+              const auto& file = detail::FindAsset(*project, still->resource).file;
+              if (!file.IsFile()) throw std::runtime_error("Missing timeline asset: " + file.Path());
+              continue;
+            }
+            const auto& media = *definition.Find<MediaSource>(key);
+            const auto& movie = Movie(media.resource);
+            if (media.video_track) detail::ValidateMediaTrack(*media.video_track,
+                definition.Find<SourceTiming>(key)->trim, movie, TrackKind::Video);
+            if (media.audio_track) {
+              if (!movie.HasAudio() || media.audio_track->track != movie.audio.id)
+                throw std::runtime_error("Relink timeline source with changed audio track: " + movie.file.Path());
+              add_pcm(movie);
+            }
+          }
+          continue;
+        }
         const auto& asset = detail::FindAsset(*project, source.asset);
         if (asset.still_image) {
           if (!asset.file.IsFile()) throw std::runtime_error("Missing timeline asset: " + asset.file.Path());
           continue;
         }
         const auto& movie = Movie(source.asset);
-        detail::ValidateMediaTrack(source.track, source.range, movie, track.kind);
-        if (track.kind != TrackKind::Audio) continue;
-        if (!has_audio) {
-          pcm = movie.pcm;
-          has_audio = true;
-        }
-        pcm.sample_rate = std::max(pcm.sample_rate, movie.pcm.sample_rate);
-        if (movie.pcm.ChannelCount() > pcm.ChannelCount()) pcm.channel_layout = movie.pcm.channel_layout;
+        detail::ValidateMediaTrack(*source.track, source.range, movie, track.kind);
+        if (track.kind == TrackKind::Audio) add_pcm(movie);
       }
     }
     detail::ProjectTimeline(scene, *project);

@@ -23,13 +23,14 @@ namespace huxerui { class ExternalTexture; }
 namespace huxerui::avkit {
 
 struct ProjectSnapshot;
+class TimelinePreviewSession;
 
-/// @brief Thumbnail grid requested from one video track.
+/// @brief Thumbnail grid requested from a visual source.
 struct ThumbnailRequest {
-  /// Imported asset to sample in the supplied snapshot.
+  /// Imported media or a composition resource in the supplied snapshot.
   ResourceRef asset;
-  /// Video track identifier within that asset.
-  std::uint32_t track;
+  /// Video track identifier for file media. Leave empty for a composition.
+  std::optional<std::uint32_t> track;
   std::vector<media::MediaTimestamp> source_times; ///< Requested presentation times on the source clock.
   /// Requested width and height in physical pixels.
   PixelSize size;
@@ -38,9 +39,9 @@ struct ThumbnailRequest {
 /// @brief Retained decoded bitmap or platform texture for presentation on the UI sequence.
 using ThumbnailImage = std::variant<Bitmap, std::shared_ptr<ExternalTexture>>;
 
-/// @brief Thumbnail image and the actual decoded source presentation time.
+/// @brief Thumbnail image and its presentation time on the selected source clock.
 struct Thumbnail {
-  /// Actual source PTS of the retained picture.
+  /// Decoded file PTS or requested local PAG time of the retained picture.
   media::MediaTimestamp pts;
   /// Decoded bitmap or platform texture accepted by HuxerUI.
   ThumbnailImage image;
@@ -69,7 +70,7 @@ struct WaveformRequest {
   std::uint32_t track;
   /// Half-open source interval for the requested waveform.
   TimeRange source_range;
-  media::MediaTimestamp bucket_interval; ///< Positive duration aligned to the track's PCM sample grid.
+  media::MediaTimestamp bucket_interval; ///< Positive requested duration, rounded to the nearest source sample.
 };
 
 /// @brief Minimum and maximum decoded PCM values for one channel in one bucket.
@@ -105,15 +106,25 @@ public:
 
   AssetSampler& operator=(const AssetSampler&) = delete;
 
-  /// @brief Decodes the video track and returns actual PTS in request order.
-  /// @param project Immutable revision containing the named asset and track.
+  /// @brief Samples the selected visual source and returns thumbnails in request order.
+  /// @param project Immutable revision containing the selected source and its dependencies.
   /// @param request Source positions and requested physical thumbnail extent.
   /// @param stop Cooperatively cancels background sampling before publishing cache entries.
   /// @param ready Optional callback for each request slot as it resolves, including cache hits.
+  /// @param preview Session that renders composited thumbnails on its device. Keep it alive through the call.
+  /// With no session, cached composition thumbnails remain available.
   /// @return One entry per requested time. An empty entry denotes an unavailable picture.
   /// @throws std::system_error With std::errc::operation_canceled when stopped.
   ThumbnailStrip ReadThumbnails(const ProjectSnapshot& project, const ThumbnailRequest& request,
-                                std::stop_token stop = {}, const OnThumbnail& ready = {});
+                                std::stop_token stop = {}, const OnThumbnail& ready = {},
+                                TimelinePreviewSession* preview = nullptr);
+
+  /// @brief Checks whether a snapshot change affects thumbnails of an existing source.
+  /// @param before Previously sampled revision.
+  /// @param after Incoming revision.
+  /// @param source Resource shared by the two revisions.
+  static bool SameThumbnailSource(const ProjectSnapshot& before, const ProjectSnapshot& after,
+                                  const ResourceRef& source);
 
   /// @brief Decodes the audio track and returns whole buckets aligned to the track start.
   /// @param project Immutable revision containing the named asset and track.
@@ -122,6 +133,16 @@ public:
   /// @return Whole buckets with interleaved channel peaks.
   /// @throws std::system_error With std::errc::operation_canceled when stopped.
   Waveform ReadWaveform(const ProjectSnapshot& project, const WaveformRequest& request, std::stop_token stop = {});
+
+  /// @brief Finds rhythmic attacks on the selected audio track's source presentation clock.
+  /// The sampler analyzes the whole track with an independent cursor and caches the result by source version.
+  /// @param project Immutable revision containing the imported audio.
+  /// @param asset Resource key of the imported file.
+  /// @param track Audio track identifier in that file.
+  /// @param stop Cancels decoding and analysis. A cancelled result is discarded.
+  /// @return Ascending source timestamps. Quiet passages and insufficient rhythmic evidence produce no markers.
+  std::vector<media::MediaTimestamp> ReadBeats(const ProjectSnapshot& project, const ResourceRef& asset,
+                                               std::uint32_t track, std::stop_token stop = {});
 
 private:
   struct Impl;

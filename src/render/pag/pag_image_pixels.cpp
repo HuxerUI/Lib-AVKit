@@ -6,7 +6,7 @@
 
 namespace huxerui::avkit::detail {
 
-std::shared_ptr<pag::PAGImage> ImportPagTransitionImage(render::RenderBackend& backend, const render::Texture& texture) {
+std::shared_ptr<pag::PAGImage> ImportPagImage(render::RenderBackend& backend, const render::Texture& texture) {
   auto result = render::ReadBgfxPixels(backend, texture);
   if (!result.Succeeded()) throw std::runtime_error(result.Error().message);
   const auto bytes = result.Value().AsBytes();

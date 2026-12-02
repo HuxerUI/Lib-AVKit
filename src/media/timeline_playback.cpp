@@ -18,6 +18,7 @@ using namespace std::chrono_literals;
 using namespace huxerui::media;
 
 constexpr auto kPreviewPcmCapacity = 250ms;
+constexpr auto kIdleRenderPcmHeadroom = 200ms;
 constexpr auto kVideoPrerollLookahead = 400ms;
 constexpr auto kMaxPcmClockLead = 150ms;
 constexpr double kMaxPreviewLagMs = 100;
@@ -86,7 +87,7 @@ private:
 
 detail::TimelinePlaybackStats detail::TimelineSamplerAccess::PlayClocked(TimelineSampler& session, TimeRange range,
     MediaTimestamp at, const TimelineSeek& seek, std::stop_token stop, const DrawTimelinePicture& draw,
-    const PublishTimelinePicture& publish, TimelineIterationScope iteration_scope) {
+    const PublishTimelinePicture& publish, TimelineIterationScope iteration_scope, const TimelineIdleWork& idle) {
   constexpr auto frame_rate = kTimelinePreviewRate;
   auto pcm = session.PcmFormat();
   auto end = huxerui::avkit::detail::FloorOnGrid(range.end, pcm.sample_rate);
@@ -211,6 +212,11 @@ detail::TimelinePlaybackStats detail::TimelineSamplerAccess::PlayClocked(Timelin
           presented = draw_at;
         }
         progressed = true;
+      } else if (idle && !sealed && state.state == PlaybackState::Playing &&
+                 state.audio_buffered_duration.Compare({kIdleRenderPcmHeadroom.count(), 1000}) >= 0) {
+        const auto due = ToGrid(presented, frame_rate).ticks + 1;
+        const auto slack = -VideoLagMs(*clock, {due, frame_rate});
+        if (slack >= 1.0) progressed |= idle(std::chrono::milliseconds(static_cast<std::int64_t>(slack)));
       }
     }
     if (state.state == PlaybackState::Ended) return false;

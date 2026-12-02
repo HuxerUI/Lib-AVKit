@@ -27,7 +27,7 @@ bool CanPreroll(const VideoClipSource& clip, std::span<const VideoClipSource> so
   if (clip.timing.reverse) return true;
   const auto at = clip.visibility.range.start;
   if (clip.visibility.starts_in_transition ||
-      !Before(clip.movie->video_range.start, SourceTime(clip.project_range, clip.timing, at)))
+      !Before(clip.movie->video_range.start, clip.PresentationTime(at)))
     return false;
   return std::ranges::any_of(sources, [&](const VideoClipSource& other) {
     return Before(other.visibility.range.start, at) && Before(at, other.visibility.range.end);
@@ -48,8 +48,13 @@ void VideoSourceSystem::update(entityx::EntityManager& entities, entityx::EventM
   for (const auto& clip : clips) {
     auto entity = clip.clip;
     if (!entity.has_component<ClipLocalTime>()) continue;
-    const auto source = SourceTime(clip.project_range, clip.timing, frame.time);
-    if (const auto* picture = video.Sample(entity, source, frame.target.size, evaluation->stop))
+    auto extent = frame.target.size;
+    if (entity.has_component<PagInputSlot>()) {
+      const auto asset = SceneCatalog(root).FindMedia(entity.component<const MediaSource>()->resource);
+      const auto track = std::ranges::find(asset->tracks, clip.track, &AssetTrack::id);
+      if (track->display_size) extent = FitPagInputExtent(extent, *track->display_size);
+    }
+    if (const auto* picture = video.Sample(entity, clip.PresentationTime(frame.time), extent, evaluation->stop))
       entity.assign<VideoFrameRef>(picture);
   }
 }

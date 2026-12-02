@@ -52,6 +52,13 @@ void ClipSamplingSystem::update(entityx::EntityManager& entities, entityx::Event
     if (entity.has_component<LandmarkAttachment>() || entity.has_component<OcclusionDepth>())
       analysis_sources.insert(entity.component<ClipAttachment>()->clip);
   }
+  entities.each<ClipLocalTime, CompositionExtent, ClipFit, Transform2D>([&](entityx::Entity entity,
+      const ClipLocalTime&, const CompositionExtent& extent, const ClipFit& layout, const Transform2D& transform) {
+    const auto crop = entity.component<const SourceCrop>();
+    const auto uv = FitCrop(entity, crop ? *crop : SourceCrop{}, {float(extent.size.width), float(extent.size.height)},
+                            canvas, layout, transform);
+    entity.assign<ClipSourceMapping>(uv, InverseAffine(uv), render::SourceSampling{uv});
+  });
   entities.each<ClipLocalTime, StillImageSource, ClipFit, Transform2D>([&](entityx::Entity entity,
       const ClipLocalTime&, const StillImageSource& input, const ClipFit& layout, const Transform2D& transform) {
     if (!IsEnabled(entity)) return;
@@ -65,6 +72,10 @@ void ClipSamplingSystem::update(entityx::EntityManager& entities, entityx::Event
     entity.assign<ClipSourceMapping>(draw_to_source, InverseAffine(draw_to_source),
                                      render::SourceSampling{draw_to_source});
   });
+  for (auto slot : entities.entities_with_components<PagInputSlot, VideoFrameRef>()) {
+    const auto uv = video.SourceToTextureUv(slot);
+    slot.assign<ClipSourceMapping>(Affine2D{}, Affine2D{}, render::SourceSampling{uv});
+  }
   const auto dimension = [](std::uint32_t canvas_size, float fraction) {
     return static_cast<std::uint32_t>(std::clamp(double(canvas_size) * fraction, 1.0,
         double(std::numeric_limits<std::uint32_t>::max())));

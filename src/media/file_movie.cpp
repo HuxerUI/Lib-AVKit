@@ -218,6 +218,15 @@ std::optional<EncodedPacket> ReadPacket(MediaDemuxer& demuxer, AudioPacketTiming
     if (!packet.pts || packet.sample_description_index != 1)
       throw std::runtime_error("A file packet has no supported timing or sample description");
     if (audio && packet.discard_padding) audio->discards.emplace_back(*packet.pts, *packet.discard_padding);
+    const auto header = packet.adts_header.AsBytes();
+    if (!header.empty()) {
+      const auto payload = packet.data.AsBytes();
+      auto frame = std::make_shared<Bytes>();
+      frame->reserve(header.size() + payload.size());
+      frame->insert(frame->end(), header.begin(), header.end());
+      frame->insert(frame->end(), payload.begin(), payload.end());
+      packet.data = BufferReference(*frame, frame);
+    }
     return EncodedPacket{std::move(packet.data), *packet.pts, packet.dts, packet.duration, packet.sync_sample.value_or(false)};
   }
   return std::nullopt;
@@ -293,17 +302,67 @@ bool MovieVideo(const MediaSampleDescription& description) {
   }
 }
 
-bool MovieAudio(const MediaSampleDescription& description) {
-  if ((description.sample_rate != 44100 && description.sample_rate != 48000) ||
-      (description.channel_count != 1 && description.channel_count != 2)) return false;
+bool AudioUsesPacketConfig(ContainerFormat container, CodecId codec) {
+  using enum CodecId;
+  return codec == Ac3 || codec == Eac3 || codec == Dts ||
+      (codec == Aac && (container == ContainerFormat::Adts || container == ContainerFormat::MpegTs));
+}
+
+std::optional<AudioFormat> ProbeMovieAudio(MediaDemuxer& demuxer, std::uint32_t id, CodecId codec) {
+  auto opened = detail::OpenFFmpegAudioProbe(codec);
+  if (!opened.Succeeded()) {
+    if (opened.Error().code == CodecErrorCode::Unsupported) return std::nullopt;
+    throw std::runtime_error(opened.Error().message);
+  }
+  Require(demuxer.SelectTracks(std::array{id}));
+  if (!Require(demuxer.Seek(id, {}, SeekDirection::AtOrAfter))) return std::nullopt;
+  auto decoder = std::move(opened).Value();
+  // A bounded prefix supplies the decoded layout without retaining PCM or walking the file.
+  constexpr int packet_limit = 16;
+  for (int i = 0; i < packet_limit; ++i) {
+    const auto packet = ReadPacket(demuxer);
+    if (!packet) break;
+    const auto submitted = decoder->TrySubmit(*packet);
+    if (!submitted.Succeeded() || submitted.Value() != SubmitStatus::Accepted) break;
+    auto event = decoder->TryRead();
+    if (!event.Succeeded()) break;
+    if (event.Value()) {
+      if (const auto* format = std::get_if<AudioFormat>(&*event.Value())) return *format;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<AudioFormat> MovieAudio(MediaDemuxer& demuxer, const MediaTrack& track) {
+  const auto& description = track.descriptions.front();
+  if (AudioUsesPacketConfig(demuxer.Format(), description.codec))
+    return ProbeMovieAudio(demuxer, track.id, description.codec);
   using enum CodecId;
   switch (description.codec) {
     case Aac:
-      return description.initialization_data.size() == 2 &&
-             (std::to_integer<unsigned>(description.initialization_data.front()) >> 3) == 2;
-    case Alac: case Opus: case Vorbis: case Mp3: return true;
-    default: return IsPcm(description.codec);
+      if (description.initialization_data.empty()) return std::nullopt;
+      break;
+    case Alac: case Opus: case Vorbis: case Mp3: case Flac: break;
+    default: if (!IsPcm(description.codec)) return std::nullopt;
   }
+  const auto rate = description.sample_rate.value_or(0);
+  if (rate < 8000 || rate > 192000) return std::nullopt;
+  auto layout = AudioChannelLayout::Mono;
+  const auto mask = description.speaker_mask.value_or(0);
+  switch (description.channel_count.value_or(0)) {
+    case 1: break;
+    case 2: layout = AudioChannelLayout::Stereo; break;
+    case 6:
+      if (mask && mask != 0x3f && mask != 0x60f) return std::nullopt;
+      layout = mask == 0x60f ? AudioChannelLayout::Surround51Side : AudioChannelLayout::Surround51Back;
+      break;
+    case 8:
+      if (mask && mask != 0x63f) return std::nullopt;
+      layout = AudioChannelLayout::Surround71;
+      break;
+    default: return std::nullopt;
+  }
+  return AudioFormat{rate, AudioSampleFormat::S16, AudioPacking::Interleaved, layout};
 }
 
 bool HasSegmentClock(const MediaDemuxer& demuxer) {
@@ -312,11 +371,21 @@ bool HasSegmentClock(const MediaDemuxer& demuxer) {
 
 std::optional<MediaPresentationRange> MovieTrackRange(const MediaDemuxer& demuxer, const MediaTrack& track) {
   if (const auto range = demuxer.PresentationRange(track.id)) return range;
+  if (demuxer.Format() == ContainerFormat::Ogg) {
+    const auto start = demuxer.StartTime(), duration = demuxer.Duration();
+    if (start && duration) return MediaPresentationRange{*start, Add(*start, *duration)};
+  }
   // Ordinary Matroska tracks share the segment clock and may only declare a segment duration.
   if (HasSegmentClock(demuxer)) {
     if (const auto duration = demuxer.Duration()) return MediaPresentationRange{{}, *duration};
   }
   return std::nullopt;
+}
+
+void IndexMovieFragments(MediaDemuxer& demuxer, std::uint32_t track) {
+  if (demuxer.Layout() != ContainerLayout::Fragmented) return;
+  // An at-or-after query beyond the file extends its bounded metadata index through the final fragment.
+  Require(demuxer.FindSeekPoint(track, {std::numeric_limits<std::int64_t>::max(), 1}, SeekDirection::AtOrAfter));
 }
 
 bool SizeVideoQueues(VideoDecoderConfig& config) {
@@ -339,15 +408,21 @@ MovieAsset InspectMovie(const File& file, MediaDemuxer& demuxer) {
     default: throw std::runtime_error("The video container must be MP4, MOV, MKV, WebM, MPEG-TS or AVI");
   }
   std::optional<MediaTrack> video, audio;
+  std::optional<AudioFormat> pcm;
   bool has_audio = false;
-  for (const auto& track : demuxer.Tracks()) {
+  for (std::size_t i = 0; i < demuxer.Tracks().size(); ++i) {
+    auto track = demuxer.Tracks()[i];
     has_audio |= track.kind == TrackKind::Audio;
     if (track.descriptions.size() != 1) continue;
     const auto& description = track.descriptions.front();
-    if (!video && track.kind == TrackKind::Video && MovieVideo(description)) video = track;
-    if (!audio && track.kind == TrackKind::Audio && MovieAudio(description)) audio = track;
+    if (!video && track.kind == TrackKind::Video && MovieVideo(description)) video = std::move(track);
+    if (!audio && track.kind == TrackKind::Audio) {
+      pcm = MovieAudio(demuxer, track);
+      if (pcm) audio = std::move(track);
+    }
   }
   if (!video) throw std::runtime_error("No supported H.264, HEVC, VP8, VP9, AV1 or ProRes 422 video track");
+  IndexMovieFragments(demuxer, video->id);
   const auto vrange = MovieTrackRange(demuxer, *video);
   const auto& picture = video->descriptions.front();
   if (!vrange || !Before(vrange->start, vrange->end) || Before(vrange->start, {}) ||
@@ -358,15 +433,12 @@ MovieAsset InspectMovie(const File& file, MediaDemuxer& demuxer) {
     const AudioFormat pcm{48000, AudioSampleFormat::S16, AudioPacking::Interleaved, AudioChannelLayout::Mono};
     return {file, std::move(*video), {}, *vrange, {}, vrange->end, pcm};
   }
-  if (!audio) throw std::runtime_error("No supported mono or stereo audio track at 44.1 or 48 kHz");
+  if (!audio) throw std::runtime_error("The movie contains audio, but its codec, sample rate, or channel layout is unsupported");
   const auto arange = MovieTrackRange(demuxer, *audio);
   if (!arange || !Before(arange->start, arange->end) || Before(arange->start, {}))
     throw std::runtime_error("The audio presentation range is unsupported");
-  const auto& sound = audio->descriptions.front();
-  AudioFormat pcm{*sound.sample_rate, AudioSampleFormat::S16, AudioPacking::Interleaved,
-                  *sound.channel_count == 1 ? AudioChannelLayout::Mono : AudioChannelLayout::Stereo};
   return {file, std::move(*video), std::move(*audio), *vrange, *arange,
-          Before(vrange->end, arange->end) ? arange->end : vrange->end, pcm};
+          Before(vrange->end, arange->end) ? arange->end : vrange->end, *pcm};
 }
 
 } // namespace
@@ -378,17 +450,24 @@ MovieAsset ImportMovie(const File& file) {
 
 MovieAsset ImportMovieAudio(const File& file) {
   auto demuxer = OpenDemuxer(file);
-  for (const auto& track : demuxer.Tracks()) {
-    if (track.kind != TrackKind::Audio || track.descriptions.size() != 1 ||
-        !MovieAudio(track.descriptions.front())) continue;
+  const auto first = std::ranges::find(demuxer.Tracks(), TrackKind::Audio, &MediaTrack::kind);
+  if (first == demuxer.Tracks().end()) throw std::runtime_error("The file has no audio track");
+  const auto id = first->id;
+  IndexMovieFragments(demuxer, id);
+  if (demuxer.Format() == ContainerFormat::Ogg && !demuxer.PresentationRange(id)) {
+    // Ogg discovers its presentation bounds when the random-access index is first requested.
+    Require(demuxer.FindSeekPoint(id, {}, SeekDirection::AtOrAfter));
+  }
+  for (std::size_t i = 0; i < demuxer.Tracks().size(); ++i) {
+    auto track = demuxer.Tracks()[i];
+    if (track.kind != TrackKind::Audio || track.descriptions.size() != 1) continue;
+    const auto pcm = MovieAudio(demuxer, track);
+    if (!pcm) continue;
     const auto range = MovieTrackRange(demuxer, track);
     if (!range || !Before(range->start, range->end) || Before(range->start, {})) continue;
-    const auto& description = track.descriptions.front();
-    const AudioFormat pcm{*description.sample_rate, AudioSampleFormat::S16, AudioPacking::Interleaved,
-        description.channel_count == 1 ? AudioChannelLayout::Mono : AudioChannelLayout::Stereo};
-    return {file, {}, track, {}, *range, range->end, pcm};
+    return {file, {}, std::move(track), {}, *range, range->end, *pcm};
   }
-  throw std::runtime_error("No supported mono or stereo audio track at 44.1 or 48 kHz");
+  throw std::runtime_error("No audio track with a supported codec, sample rate, channel layout, and duration");
 }
 
 struct MovieReader::Impl {
@@ -460,9 +539,10 @@ struct MovieReader::Impl {
     AudioDecoderConfig config;
     config.output = asset.pcm;
     config.codec = description.codec;
-    config.initialization_data = description.initialization_data;
+    const auto in_band = AudioUsesPacketConfig(audio_packets->Format(), config.codec);
+    if (!in_band) config.initialization_data = description.initialization_data;
     audio = std::make_unique<Pump<AudioDecoderSession>>(
-        OpenSelected<AudioDecoderSession>(CodecOperation::AudioDecode, software || IsPcm(config.codec),
+        OpenSelected<AudioDecoderSession>(CodecOperation::AudioDecode, software || in_band || IsPcm(config.codec),
                                          config, config, report),
         CodecOperation::AudioDecode, [this] { return ReadPacket(*audio_packets, &audio_timing); });
   }

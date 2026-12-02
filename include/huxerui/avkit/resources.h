@@ -17,7 +17,7 @@
 
 namespace huxerui::avkit {
 
-struct EditTemplateRecipe;
+struct SceneTemplate;
 namespace detail {
 class ResourceCatalog;
 struct ResourceAccess;
@@ -142,10 +142,10 @@ public:
   /// @param sequence Frame keys, coverage channels, and optional frame interval.
   void RegisterResource(ResourceRef reference, MaskSequenceData sequence);
 
-  /// @brief Registers a recipe for assembling a project from media slots.
-  /// @param reference Key matching the recipe's reference.
-  /// @param recipe Authored template definition.
-  void RegisterResource(ResourceRef reference, EditTemplateRecipe recipe);
+  /// @brief Registers a shared scene template.
+  /// @param reference Unique catalog key for the template.
+  /// @param source Authored scene and its exposed inputs.
+  void RegisterResource(ResourceRef reference, SceneTemplate source);
 
   /// @brief Configures a named model from registered, trusted ncnn .param and .bin resources.
   /// The runtime opens the model when a matching effect is sampled. Person and coverage analysis use

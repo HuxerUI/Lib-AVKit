@@ -3,6 +3,7 @@
 #include "workbench_overlay.h"
 
 #include <huxerui/avkit/resources.h>
+#include <huxerui/avkit/template.h>
 #include <huxerui/data.h>
 #include <huxerui/haptics.h>
 
@@ -14,6 +15,7 @@
 #include <limits>
 #include <numbers>
 #include <numeric>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 
@@ -41,7 +43,7 @@ float LaneHeight(media::TrackKind kind) {
 
 enum class EditorTools { Main, Clip, Media, Audio, Captions, Stickers, PictureInPicture, Overlay, Canvas };
 enum class OverlayPage { Font, Style, Background, Position };
-enum class EditorPanel { None, Overlay, Picture, Audio, Stickers, Beauty, Transition };
+enum class EditorPanel { None, Overlay, Picture, Audio, Stickers, Beauty, Transition, Composition };
 enum class PicturePage { Display, Position, Alignment };
 enum class BeautyPage { Categories, Skin, Shape, Makeup, Smoothing, Brightening, VFace, EyeEnlargement, Lipstick };
 enum class AudioPage { Volume, Fades, Voice };
@@ -828,9 +830,49 @@ struct TrimPreview {
   std::optional<media::MediaTimestamp> ripple_from;
   media::MediaTimestamp ripple;
   double thumbnail_shift{};
+  std::optional<media::MediaTimestamp> beat;
 
   bool operator==(const TrimPreview&) const = default;
 };
+
+struct BeatSource {
+  std::weak_ptr<Project> owner;
+  ResourceRef asset;
+  std::uint32_t track;
+
+  bool operator==(const BeatSource& other) const {
+    return !owner.owner_before(other.owner) && !other.owner.owner_before(owner) &&
+           asset == other.asset && track == other.track;
+  }
+};
+
+struct BeatAnalysis {
+  BeatSource source;
+  std::shared_ptr<const AssetSource> version;
+  std::vector<media::MediaTimestamp> beats;
+};
+
+struct BeatWorker {
+  WorkerSequence sequence;
+  AssetSampler sampler{{}, CodecPolicy::Auto};
+};
+
+using ClipBeats = std::vector<std::pair<ClipId, std::vector<media::MediaTimestamp>>>;
+
+template<class CanSnap>
+std::optional<media::MediaTimestamp> NearestBeat(const ClipBeats& beats, double time, double radius, CanSnap can_snap) {
+  std::optional<media::MediaTimestamp> result;
+  for (const auto& [clip, points] : beats) {
+    auto beat = std::ranges::lower_bound(points, time - radius, {}, [](auto at) { return Seconds(at); });
+    for (; beat != points.end() && Seconds(*beat) <= time + radius; ++beat) {
+      const auto distance = std::abs(Seconds(*beat) - time);
+      if (distance > radius || !can_snap(*beat)) continue;
+      result = *beat;
+      radius = distance;
+    }
+  }
+  return result;
+}
 
 struct TrimLimits {
   double minimum, maximum;
@@ -844,10 +886,12 @@ struct TrimLimits {
 TrimLimits LimitTrim(const ProjectSnapshot& project, const TimelineClip& clip, TrimEdge edge, double minimum_length, bool ripple) {
   const auto source = clip.placement.source;
   const auto interval = clip.placement.timeline;
-  const auto& asset = project.FindAsset(source.asset);
-  const auto& available = std::ranges::find(asset->tracks, source.track, &AssetTrack::id)->presentation;
+  const auto asset = project.FindAsset(source.asset);
+  const auto* composition = project.FindComposition(source.asset);
+  const auto available = composition ? TimeRange{{}, composition->duration}
+      : std::ranges::find(asset->tracks, *source.track, &AssetTrack::id)->presentation;
   const auto length = Seconds(interval.end) - Seconds(interval.start);
-  const auto remaining = asset->still_image && edge == TrimEdge::End && !source.reverse ?
+  const auto remaining = asset && asset->still_image && edge == TrimEdge::End && !source.reverse ?
       std::numeric_limits<double>::infinity() : edge == TrimEdge::Start
       ? source.reverse ? Seconds(available.end) - Seconds(source.range.end)
                        : Seconds(source.range.start) - Seconds(available.start)
@@ -883,7 +927,7 @@ ClipTiming MoveClipEdge(ClipTiming placement, TrimEdge edge, media::MediaTimesta
 struct TrimHandles {
   TimeRange range;
   Rect lane;
-  std::function<void(TrimEdge, double, TrimPhase)> update;
+  std::function<void(TrimEdge, double, double, TrimPhase)> update;
   bool movable{};
 };
 
@@ -977,7 +1021,8 @@ public:
       } else if (trim_) {
         const auto dx = event.position.x - origin_.x;
         moved_ |= std::abs(dx) > 2.0F;
-        if (moved_) trim_->update(*trim_edge_, dx * start_window_.span / TimelineWindow::Width(width), TrimPhase::Move);
+        const auto scale = start_window_.span / TimelineWindow::Width(width);
+        if (moved_) trim_->update(*trim_edge_, dx * scale, scale, TrimPhase::Move);
       } else if (!zoomed_) {
         const auto dx = std::abs(event.position.x - origin_.x);
         const auto dy = std::abs(event.position.y - origin_.y);
@@ -1002,7 +1047,8 @@ public:
           if (moved_) {
             const auto dx = event.position.x - origin_.x;
             const auto phase = event.type == PointerEventType::Up ? TrimPhase::Commit : TrimPhase::Cancel;
-            trim_->update(*trim_edge_, dx * start_window_.span / TimelineWindow::Width(width), phase);
+            const auto scale = start_window_.span / TimelineWindow::Width(width);
+            trim_->update(*trim_edge_, dx * scale, scale, phase);
           }
           trim_.reset();
           trim_edge_.reset();
@@ -1094,7 +1140,7 @@ private:
 };
 
 void PaintEditorTimeline(PaintContext& paint, Size size, const ProjectSnapshot* project, TimelineWindow window,
-                         const StripResult* samples, const std::vector<TimelineLane>& lanes,
+                         const StripResult* samples, const ClipBeats& beats, const std::vector<TimelineLane>& lanes,
                          float track_scroll, float scroll_limit,
                          std::optional<ClipId> selected, std::optional<InstanceId> selected_overlay, bool show_handles,
                          const std::optional<TrimPreview>& trim,
@@ -1214,11 +1260,22 @@ void PaintEditorTimeline(PaintContext& paint, Size size, const ProjectSnapshot* 
             paint.DrawRect({first, start, std::max(0.65F, last - first - 0.6F), std::max(0.85F, end - start)}, marker);
           }
         }
+        if (audio) {
+          const auto markers = std::ranges::find_if(beats, [&](const auto& value) { return value.first == clip.id; });
+          if (markers != beats.end()) {
+            for (const auto beat : markers->second) {
+              const auto px = x(Seconds(beat));
+              if (px < std::max(kLaneHeader, rect.x) || px >= std::min(size.width, right)) continue;
+              paint.DrawRect({px - 1.25F, rect.y + rect.height - 7.0F, 2.5F, 5.0F},
+                             colors.primary, CornerRadii{1.25F});
+            }
+          }
+        }
         const auto asset = project->FindAsset(clip.placement.source.asset);
         const auto title_x = std::max(kLaneHeader, rect.x) + 5.0F;
         const auto title_width = std::min(size.width, right) - title_x - 4.0F;
         if (title_width > 19.0F) {
-          auto name = !asset ? std::string("片段") : asset->file.Stem();
+          auto name = !asset ? (!clip.name.empty() ? clip.name : std::string("合成片段")) : asset->file.Stem();
           const auto top = audio ? rect.y + 1.0F : rect.y + rect.height - 15.0F;
           if (!audio) paint.DrawRect({rect.x, rect.y + rect.height * 0.45F, rect.width, rect.height * 0.55F},
               LinearGradient{.start = {0, 0}, .end = {0, 1},
@@ -1259,6 +1316,11 @@ void PaintEditorTimeline(PaintContext& paint, Size size, const ProjectSnapshot* 
   }
   paint.PopClip();
 
+  if (trim && trim->beat) {
+    const auto beat = x(Seconds(*trim->beat));
+    if (beat >= kLaneHeader && beat <= size.width)
+      paint.DrawRect({beat - 0.5F, kRulerHeight, 1.0F, size.height - kRulerHeight}, colors.primary);
+  }
   if (scroll_limit > 0.0F) {
     const auto viewport = size.height - pinned_bottom;
     const auto thumb = std::min(viewport, std::max(13.0F, viewport * viewport / (viewport + scroll_limit)));
@@ -1343,6 +1405,9 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
   const auto fade_out_draft = UseState(0.0F);
   const auto robot_draft = UseState(false);
   const auto audio_page = UseState(AudioPage::Volume);
+  const auto beat_source = UseState(std::optional<BeatSource>{});
+  const auto beat_result = UseState(std::shared_ptr<const BeatAnalysis>{});
+  const auto beat_worker = UseState(std::shared_ptr<BeatWorker>{});
   const auto beauty_draft = UseState(FaceBeauty{});
   const auto beauty_page = UseState(BeautyPage::Categories);
   const auto edit_base = UseState(std::shared_ptr<const ProjectSnapshot>{});
@@ -1562,6 +1627,69 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
       }
     }
   }
+  const auto* composition = selection ? project->FindComposition(selection->placement.source.asset) : nullptr;
+  const auto selected_beat_source = selection && selected_kind == media::TrackKind::Audio && !selection->audio_of &&
+          selection->placement.source.track
+      ? std::optional{BeatSource{document->project, selection->placement.source.asset, *selection->placement.source.track}}
+      : std::nullopt;
+  const auto requested_beats = beat_source.Get();
+  const auto beat_version = document && requested_beats && requested_beats->owner.lock() == document->project
+      ? project->FindAsset(requested_beats->asset) : nullptr;
+  const auto worker = beat_worker.Get();
+  Lifecycle([tasks, context, worker, project, requested_beats, beat_version, beat_source, beat_result] {
+    TaskHandle request;
+    if (worker && requested_beats && beat_version) {
+      request = tasks.Launch([=]() -> Task<void> {
+        const auto is_current = [&] {
+          const auto next = context.document.Get();
+          return beat_source.Get() == requested_beats && next && next->project == requested_beats->owner.lock() &&
+                 next->revision->FindAsset(requested_beats->asset) == beat_version;
+        };
+        try {
+          auto points = co_await worker->sequence.Run([worker, project, input = *requested_beats](std::stop_token stop) {
+            return worker->sampler.ReadBeats(*project, input.asset, input.track, stop);
+          });
+          if (!is_current()) co_return;
+          if (points.empty()) context.Notify("未找到稳定拍点");
+          beat_result = std::make_shared<const BeatAnalysis>(BeatAnalysis{*requested_beats, beat_version, std::move(points)});
+        } catch (const std::exception& error) {
+          if (!is_current()) co_return;
+          if (const auto* failure = dynamic_cast<const std::system_error*>(&error);
+              failure && failure->code() == std::errc::operation_canceled) co_return;
+          beat_source = std::nullopt;
+          context.ReportError("无法分析卡点", error.what());
+        }
+      });
+    }
+    return [request] { request.Cancel(); };
+  }, worker, requested_beats, beat_version);
+  const auto analyzed = beat_result.Get();
+  const bool beats_ready = beat_version && analyzed && requested_beats && analyzed->source == *requested_beats &&
+                           analyzed->version == beat_version;
+  const bool beats_selected = selected_beat_source && selected_beat_source == requested_beats;
+  const auto beats_label = beats_selected ? (beats_ready ? "关闭卡点" : "取消分析") : "自动卡点";
+  const auto toggle_beats = [selected_beat_source, beat_source, beat_worker, beat_result] {
+    if (!selected_beat_source) return;
+    beat_result = nullptr;
+    if (beat_source.Get() == selected_beat_source) {
+      beat_source = std::nullopt;
+    } else {
+      if (!beat_worker.Get()) beat_worker = std::make_shared<BeatWorker>();
+      beat_source = selected_beat_source;
+    }
+  };
+  auto beat_clips = std::make_shared<ClipBeats>();
+  if (beats_ready) {
+    for (const auto& track : project->tracks) {
+      if (track.kind != media::TrackKind::Audio) continue;
+      for (const auto& clip : track.clips) {
+        const auto& source = clip.placement.source;
+        if (!clip.audio_of && source.asset == analyzed->source.asset && source.track == analyzed->source.track)
+          beat_clips->emplace_back(clip.id, MapBeatPositions(clip.placement, analyzed->beats));
+      }
+    }
+  }
+  const auto open_composition = [panel] { panel = EditorPanel::Composition; };
   const auto editing_text = !wide && panel.Get() == EditorPanel::Overlay && overlay_selection &&
       overlay_role != OverlayRole::Sticker ? overlay_id : std::nullopt;
   Lifecycle([tasks, panel, selected_overlay, editing_text, text_input, window_handle] {
@@ -1581,8 +1709,9 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
   const auto follow = position >= left && position <= left + span ? left : position - span * 0.5;
   const TimelineWindow visible{wide ? std::clamp(follow, 0.0, std::max(0.0, duration - span)) : position - span * 0.5,
                                span, !wide};
+  const auto strip_preview = UseState(std::shared_ptr<TimelinePreviewSession>{});
   const auto samples = UseEditorStrip(has_media ? project : nullptr,
-                                      SamplingWindow(visible, base_span, duration, zoom));
+                                      SamplingWindow(visible, base_span, duration, zoom), strip_preview.Get());
   const auto move_to = [transport, duration](double time) {
     time = std::clamp(time, 0.0, duration);
     transport.position = time;
@@ -1744,7 +1873,7 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
     }
   }
   const auto audio_clip = selected_kind == media::TrackKind::Audio ? selection : linked;
-  const bool can_adjust_beauty = selection && selected_kind == media::TrackKind::Video;
+  const bool can_adjust_beauty = selection && selected_kind == media::TrackKind::Video && !composition;
   const auto adjust_beauty = [=] {
     if (!can_adjust_beauty) return;
     begin_panel_edit();
@@ -2019,8 +2148,8 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
         const auto visible_top = std::max(top, &lane == &lanes.front() ? kRulerHeight : pinned_height);
         const auto visible_bottom = std::min(top + height, pinned_height + auxiliary_visible);
         handles = TrimHandles{selection->placement.timeline, {0, visible_top, 0, std::max(0.0F, visible_bottom - visible_top)},
-            [context, project, edit, transport, trim_preview, selection, linked, clock, start, end, position, ripple]
-            (TrimEdge edge, double seconds, TrimPhase phase) {
+            [context, project, edit, transport, trim_preview, selection, linked, clock, start, end, position, ripple, beat_clips]
+            (TrimEdge edge, double seconds, double seconds_per_point, TrimPhase phase) {
           const auto document = context.document.Get();
           if (phase == TrimPhase::Cancel || !document || document->revision != project || context.busy.Get()) {
             trim_preview = std::nullopt;
@@ -2028,11 +2157,31 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
             return;
           }
           const auto limits = edge == TrimEdge::Start ? start : end;
-          const auto delta = media::MediaTimestamp{
-              std::clamp(std::llround(seconds * clock), std::llround(std::ceil(limits.minimum * clock - 1e-7)),
-                         std::llround(std::floor(limits.maximum * clock + 1e-7))), clock};
-          const auto placement = MoveClipEdge(selection->placement, edge, delta, ripple);
           const auto original = selection->placement.timeline;
+          const auto old = trim_preview.Get();
+          auto delta = media::MediaTimestamp{
+              std::clamp(std::llround(seconds * clock), std::llround(std::ceil(limits.minimum * clock - 1e-7)),
+                         std::isfinite(limits.maximum) ? std::llround(std::floor(limits.maximum * clock + 1e-7))
+                                                      : std::numeric_limits<long long>::max()), clock};
+          std::optional<media::MediaTimestamp> snapped;
+          if (ripple && !beat_clips->empty()) {
+            // Ripple trimming the opening edge changes the outgoing cut by the opposite delta.
+            const auto direction = edge == TrimEdge::Start ? -1 : 1;
+            const auto cut = Seconds(original.end) + direction * std::clamp(seconds, limits.minimum, limits.maximum);
+            const auto radius = std::clamp(8.0 * seconds_per_point, 0.015, 0.090);
+            const auto permitted = [&](media::MediaTimestamp at) {
+              const auto offset = direction * (Seconds(at) - Seconds(original.end));
+              return offset >= limits.minimum - 1e-7 && offset <= limits.maximum + 1e-7;
+            };
+            if (old && old->clip == selection->id && old->beat && permitted(*old->beat) &&
+                std::abs(Seconds(*old->beat) - cut) <= radius * 1.4) snapped = old->beat;
+            else snapped = NearestBeat(*beat_clips, cut, radius, permitted);
+            if (snapped) {
+              delta = AddWorkbenchTime(*snapped, {-original.end.ticks, original.end.timescale});
+              delta.ticks *= direction;
+            }
+          }
+          const auto placement = MoveClipEdge(selection->placement, edge, delta, ripple);
           const auto first = Seconds(placement.timeline.start);
           const auto last = Seconds(placement.timeline.end) - 1.0 / 24.0;
           const auto preview = edge == TrimEdge::Start ? first : std::max(first, last);
@@ -2040,8 +2189,9 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
             const TrimPreview next{selection->id, linked ? std::optional(linked->id) : std::nullopt, placement.timeline, {},
                                    ripple ? std::optional(original.end) : std::nullopt,
                                    AddWorkbenchTime(placement.timeline.end, {-original.end.ticks, original.end.timescale}),
-                                   ripple && edge == TrimEdge::Start ? -Seconds(delta) : 0.0};
-            if (trim_preview.Get() == next) return;
+                                   ripple && edge == TrimEdge::Start ? -Seconds(delta) : 0.0, snapped};
+            if (old == next) return;
+            if (snapped && (!old || old->beat != snapped)) haptics::Play(haptics::Feedback::Snap);
             trim_preview = next;
             const auto source_preview = ripple && edge == TrimEdge::Start ? first + Seconds(delta) : preview;
             transport.seek = std::clamp(source_preview, Seconds(original.start),
@@ -2077,7 +2227,7 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
         const auto shown_end = std::min(top + height, pinned_height + auxiliary_visible);
         const auto overlay = *overlay_selection;
         handles = TrimHandles{overlay.range, {0, shown_top, 0, std::max(0.0F, shown_end - shown_top)},
-            [=](TrimEdge edge, double seconds, TrimPhase phase) {
+            [=](TrimEdge edge, double seconds, double, TrimPhase phase) {
               const auto next = context.document.Get();
               if (phase == TrimPhase::Cancel || !next || next->revision != project || context.busy.Get()) {
                 trim_preview = std::nullopt;
@@ -2109,11 +2259,11 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
       top += height;
     }
   }
-  View tracks = Canvas([project, visible, samples, lanes, scrolled, scroll_limit, selection = selected.Get(),
+  View tracks = Canvas([project, visible, samples, beat_clips, lanes, scrolled, scroll_limit, selection = selected.Get(),
                         overlay = selected_overlay.Get(),
                         trimmable, trim = trim_preview.Get(), position,
                         colors = theme.colors](PaintContext& paint, Size size) {
-    PaintEditorTimeline(paint, size, project.get(), visible, samples.get(), lanes, scrolled, scroll_limit, selection, overlay,
+    PaintEditorTimeline(paint, size, project.get(), visible, samples.get(), *beat_clips, lanes, scrolled, scroll_limit, selection, overlay,
                         trimmable, trim, position, colors);
   }).With(Frame{.height = pinned_height + auxiliary_visible}, Semantics{.label = "可拖动的多轨时间线"});
   if (has_media) tracks = std::move(tracks)
@@ -2147,7 +2297,7 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
   std::string clip_name;
   if (selection) {
     const auto source = project->FindAsset(selection->placement.source.asset);
-    if (source) clip_name = source->file.Name();
+    clip_name = source ? source->file.Name() : selection->name;
   }
   View inspector = WorkbenchPanel(Column{
     Text("片段属性", TextRole::Label),
@@ -2159,8 +2309,12 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
           .Style(TextStyle{.font = Font::Monospace(11.0F), .foreground = theme.colors.on_surface_variant}),
       WorkbenchControl(Button("画面").OnClick(layout)
           .With(Enabled(allowed && can_layout)), theme, WorkbenchActionTone::Surface, true),
+      composition ? WorkbenchControl(Button("合成素材").OnClick(open_composition).With(Enabled(allowed)),
+          theme, WorkbenchActionTone::Surface, true) : View{},
       WorkbenchControl(Button(selection->placement.source.reverse ? "恢复正放" : "倒放").OnClick(reverse)
           .With(Enabled(allowed)), theme, WorkbenchActionTone::Surface, true),
+      selected_beat_source ? WorkbenchControl(Button(beats_label).OnClick(toggle_beats).With(Enabled(allowed)),
+          theme, WorkbenchActionTone::Surface, true) : View{},
       audio_clip ? WorkbenchControl(Button(linked ? "原声" : "音量").OnClick(adjust_audio)
           .With(Enabled(allowed)), theme, WorkbenchActionTone::Surface, true) : View{},
     }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))) :
@@ -2574,6 +2728,46 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
     case EditorPanel::Overlay: dock = overlay_editor(); break;
     case EditorPanel::Picture: dock = picture_editor(); break;
     case EditorPanel::Audio: dock = audio_editor(); break;
+    case EditorPanel::Composition:
+      if (composition) {
+        std::vector<View> slots;
+        const auto& scene = composition->scene;
+        const auto root = scene.EntityKeys().front();
+        for (const auto key : scene.EntityKeys(root)) {
+          if (!scene.Find<PagInputSlot>(key)) continue;
+          const auto* still = scene.Find<StillImageSource>(key);
+          const auto asset = project->FindAsset(still ? still->resource : scene.Find<MediaSource>(key)->resource);
+          const auto replace = [context, document = document->project, id = selection->id, key = std::string(key)] {
+            SelectWorkbenchVisual(context, "替换 " + key, 1,
+                [context, document, id, key](std::vector<File> files) -> Task<void> {
+              if (files.empty()) co_return;
+              auto asset = co_await RunWorker([file = files.front()] { return ReadWorkbenchVisual(file); });
+              const auto track = std::ranges::find(asset.tracks, media::TrackKind::Video, &AssetTrack::kind);
+              if (track == asset.tracks.end()) throw std::invalid_argument("所选素材没有可用的画面");
+              const auto source_id = track->id;
+              const auto range = track->presentation;
+              auto next = context.document.Get();
+              if (!next || next->project != document) co_return;
+              next->revision = document->Edit([&](ProjectEdit& draft) {
+                const auto resource = draft.Import(std::move(asset));
+                draft.SetCompositionSlotSource(id, key, {resource, source_id, range});
+              });
+              context.document = std::move(next);
+            });
+          };
+          slots.push_back(Row{
+            Column{Text(std::string(key), TextRole::Label),
+                   Text(asset->file.Name()).LineLimit(1).Overflow(TextOverflow::Ellipsis)
+                       .With(Foreground(theme.colors.on_surface_variant))}.With(Spacing(3.0F), Grow()),
+            WorkbenchControl(Button("替换").OnClick(replace).With(Enabled(allowed && CanSelectWorkbenchVideo(context))),
+                             theme, WorkbenchActionTone::Surface, true),
+          }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
+        }
+        dock = EditorDock(theme, Text("合成素材", TextRole::Title), close_panel,
+            ScrollView(Column(std::move(slots)).With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)))
+                .With(Frame{.max_height = 224.0F}));
+      }
+      break;
     case EditorPanel::Beauty:
       dock = beauty_editor();
       if (live_beauty) {
@@ -2644,6 +2838,7 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
     };
   }
   EditorMonitorViews monitor_views{std::move(canvas_controls), {}, {}};
+  monitor_views.strip_preview = strip_preview;
   if ((live_beauty || live_text) && base == project) {
     if (const auto prepared = prepared_edit.Get()) monitor_views.prepared_preview = prepared->Snapshot();
   }
@@ -2665,7 +2860,12 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
   }
   const auto split_target = selection ? std::optional{EditTarget::ForClip(selection->id)}
       : overlay_selection ? std::optional{EditTarget::ForOverlay(*overlay_id)} : std::nullopt;
-  const media::MediaTimestamp split_at{std::llround(position * 24), 24};
+  auto split_at = media::MediaTimestamp{std::llround(position * 24), 24};
+  if (selection && lanes.front().track && !beat_clips->empty() &&
+      std::ranges::find(lanes.front().track->clips, selection->id, &TimelineClip::id) != lanes.front().track->clips.end()) {
+    if (const auto beat = NearestBeat(*beat_clips, position, 0.070,
+          [&](media::MediaTimestamp at) { return project->CanSplit(*split_target, at); })) split_at = *beat;
+  }
   const bool can_split = project && split_target && project->CanSplit(*split_target, split_at);
   const auto split = [=] {
     if (!can_split) return;
@@ -2818,6 +3018,7 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
       break;
     case EditorTools::Clip:
       actions.push_back(utility(app::images::icons_split, "分割", split, can_split));
+      if (composition) actions.push_back(utility(app::images::icons_video, "合成素材", open_composition, allowed));
       if (can_transition)
         actions.push_back(utility(app::images::icons_transition, "转场", [panel] { panel = EditorPanel::Transition; }, true));
       if (crop_size) actions.push_back(utility(app::images::icons_crop, "裁剪", open_crop, true));
@@ -2826,6 +3027,8 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
         actions.push_back(utility(app::images::icons_layout, "画面", layout, can_layout));
       if (can_adjust_beauty)
         actions.push_back(utility(app::images::icons_beauty, "美颜", adjust_beauty, allowed));
+      if (selected_beat_source)
+        actions.push_back(utility(app::images::icons_beats, beats_label, toggle_beats, allowed));
       if (audio_clip) actions.push_back(utility(app::images::icons_audio, linked ? "原声" : "音量", adjust_audio, true));
       break;
     case EditorTools::Media:

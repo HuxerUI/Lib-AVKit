@@ -69,6 +69,7 @@ Rect FitCanvasAspect(Rect bounds, PixelSize canvas, Size source);
 /// An interval with equal boundaries is empty. The owner supplies the clock for both boundaries.
 /// As an ECS component on a clip or transition, it uses project time. On an overlay, it uses
 /// the scene clock unless ClipAttachment selects the owning clip's local project clock.
+/// On an authored PAG input, it selects the active interval on the parent's PAG clock.
 /// Attach it directly to still-image clips to set their duration, and pair it with SourceTiming
 /// on media clips that map project time to a source trim.
 struct TimeRange {

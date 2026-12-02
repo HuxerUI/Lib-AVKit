@@ -12,7 +12,7 @@
 namespace huxerui::avkit::render {
 
 namespace detail {
-void ReserveBgfxOutputSlots(RenderBackend& backend, std::size_t count);
+void ReserveBgfxOutputSlots(RenderBackend& backend, PixelSize size, std::size_t count);
 
 /// @brief Result of a small image transfer observed on the renderer's owning sequence.
 /// The client can release its handle at any time to discard the result.

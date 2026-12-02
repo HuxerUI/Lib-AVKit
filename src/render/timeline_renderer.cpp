@@ -1,5 +1,5 @@
 #include "render/pag/pag_overlay_renderer.h"
-#include "render/pag/pag_transition_renderer.h"
+#include "render/pag/pag_composition_renderer.h"
 #include "render/render_passes.h"
 #include "render/render_iteration.h"
 #include "media/timeline_internal.h"
@@ -39,13 +39,13 @@ template<class T, class E> T Require(Result<T, E> result) {
 } // namespace
 
 struct Compositor::Impl {
-  Impl(ImageInfo target, std::unique_ptr<RenderBackend> backend)
+  Impl(ImageInfo target, std::shared_ptr<RenderBackend> backend)
       : target_(target), backend_(std::move(backend)) {}
 
   Texture Draw(const RenderPlan& plan, std::span<avkit::detail::TargetLayoutEntry> layouts) {
     if (plan.target != target_) throw std::invalid_argument("The render plan target does not match the compositor");
     auto compiled = detail::CompileRenderPasses(plan);
-    const bool pag_transition = std::ranges::any_of(compiled.passes.offscreen_passes, [](const auto& pass) {
+    const bool pag_composition = std::ranges::any_of(compiled.passes.offscreen_passes, [](const auto& pass) {
       return pass.pag.has_value();
     });
     UpdateResources(plan.resources_);
@@ -65,7 +65,8 @@ struct Compositor::Impl {
     }
     auto request = overlays_->Prepare(std::move(compiled.passes), compiled.images,
                                       std::move(images), std::move(data), layouts);
-    if (pag_transition) return DrawPagTransitions(std::move(request));
+    if (pag_composition) return DrawPagCompositions(std::move(request));
+    pag_compositions_.clear();
     return RenderPassRequest(CompactImageInputs(std::move(request)));
   }
 
@@ -115,10 +116,12 @@ private:
   }
 
   static PassRequest SelectPasses(const PassRequest& request, std::span<const detail::Draw> draws,
-                                  std::span<const std::optional<PassImageSlot>> replacements) {
+                                  std::span<const std::optional<PassImageSlot>> replacements,
+                                  std::optional<PixelSize> extent = {}) {
     const auto& source = *request.plan;
     auto plan = std::make_shared<RenderPasses>();
     plan->target = source.target;
+    if (extent) plan->target.size = *extent;
     std::vector<std::optional<PassImageSlot>> selected(source.offscreen_passes.size());
     const auto remap = [&](const auto& self, PassImageSlot& slot) -> void {
       if (slot.IsInput()) return;
@@ -129,7 +132,7 @@ private:
       auto& moved = selected[slot.index];
       if (!moved) {
         auto pass = source.offscreen_passes.at(slot.index);
-        Check(!pass.pag, "A referenced PAG transition has not been evaluated");
+        Check(!pass.pag, "A referenced PAG composition has not been evaluated");
         detail::VisitImageSlots(std::span(pass.draws), [&](PassImageSlot& child) { self(self, child); });
         moved = PassImageSlot::PassOutput(static_cast<std::uint32_t>(plan->offscreen_passes.size()));
         plan->offscreen_passes.push_back(std::move(pass));
@@ -141,33 +144,51 @@ private:
     return CompactImageInputs({std::move(plan), request.image_inputs, request.data_inputs});
   }
 
-  Texture DrawPagTransitions(PassRequest request) {
-    // Retain both transition sides while a previous output may still await presentation.
-    detail::ReserveBgfxOutputSlots(*backend_, 3);
+  Texture DrawPagCompositions(PassRequest request) {
     const auto& source = *request.plan;
     std::vector<std::optional<PassImageSlot>> slots(source.offscreen_passes.size());
+    std::vector<PagCompositionRenderer::Input> inputs;
+    const auto frame = ++pag_frame_;
     for (std::size_t index = 0; index < source.offscreen_passes.size(); ++index) {
       const auto& pass = source.offscreen_passes[index];
       if (!pass.pag) continue;
       const auto& sample = *pass.pag;
-      auto& transition = pag_transitions_[sample.instance.value];
-      if (!transition.animation || transition.resource != sample.resource) {
-        transition = {sample.resource,
-                      std::make_unique<PagTransitionRenderer>(sample.resource, Catalog(), target_.size, *backend_)};
+      auto& composition = pag_compositions_[sample.instance.value];
+      Check(composition.frame != frame, "A PAG instance can appear only once in a render plan");
+      const bool same_replacements = composition.replacements == sample.replacements ||
+          (composition.replacements && sample.replacements && *composition.replacements == *sample.replacements);
+      if (!composition.animation || composition.resource != sample.resource || !same_replacements) {
+        composition = {sample.resource,
+                       std::make_unique<PagCompositionRenderer>(sample.resource, Catalog(), target_.size, *backend_,
+                                                                sample.replacements.get()), sample.replacements};
       }
-      const auto render_side = [&](std::uint32_t side) {
-        return RenderPassRequest(SelectPasses(request, source.offscreen_passes.at(side).draws, slots));
+      composition.frame = frame;
+      const auto read_image = [&](PassImageSlot image) {
+        if (image.IsInput()) return request.image_inputs.at(image.index);
+        if (const auto& output = slots.at(image.index)) return request.image_inputs.at(output->index);
+        const auto& input = source.offscreen_passes.at(image.index);
+        return RenderPassRequest(SelectPasses(request, input.draws, slots, input.extent));
       };
-      const auto outgoing = render_side(sample.outgoing_pass);
-      const auto incoming = render_side(sample.incoming_pass);
-      slots[index] = PassImageSlot::Input(static_cast<std::uint32_t>(request.image_inputs.size()));
-      request.image_inputs.push_back(transition.animation->Sample(sample.offset, sample.duration, outgoing, incoming));
-    }
-    std::erase_if(pag_transitions_, [&](const auto& entry) {
-      return std::ranges::none_of(source.offscreen_passes, [&](const auto& pass) {
-        return pass.pag && pass.pag->instance.value == entry.first;
+      const auto offscreen = std::ranges::count_if(sample.inputs, [&](const auto& input) {
+        if (input.image.IsInput() || slots.at(input.image.index)) return false;
+        const auto extent = source.offscreen_passes.at(input.image.index).extent;
+        return !extent || *extent == target_.size;
       });
-    });
+      // Keep composed inputs leased until libpag finishes consuming them.
+      if (offscreen) detail::ReserveBgfxOutputSlots(*backend_, target_.size, static_cast<std::size_t>(offscreen) + 1);
+      const auto names = sample.duration ? Catalog().Get<PagMetadata>(sample.resource).transition_slots : std::nullopt;
+      Check(!sample.duration || (names && sample.inputs.size() == names->size()),
+            "A PAG transition needs two named slots");
+      inputs.reserve(sample.inputs.size());
+      for (std::size_t input = 0; input < sample.inputs.size(); ++input) {
+        const auto& item = sample.inputs[input];
+        inputs.push_back({names ? (*names)[input] : item.name, read_image(item.image)});
+      }
+      slots[index] = PassImageSlot::Input(static_cast<std::uint32_t>(request.image_inputs.size()));
+      request.image_inputs.push_back(composition.animation->Sample(sample.time, sample.duration, inputs));
+      inputs.clear();
+    }
+    std::erase_if(pag_compositions_, [frame](const auto& entry) { return entry.second.frame != frame; });
     return RenderPassRequest(SelectPasses(request, source.final_draws, slots));
   }
 
@@ -179,7 +200,7 @@ private:
   void UpdateResources(const std::shared_ptr<const ResourceCatalog>& resources) {
     if (resources_ == resources) return;
     overlays_.reset();
-    pag_transitions_.clear();
+    pag_compositions_.clear();
     resources_ = resources;
   }
 
@@ -207,16 +228,19 @@ public:
   std::shared_ptr<RenderBackend> backend_;
 
 private:
-  struct Transition {
+  struct Composition {
     ResourceRef resource;
-    std::unique_ptr<PagTransitionRenderer> animation;
+    std::unique_ptr<PagCompositionRenderer> animation;
+    std::shared_ptr<const PagReplacements> replacements;
+    std::uint64_t frame{};
   };
 
   std::shared_ptr<const ResourceCatalog> resources_;
   std::unique_ptr<avkit::detail::PagOverlayRenderer> overlays_;
   std::list<std::pair<ImagePixels, Texture>> uploaded_;
   std::size_t uploaded_bytes_{};
-  std::unordered_map<std::uint64_t, Transition> pag_transitions_;
+  std::unordered_map<std::uint64_t, Composition> pag_compositions_;
+  std::uint64_t pag_frame_{};
 };
 
 void RenderPlan::SetResources(const ResourceInputs& resources) {
@@ -306,6 +330,12 @@ render::RenderBackend& detail::CompositorAccess::Device(render::Compositor& comp
 render::Texture detail::CompositorAccess::Draw(render::Compositor& compositor, const render::RenderPlan& plan,
                                                std::vector<TargetLayoutEntry>& layouts) {
   return compositor.impl_->Draw(plan, layouts);
+}
+
+std::unique_ptr<render::Compositor> detail::CompositorAccess::ShareDevice(
+    render::Compositor& compositor, render::ImageInfo target) {
+  return std::unique_ptr<render::Compositor>(new render::Compositor(
+      std::make_unique<render::Compositor::Impl>(target, compositor.impl_->backend_)));
 }
 
 Result<render::PreviewFrameCommit, render::RenderError> detail::CompositorAccess::PreparePreview(

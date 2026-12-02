@@ -142,6 +142,18 @@ struct TimelineAudioSource::Impl {
     std::vector<std::int16_t> samples(std::size_t(count) * output_channels);
     const auto value = [&](std::int64_t at, std::uint32_t channel) -> double {
       const auto index = std::size_t(at - first) * channels;
+      if (channels > 2) {
+        // Fold the center and surrounds around the front pair, leaving the LFE out of the stereo mix.
+        constexpr double surround = 0.7071067811865476;
+        const auto left = input[index] + surround * (input[index + 2] + input[index + 4]);
+        const auto right = input[index + 1] + surround * (input[index + 2] + input[index + 5]);
+        const auto extra_weight = channels == 8 ? surround : 0.0;
+        const auto extra_left = channels == 8 ? surround * input[index + 6] : 0.0;
+        const auto extra_right = channels == 8 ? surround * input[index + 7] : 0.0;
+        const auto gain = 1.0 / (1.0 + 2.0 * surround + extra_weight);
+        return (output_channels == 1 ? (left + extra_left + right + extra_right) / 2
+                                     : channel == 0 ? left + extra_left : right + extra_right) * gain;
+      }
       if (output_channels == 1 && channels == 2) return (double(input[index]) + input[index + 1]) / 2;
       return input[index + (channels == 1 ? 0 : channel)];
     };

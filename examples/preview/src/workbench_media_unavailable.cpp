@@ -27,7 +27,8 @@ AssetSource ReadWorkbenchVisual(const File&) {
 }
 
 
-std::shared_ptr<const StripResult> UseEditorStrip(std::shared_ptr<const ProjectSnapshot>, StripViewport) {
+std::shared_ptr<const StripResult> UseEditorStrip(std::shared_ptr<const ProjectSnapshot>, StripViewport,
+                                                 std::shared_ptr<TimelinePreviewSession>) {
   return {};
 }
 

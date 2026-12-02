@@ -2,6 +2,7 @@
 #include "support/face_beauty.h"
 
 #include "project/resource_catalog.h"
+#include "project/scene_template_internal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -403,15 +404,30 @@ std::uint64_t ValidateProject(const ProjectSnapshot& snapshot) {
         earlier_end = prior.end;
       }
       previous = &clip;
-      const auto& asset = FindAsset(snapshot, source.asset);
-      const auto& source_track = FindSourceTrack(asset, source.track);
-      Check(source_track.kind == track.kind && !Before(source.range.start, source_track.presentation.start) &&
-                (asset.still_image || !Before(source_track.presentation.end, source.range.end)),
-            "Clip exceeds its compatible source track");
+      TimeRange available;
+      std::optional<PixelSize> display_size;
+      bool extendable = false;
+      if (const auto* composition = snapshot.FindComposition(source.asset)) {
+        Check(track.kind == TrackKind::Video && !source.track && !clip.background && clip.beauty == FaceBeauty{},
+              "A PAG composition needs a visual clip with supported picture settings");
+        detail::ValidateComposition(snapshot, *composition);
+        available.end = composition->duration;
+        display_size = composition->scene.canvas_size;
+      } else {
+        Check(source.track.has_value(), "A file clip needs a source track");
+        const auto& asset = FindAsset(snapshot, source.asset);
+        const auto& selected = FindSourceTrack(asset, *source.track);
+        Check(selected.kind == track.kind, "Clip needs a compatible source track");
+        available = selected.presentation;
+        display_size = selected.display_size;
+        extendable = asset.still_image;
+      }
+      Check(!Before(source.range.start, available.start) && (extendable || !Before(available.end, source.range.end)),
+            "Clip exceeds its available source interval");
       if (const auto& sampling = clip.sampling_range) {
         ValidateRange(*sampling);
-        Check(ContainsRange(*sampling, source.range) && !Before(sampling->start, source_track.presentation.start) &&
-                  (asset.still_image || !Before(source_track.presentation.end, sampling->end)),
+        Check(ContainsRange(*sampling, source.range) && !Before(sampling->start, available.start) &&
+                  (extendable || !Before(available.end, sampling->end)),
               "Clip sampling range must cover the trim and fit the source track");
       }
       Check(Difference(timeline.end, timeline.start) == Difference(source.range.end, source.range.start),
@@ -443,8 +459,8 @@ std::uint64_t ValidateProject(const ProjectSnapshot& snapshot) {
       if (const auto& crop = clip.source_crop) {
         Check(track.kind == TrackKind::Video && detail::IsUnitRect(crop->area) && std::isfinite(crop->rotation_degrees),
               "Source cropping requires a visual clip, a normalized aperture, and a finite angle");
-        if (crop->rotation_degrees && source_track.display_size) {
-          const auto size = *source_track.display_size;
+        if (crop->rotation_degrees && display_size) {
+          const auto size = *display_size;
           const auto sample = crop->DrawToSource({float(size.width), float(size.height)});
           for (const Point corner : {Point{0, 0}, Point{1, 0}, Point{0, 1}, Point{1, 1}}) {
             const auto uv = sample.Apply(corner);
@@ -557,6 +573,10 @@ std::shared_ptr<const AssetSource> ProjectSnapshot::FindAsset(const ResourceRef&
   return resources_ ? resources_->FindMedia(resource) : nullptr;
 }
 
+const CompositionData* ProjectSnapshot::FindComposition(const ResourceRef& resource) const {
+  return resources_ ? resources_->Find<CompositionData>(resource) : nullptr;
+}
+
 const PagMetadata* ProjectSnapshot::FindPagMetadata(const ResourceRef& resource) const {
   return resources_ ? resources_->Find<PagMetadata>(resource) : nullptr;
 }
@@ -590,6 +610,17 @@ ResourceRef ProjectEdit::Import(AssetSource source, ResourceRef resource) {
   resources->Register(resource, std::move(source));
   draft_.resources_ = std::move(resources);
   return resource;
+}
+
+ResourceRef ProjectEdit::AddComposition(CompositionData composition) {
+  ResourceRef reference;
+  do {
+    reference.key = "project/composition/" + std::to_string(AllocateId());
+  } while (draft_.resources_->Contains(reference));
+  auto resources = std::make_shared<ResourceCatalog>(*draft_.resources_);
+  resources->Register(reference, std::move(composition));
+  draft_.resources_ = std::move(resources);
+  return reference;
 }
 
 TrackId ProjectEdit::AddTrack(TrackKind kind) {
@@ -1037,6 +1068,26 @@ std::shared_ptr<const ProjectSnapshot> Project::CommitEdit(const PreparedEdit& e
   Check(!editing_ && edit.base_ == Snapshot() && edit.generation_ == generation_ && edit.snapshot_,
         "Prepared edit is stale for this project");
   if (edit.snapshot_ == edit.base_) return Snapshot();
+  if (edit.require_available_media_) {
+    const auto check = [&](const ResourceRef& resource) {
+      Check(detail::FindAsset(*edit.snapshot_, resource).file.IsFile(), "A template asset became unavailable after planning");
+    };
+    for (const auto& track : edit.snapshot_->tracks) {
+      for (const auto& clip : track.clips) {
+        const auto& resource = clip.placement.source.asset;
+        const auto* composition = edit.snapshot_->FindComposition(resource);
+        if (!composition) {
+          check(resource);
+          continue;
+        }
+        const auto& scene = composition->scene;
+        for (const auto key : scene.EntityKeys(scene.EntityKeys().front())) {
+          if (const auto* still = scene.Find<StillImageSource>(key)) check(still->resource);
+          if (const auto* media = scene.Find<MediaSource>(key)) check(media->resource);
+        }
+      }
+    }
+  }
   const RevisionId revision{NextRevision(latest_revision_.value)};
   const auto generation = NextRevision(generation_);
   if (CanRedo()) {

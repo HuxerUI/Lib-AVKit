@@ -101,8 +101,6 @@ ResourceCatalog::PagData::PagData(RawAsset source, PagMetadata value)
 MaskSequenceData::MaskSequenceData(std::vector<MaskImage> images, media::MediaTimestamp interval)
     : frames(std::move(images)), frame_interval(interval) {}
 
-ResourceCatalog::EditTemplateData::EditTemplateData(EditTemplateRecipe value) : metadata(std::move(value)) {}
-
 void ResourceCatalog::Register(ResourceRef reference, File file) {
   Insert(std::move(reference), std::make_shared<FileData>(std::move(file)));
 }
@@ -239,9 +237,16 @@ void ResourceCatalog::Register(ResourceRef reference, MaskSequenceData sequence)
   Insert(std::move(reference), std::make_shared<MaskSequenceData>(std::move(sequence)));
 }
 
-void ResourceCatalog::Register(ResourceRef reference, EditTemplateRecipe recipe) {
-  recipe.reference = reference;
-  Insert(std::move(reference), std::make_shared<EditTemplateData>(std::move(recipe)));
+void ResourceCatalog::Register(ResourceRef reference, SceneTemplate source) {
+  Insert(std::move(reference), std::make_shared<SceneTemplateData>(std::move(source)));
+}
+
+void ResourceCatalog::Register(ResourceRef reference, CompositionData source) {
+  Insert(std::move(reference), std::make_shared<CompositionData>(std::move(source)));
+}
+
+void ResourceCatalog::RemoveComposition(const ResourceRef& reference) {
+  if (Find<CompositionData>(reference)) entries_.erase(reference);
 }
 
 InputStream ResourceCatalog::OpenRead(const ResourceRef& reference) const {
@@ -269,6 +274,11 @@ void ResourceCatalog::Insert(ResourceRef reference, std::shared_ptr<const Resour
 const ResourceData* ResourceCatalog::Lookup(const ResourceRef& reference) const {
   const auto found = entries_.find(reference);
   return found == entries_.end() ? nullptr : found->second.get();
+}
+
+std::shared_ptr<const ResourceData> ResourceCatalog::FindRecord(const ResourceRef& reference) const {
+  const auto found = entries_.find(reference);
+  return found == entries_.end() ? nullptr : found->second;
 }
 
 const ResourceCatalog::FileData* ResourceCatalog::FindFileData(const ResourceRef& reference) const {
@@ -327,8 +337,8 @@ void ResourceInputs::RegisterResource(ResourceRef reference, MaskSequenceData se
   Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(sequence)); });
 }
 
-void ResourceInputs::RegisterResource(ResourceRef reference, EditTemplateRecipe recipe) {
-  Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(recipe)); });
+void ResourceInputs::RegisterResource(ResourceRef reference, SceneTemplate source) {
+  Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(source)); });
 }
 
 void ResourceInputs::ConfigureModel(ResourceRef reference, NcnnModelKind kind, ResourceRef parameters, ResourceRef weights) {

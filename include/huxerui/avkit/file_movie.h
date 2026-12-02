@@ -3,8 +3,8 @@
 /// @file
 /// @brief File import, per-track decode cursors, and staged MP4 output.
 ///
-/// Link HuxerUI::AVKit. The file reader selects one supported SDR video track and an optional mono or stereo
-/// audio track. Movie ranges and decoded PTS use the file's presentation clock.
+/// Link HuxerUI::AVKit. The file reader selects one supported SDR video track and an optional audio track.
+/// Movie ranges and decoded PTS use the file's presentation clock.
 
 #include <cstdint>
 #include <functional>
@@ -38,7 +38,7 @@ struct MovieAsset {
   media::MediaPresentationRange audio_range;
   /// End of the selected presentation timeline.
   media::MediaTimestamp end;
-  /// Decoded PCM format or the default mix format when audio is absent.
+  /// PCM at the decoded sample rate and channel layout, or the default mix format when audio is absent.
   media::AudioFormat pcm;
 
   /// @brief Reports whether the file has a selected audio track.
