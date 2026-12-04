@@ -1,9 +1,7 @@
 #include <huxerui/avkit/asset_sampling.h>
 
 #include <algorithm>
-#include <filesystem>
 #include <cstring>
-#include <list>
 #include <numeric>
 #include <stdexcept>
 #include <type_traits>
@@ -11,9 +9,8 @@
 #include <huxerui/external_texture.h>
 #include <huxerui/avkit/timeline.h>
 
-#include "project/project_internal.h"
+#include "media/asset_cache.h"
 #include "project/resource_catalog.h"
-#include "media/audio_beats.h"
 #include "media/image_asset.h"
 #include "support/cancellation.h"
 #include "support/media_time.h"
@@ -22,50 +19,18 @@ namespace huxerui::avkit {
 namespace {
 
 using namespace media;
+using detail::AssetFileStamp;
+using detail::AssetVersion;
+using detail::Cache;
+using detail::CheckVersion;
+using detail::InspectFile;
+using detail::ResolveAssetVersion;
 using detail::Add;
 using detail::AtScale;
 using detail::Before;
 using detail::CheckCancelled;
 using detail::Difference;
 using detail::ExactTicks;
-
-struct AssetFileStamp {
-  std::uint64_t size;
-  std::optional<std::filesystem::file_time_type> modified;
-
-  bool operator==(const AssetFileStamp&) const = default;
-};
-
-AssetFileStamp InspectFile(const File& file) {
-  const auto info = file.Stat();
-  if (!info.Succeeded() || info.Value().type != FileType::File)
-    throw std::runtime_error("Cannot sample unavailable timeline asset: " + file.Path());
-  const auto path = file.Path();
-  std::error_code error;
-  // Compare file-clock timestamps without repeatedly converting them to the system clock.
-  const auto modified = std::filesystem::last_write_time(
-      std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size())), error);
-  return {info.Value().size, error ? std::nullopt : std::optional{modified}};
-}
-
-struct AssetVersion {
-  std::shared_ptr<const AssetSource> media;
-  AssetFileStamp stamp;
-
-  bool operator==(const AssetVersion&) const = default;
-};
-
-AssetVersion Resolve(const ProjectSnapshot& project, const ResourceRef& resource, std::uint32_t track, TrackKind kind) {
-  const auto media = project.FindAsset(resource);
-  if (!media) throw std::invalid_argument("Unknown media resource: " + resource.key);
-  if (detail::FindSourceTrack(*media, track).kind != kind) throw std::invalid_argument("Incorrect sampling track kind");
-  return {media, InspectFile(media->file)};
-}
-
-void CheckVersion(const AssetVersion& version, std::stop_token stop) {
-  CheckCancelled(stop);
-  if (InspectFile(version.media->file) != version.stamp) throw std::runtime_error("Asset changed during timeline sampling");
-}
 
 struct ThumbnailKey {
   AssetVersion version;
@@ -171,25 +136,6 @@ struct BucketKey {
   bool operator==(const BucketKey&) const = default;
 };
 
-template<class Key, class Value, std::size_t Limit>
-class Cache {
-public:
-  std::optional<Value> Find(const Key& key) {
-    const auto entry = std::ranges::find_if(entries_, [&](const auto& item) { return item.first == key; });
-    if (entry == entries_.end()) return std::nullopt;
-    entries_.splice(entries_.begin(), entries_, entry);
-    return entries_.front().second;
-  }
-
-  void Put(Key key, Value value) {
-    entries_.emplace_front(std::move(key), std::move(value));
-    if (entries_.size() > Limit) entries_.pop_back();
-  }
-
-private:
-  std::list<std::pair<Key, Value>> entries_;
-};
-
 void Include(WaveformPeak& peak, float sample) {
   peak.minimum = std::min(peak.minimum, sample);
   peak.maximum = std::max(peak.maximum, sample);
@@ -245,7 +191,7 @@ struct AssetSampler::Impl {
     if (!make_thumbnail || !request.size.width || !request.size.height)
       throw std::invalid_argument("Thumbnail needs an image adapter and size");
     const auto track = *request.track;
-    const auto version = Resolve(project, request.asset, track, TrackKind::Video);
+    const auto version = ResolveAssetVersion(project, request.asset, track, TrackKind::Video);
     if (version.media->still_image) {
       ThumbnailStrip result(request.source_times.size());
       if (result.empty()) return result;
@@ -345,7 +291,7 @@ struct AssetSampler::Impl {
 
   Waveform ReadWaveform(const ProjectSnapshot& project, const WaveformRequest& request, std::stop_token stop) {
     CheckCancelled(stop);
-    const auto version = Resolve(project, request.asset, request.track, TrackKind::Audio);
+    const auto version = ResolveAssetVersion(project, request.asset, request.track, TrackKind::Audio);
     const auto movie = ImportMovieAudio(version.media->file);
     const auto rate = movie.pcm.sample_rate, channels = movie.pcm.ChannelCount();
     if (movie.audio.id != request.track || Before(request.source_range.start, movie.audio_range.start) ||
@@ -434,26 +380,11 @@ struct AssetSampler::Impl {
     return left;
   }
 
-  std::vector<MediaTimestamp> ReadBeats(const ProjectSnapshot& project, const ResourceRef& asset,
-                                       std::uint32_t track, std::stop_token stop) {
-    CheckCancelled(stop);
-    const auto version = Resolve(project, asset, track, TrackKind::Audio);
-    const auto key = std::pair{version, track};
-    if (auto cached = beats.Find(key)) return std::move(*cached);
-    const auto movie = ImportMovieAudio(version.media->file);
-    if (movie.audio.id != track) throw std::invalid_argument("Audio track changed after import");
-    auto result = detail::AnalyzeBeats(movie, policy, stop);
-    CheckVersion(version, stop);
-    beats.Put(key, result);
-    return result;
-  }
-
   MakeThumbnail make_thumbnail;
   CodecPolicy policy;
   Cache<ThumbnailKey, std::optional<Thumbnail>, 96> thumbnails;
   Cache<CompositionThumbnailKey, Thumbnail, 96> composition_thumbnails;
   Cache<BucketKey, std::vector<WaveformPeak>, 4096> buckets;
-  Cache<std::pair<AssetVersion, std::uint32_t>, std::vector<MediaTimestamp>, 8> beats;
 };
 
 AssetSampler::AssetSampler(MakeThumbnail make_thumbnail, CodecPolicy policy)
@@ -480,11 +411,6 @@ bool AssetSampler::SameThumbnailSource(const ProjectSnapshot& before, const Proj
 
 Waveform AssetSampler::ReadWaveform(const ProjectSnapshot& project, const WaveformRequest& request, std::stop_token stop) {
   return impl_->ReadWaveform(project, request, stop);
-}
-
-std::vector<MediaTimestamp> AssetSampler::ReadBeats(const ProjectSnapshot& project, const ResourceRef& asset,
-                                                   std::uint32_t track, std::stop_token stop) {
-  return impl_->ReadBeats(project, asset, track, stop);
 }
 
 } // namespace huxerui::avkit

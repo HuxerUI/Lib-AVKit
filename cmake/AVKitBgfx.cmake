@@ -152,6 +152,7 @@ function(avkit_compile_shader name stage profile suffix)
                     "${avkit_shader_dir}/${name}.sc"
                     "${avkit_shader_dir}/varying.def.sc"
                     "${avkit_shader_dir}/avkit_color.sh"
+                    "${avkit_shader_dir}/avkit_effect.sh"
                     "${avkit_bgfx_source}/src/bgfx_shader.sh"
             VERBATIM
     )
@@ -202,6 +203,8 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     avkit_compile_shader(avkit_vs_composite vertex 430 _gl)
     avkit_compile_shader(avkit_fs_composite fragment 430 _gl)
     avkit_compile_shader(avkit_fs_masked_blend fragment 430 _gl)
+    avkit_compile_shader(avkit_vs_effect vertex 430 _gl)
+    avkit_compile_shader(avkit_fs_effect fragment 430 _gl)
 elseif (WIN32)
     target_sources(huxerui_avkit PRIVATE platform/windows/src/bgfx_vulkan_backend.cpp)
     target_compile_definitions(bgfx PRIVATE BGFX_CONFIG_RENDERER_VULKAN=1)
@@ -210,3 +213,5 @@ endif ()
 avkit_compile_shader(avkit_vs_composite vertex "${avkit_shader_profile}" "")
 avkit_compile_shader(avkit_fs_composite fragment "${avkit_shader_profile}" "")
 avkit_compile_shader(avkit_fs_masked_blend fragment "${avkit_shader_profile}" "")
+avkit_compile_shader(avkit_vs_effect vertex "${avkit_shader_profile}" "")
+avkit_compile_shader(avkit_fs_effect fragment "${avkit_shader_profile}" "")

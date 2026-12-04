@@ -10,6 +10,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "support/animation.h"
 #include "support/media_time.h"
 
 namespace huxerui::avkit::detail {
@@ -27,7 +28,7 @@ float FeatherAt(const MaskTransition& spec, MediaTimestamp offset) {
   const auto elapsed = Difference(offset, lower.time);
   const auto interval = Difference(upper->time, lower.time);
   const auto fraction = (double(elapsed.ticks) * interval.timescale) / (double(interval.ticks) * elapsed.timescale);
-  return std::lerp(lower.value, upper->value, static_cast<float>(fraction));
+  return std::lerp(lower.value, upper->value, InterpolateProgress(lower.interpolation, static_cast<float>(fraction)));
 }
 
 } // namespace
@@ -51,7 +52,7 @@ void TransitionSystem::update(entityx::EntityManager& entities, entityx::EventMa
     if (!has_picture(link.from) || !has_picture(link.to))
       throw std::runtime_error("Transition requires both source pictures");
     events.emit<TransitionSampleEvent>(entity, link.from, link.to, at, NormalizedProgress(active.elapsed, active.duration));
-    if (entity.has_component<Script>()) continue;
+    if (entity.has_component<Script>() || entity.has_component<RenderEffect>()) continue;
     if (const auto pag = entity.component<PagTransition>()) {
       const auto& metadata = catalog.Get<PagMetadata>(pag->resource);
       if (!metadata.transition_slots) throw std::invalid_argument("A PAG transition needs two named image slots");

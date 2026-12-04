@@ -1,4 +1,5 @@
 #include "project_internal.h"
+#include "support/animation.h"
 #include "support/face_beauty.h"
 
 #include "project/resource_catalog.h"
@@ -116,7 +117,7 @@ void ValidateOverlayParams(const OverlayParams& params, bool attached) {
     Check(std::isfinite(depth->meters) && depth->meters > 0, "Sticker depth must be positive and finite");
   if (const auto& anchor = params.anchor) {
     using enum analysis::TrackedPart;
-    Check(anchor->part == Face || anchor->part == LeftHand || anchor->part == RightHand,
+    Check(anchor->part == Face || anchor->part == LeftHand || anchor->part == RightHand || anchor->part == Body,
           "Sticker needs a supported tracked part");
     Check(!anchor->point.empty() &&
               (!anchor->axis_point || (!anchor->axis_point->empty() && *anchor->axis_point != anchor->point)),
@@ -173,11 +174,10 @@ std::pair<TimelineClip, TimelineClip> DivideClip(const TimelineClip& original, M
   return {std::move(left), std::move(right)};
 }
 
-void ValidateScript(const Script& script, ScriptKind kind, std::optional<media::MediaTimestamp> duration = {}) {
-  Check(script.kind == kind && HasResourceKey(script.resource), "Invalid JavaScript entry point");
-  Check(script.parameters.size() <= 32, "Too many JavaScript parameters");
+void ValidateParameters(std::span<const ScalarParameter> parameters, std::optional<MediaTimestamp> duration = {}) {
+  Check(parameters.size() <= 32, "Too many effect or script parameters");
   std::unordered_set<std::string> names;
-  for (const auto& parameter : script.parameters) {
+  for (const auto& parameter : parameters) {
     Check(!parameter.name.empty() && parameter.name.size() <= 80 && parameter.name.find('\0') == std::string::npos &&
           names.insert(parameter.name).second &&
           std::isfinite(parameter.value), "Invalid or duplicate JavaScript parameter");
@@ -185,18 +185,47 @@ void ValidateScript(const Script& script, ScriptKind kind, std::optional<media::
     for (const auto& key : parameter.keys) {
       Check(key.time.timescale && !Before(key.time, {}) && (!duration || !Before(*duration, key.time)) &&
           (!previous || Before(*previous, key.time)) && std::isfinite(key.value) &&
-          (key.interpolation == Interpolation::Hold || key.interpolation == Interpolation::Linear),
+          detail::ValidInterpolation(key.interpolation),
           "Invalid JavaScript parameter keyframe");
       previous = key.time;
     }
   }
 }
 
+void ValidateScript(const Script& script, ScriptKind kind, std::optional<MediaTimestamp> duration = {}) {
+  Check(script.kind == kind && HasResourceKey(script.resource), "Invalid JavaScript entry point");
+  ValidateParameters(script.parameters, duration);
+}
+
+void ValidateEffect(const RenderEffect& effect, std::optional<MediaTimestamp> duration = {}) {
+  Check(HasResourceKey(effect.program), "An effect needs a program key");
+  ValidateParameters(effect.parameters, duration);
+}
+
+void ValidateEffectInstance(const EffectInstance& instance) {
+  if (instance.range != TimeRange{}) ValidateRange(instance.range);
+  Check(instance.offset.timescale && !Before(instance.offset, {}), "Invalid clip effect offset");
+  ValidateEffect(instance.effect);
+}
+
+void ValidateMotion(const TransformAnimation2D& motion) {
+  Check(motion.offset.timescale && !Before(motion.offset, {}), "Invalid motion curve offset");
+  Check(Rect{0, 0, 1, 1}.Contains(motion.scale_anchor), "Invalid scale anchor");
+  std::optional<MediaTimestamp> previous;
+  for (const auto& key : motion.keys) {
+    Check(key.time.timescale && !Before(key.time, {}) && (!previous || Before(*previous, key.time)) &&
+          key.value.Validate() && detail::ValidInterpolation(key.interpolation),
+          "Invalid transform keyframe");
+    previous = key.time;
+  }
+}
+
 void ValidateTransition(const TransitionSpec& spec) {
   ValidateRange(spec.range);
   const auto duration = Difference(spec.range.end, spec.range.start);
-  if (const auto* script = std::get_if<Script>(&spec.effect)) {
-    ValidateScript(*script, ScriptKind::Transition, duration);
+  if (const auto* program = std::get_if<ProgramTransition>(&spec.effect)) {
+    ValidateEffect(program->effect, duration);
+    if (program->script) ValidateScript(*program->script, ScriptKind::Transition, duration);
     return;
   }
   if (const auto* animation = std::get_if<PagTransition>(&spec.effect)) {
@@ -211,7 +240,7 @@ void ValidateTransition(const TransitionSpec& spec) {
   for (const auto& key : mask.feather_keys) {
     Check(key.time.timescale && !Before(key.time, {}) && !Before(duration, key.time) &&
           (!previous || Before(*previous, key.time)), "Transition keys must increase within the local duration");
-    Check(coverage(key.value) && (key.interpolation == Interpolation::Hold || key.interpolation == Interpolation::Linear),
+    Check(coverage(key.value) && detail::ValidInterpolation(key.interpolation),
           "Invalid transition feather key");
     previous = key.time;
   }
@@ -271,6 +300,26 @@ Rect FitCanvasAspect(Rect bounds, PixelSize canvas, Size source) {
   const auto width = std::min(bounds.width, bounds.height * ratio);
   const auto height = width / ratio;
   return {bounds.x + (bounds.width - width) / 2, bounds.y + (bounds.height - height) / 2, width, height};
+}
+
+Transform2D TransformAnimation2D::Sample(media::MediaTimestamp local) const {
+  if (keys.empty()) return {};
+  local = Add(local, offset);
+  const auto upper = std::ranges::upper_bound(keys, local, Before, &Keyframe<Transform2D>::time);
+  if (upper == keys.begin()) return upper->value;
+  const auto& before = *(upper - 1);
+  if (upper == keys.end() || before.interpolation == Interpolation::Hold) return before.value;
+  const auto elapsed = Difference(local, before.time), duration = Difference(upper->time, before.time);
+  const auto progress = static_cast<float>(double(elapsed.ticks) * duration.timescale /
+                                          (double(duration.ticks) * elapsed.timescale));
+  const auto eased = detail::InterpolateProgress(before.interpolation, progress);
+  const auto blend = [eased](float a, float b) { return std::lerp(a, b, eased); };
+  const auto& a = before.value;
+  const auto& b = upper->value;
+  return {{blend(a.translation.x, b.translation.x), blend(a.translation.y, b.translation.y)},
+          {blend(a.scale.width, b.scale.width), blend(a.scale.height, b.scale.height)},
+          blend(a.rotation_degrees, b.rotation_degrees),
+          {blend(a.pivot.x, b.pivot.x), blend(a.pivot.y, b.pivot.y)}};
 }
 
 Size SourceCrop::RotatedSize(Size source) const {
@@ -374,6 +423,13 @@ std::uint64_t ValidateProject(const ProjectSnapshot& snapshot) {
     media::MediaTimestamp earlier_end;
     for (const auto& clip : track.clips) {
       unique_id(clip.id);
+      Check(track.kind == TrackKind::Video || (clip.effects.entries.empty() && clip.motion.keys.empty()),
+            "Picture effects and motion require a visual clip");
+      ValidateMotion(clip.motion);
+      for (const auto& effect : clip.effects.entries) {
+        unique_id(effect.id);
+        ValidateEffectInstance(effect);
+      }
       Check(clip.name.size() <= 80 && clip.name.find('\0') == std::string::npos, "Invalid clip Entity name");
       const auto& source = clip.placement.source;
       const auto& timeline = clip.placement.timeline;
@@ -726,6 +782,28 @@ EditTarget ProjectEdit::Split(EditTarget target, MediaTimestamp at) {
   auto [left, right] = DivideClip(original, at);
   const ClipId right_id{AllocateId()};
   right.id = right_id;
+  right.motion.offset = Add(original.motion.offset, elapsed);
+  left.effects.entries.clear();
+  right.effects.entries.clear();
+  for (const auto& effect : original.effects.entries) {
+    const bool whole = effect.range == TimeRange{};
+    const bool left_visible = whole || Before(effect.range.start, elapsed);
+    if (left_visible) {
+      auto first = effect;
+      if (!whole) first.range.end = std::min(effect.range.end, elapsed, Before);
+      left.effects.entries.push_back(std::move(first));
+    }
+    if (whole || Before(elapsed, effect.range.end)) {
+      auto second = effect;
+      if (left_visible) {
+        second.id = {AllocateId()};
+        second.offset = Add(effect.offset, whole ? elapsed : Difference(elapsed, effect.range.start));
+      }
+      if (!whole) second.range = {Difference(std::max(effect.range.start, elapsed, Before), elapsed),
+                                  Difference(effect.range.end, elapsed)};
+      right.effects.entries.push_back(std::move(second));
+    }
+  }
   left.stickers = Overlays{};
   right.stickers = Overlays{};
   original.stickers.ForEach([&](const auto& sticker) {
@@ -965,6 +1043,51 @@ InstanceId ProjectEdit::SetTransition(ClipId from, ClipId to, TransitionSpec spe
   return id;
 }
 
+InstanceId ProjectEdit::SetTransition(ClipId from, ClipId to, TimeRange range, ProgramTransition program) {
+  return SetTransition(from, to, {range, std::move(program)});
+}
+
+InstanceId ProjectEdit::AddEffect(ClipId clip, TimeRange range, RenderEffect effect) {
+  return AppendEffect(clip, {.range = range, .effect = std::move(effect)});
+}
+
+InstanceId ProjectEdit::AppendEffect(ClipId clip, EffectInstance effect) {
+  const auto* track = FindClipTrack(draft_, clip);
+  Check(track && track->kind == TrackKind::Video, "A picture effect requires a visual clip");
+  ValidateEffectInstance(effect);
+  const InstanceId id{AllocateId()};
+  effect.id = id;
+  Clip(clip).effects.entries.push_back(std::move(effect));
+  return id;
+}
+
+void ProjectEdit::SetEffectParameters(InstanceId id, std::vector<ScalarParameter> parameters) {
+  const auto transition = std::ranges::find(draft_.transitions, id, &TransitionInstance::id);
+  if (transition != draft_.transitions.end()) {
+    auto* program = std::get_if<ProgramTransition>(&transition->spec.effect);
+    Check(program != nullptr, "The transition needs an effect program");
+    ValidateParameters(parameters, Difference(transition->spec.range.end, transition->spec.range.start));
+    program->effect.parameters = std::move(parameters);
+    return;
+  }
+  ValidateParameters(parameters);
+  for (auto& track : draft_.tracks)
+    for (auto& clip : track.clips) {
+      const auto effect = std::ranges::find(clip.effects.entries, id, &EffectInstance::id);
+      if (effect == clip.effects.entries.end()) continue;
+      effect->effect.parameters = std::move(parameters);
+      return;
+    }
+  throw std::invalid_argument("Unknown effect instance");
+}
+
+void ProjectEdit::SetTransformAnimation(ClipId clip, TransformAnimation2D motion) {
+  const auto* track = FindClipTrack(draft_, clip);
+  Check(track && track->kind == TrackKind::Video, "Picture motion requires a visual clip");
+  ValidateMotion(motion);
+  Clip(clip).motion = std::move(motion);
+}
+
 void ProjectEdit::SetTransitionRange(InstanceId instance, TimeRange range) {
   ValidateRange(range);
   auto& spec = Find(draft_.transitions, instance, "Unknown transition instance").spec;
@@ -975,11 +1098,13 @@ void ProjectEdit::SetTransitionRange(InstanceId instance, TimeRange range) {
     for (auto& key : keys) key.time = detail::Retime(key.time, before, after);
     mask->feather_keys = std::move(keys);
   }
-  if (auto* script = std::get_if<Script>(&spec.effect); script && before != after) {
-    auto parameters = script->parameters;
-    for (auto& parameter : parameters)
-      for (auto& key : parameter.keys) key.time = detail::Retime(key.time, before, after);
-    script->parameters = std::move(parameters);
+  if (auto* program = std::get_if<ProgramTransition>(&spec.effect); program && before != after) {
+    const auto retime = [&](auto& parameters) {
+      for (auto& parameter : parameters)
+        for (auto& key : parameter.keys) key.time = detail::Retime(key.time, before, after);
+    };
+    retime(program->effect.parameters);
+    if (program->script) retime(program->script->parameters);
   }
   spec.range = range;
 }

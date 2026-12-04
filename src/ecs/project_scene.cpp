@@ -90,6 +90,8 @@ private:
     auto layer = AddLayer(clip.destination, blend, clip.rotation_degrees, clip.name);
     layer.assign<ClipId>(clip.id);
     layer.assign<TimeRange>(clip.placement.timeline);
+    if (!clip.motion.keys.empty()) layer.assign<TransformAnimation2D>(clip.motion);
+    if (!clip.effects.entries.empty()) layer.assign<EffectStack>(clip.effects);
     if (clip.voice_effect) layer.assign<VoiceEffect>(*clip.voice_effect);
     layer.assign<ClipFit>(clip.fill, match_source);
     if (composition) {
@@ -113,7 +115,7 @@ private:
       if (instance.params.anchor) {
         anchor = scene.CreateEntity();
         scene.SetSpatialParent(anchor, layer);
-        entity.assign<LandmarkAttachment>(anchor, *instance.params.anchor);
+        entity.assign<FollowLandmarks>(anchor, *instance.params.anchor);
       }
       scene.SetSpatialParent(entity, anchor ? anchor : layer);
       entity.assign<ClipAttachment>(layer);
@@ -180,7 +182,14 @@ private:
     auto layer = AddLayer({0, 0, 1, 1}, render::Blend::PremultipliedOver);
     layer.assign<TransitionLink>(from, to, from_root, to_root);
     layer.assign<TimeRange>(transition.spec.range);
-    std::visit([&](const auto& effect) { layer.assign<std::decay_t<decltype(effect)>>(effect); }, transition.spec.effect);
+    if (const auto* program = std::get_if<ProgramTransition>(&transition.spec.effect)) {
+      layer.assign<RenderEffect>(program->effect);
+      if (program->script) layer.assign<Script>(*program->script);
+    } else if (const auto* mask = std::get_if<MaskTransition>(&transition.spec.effect)) {
+      layer.assign<MaskTransition>(*mask);
+    } else {
+      layer.assign<PagTransition>(std::get<PagTransition>(transition.spec.effect));
+    }
     layer.assign<InstanceId>(transition.id);
   }
 

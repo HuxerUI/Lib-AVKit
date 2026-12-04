@@ -20,7 +20,7 @@ enum class CapturePhase { Ready, Recording, Paused, Review };
 enum class CameraSource { Front, Rear, Unavailable };
 enum class Microphone { Input, Muted, Denied };
 enum class CanvasRatio { Portrait, Landscape, Square };
-enum class TransitionKind { Mask, Pag, Script };
+enum class TransitionKind { Mask, Pag, Program };
 
 struct PackageEntry {
   /// Path relative to the template directory.
@@ -68,7 +68,7 @@ struct Studio {
   std::size_t current{1};
   Workspace workspace{Workspace::Library};
   Panel panel{Panel::Preview};
-  std::string selected{"subject"}, selected_entity, component, script_resource;
+  std::string selected{"subject"}, selected_entity, component, script_resource, program_resource;
   /// Incoming clip key when a transition dialog was opened from a specific cut.
   std::string transition_cut;
   /// Cut inspector to restore after creating a script. An empty key represents a new transition.
@@ -132,6 +132,10 @@ const huxerui::avkit::SceneTemplate::MediaSlot* FindMediaSlot(const huxerui::avk
 std::vector<TransitionCut> TransitionCuts(const huxerui::avkit::SceneTemplate& source,
                                          std::string_view ignored = {});
 std::optional<TransitionKind> TransitionKindOf(const huxerui::avkit::SceneDefinition& scene, std::string_view key);
+void AssignTransition(huxerui::avkit::SceneDefinition& scene, const std::string& entity, TransitionKind kind,
+                      const huxerui::avkit::ResourceRef& resource, float feather, bool inverted,
+                      const huxerui::avkit::ResourceRef& controller,
+                      const std::vector<huxerui::avkit::ScalarParameter>& parameters);
 std::vector<std::string_view> OverlayKeys(const huxerui::avkit::SceneDefinition& scene);
 std::string_view TrialMediaPath(const Session& session, std::string_view slot);
 int SampleForSlot(const Session& session, std::string_view slot, std::size_t visual_index);

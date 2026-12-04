@@ -35,6 +35,19 @@ inline Affine2D UvRect(Rect rect) {
   return {rect.width, 0, 0, rect.height, rect.x, rect.y};
 }
 
+inline Size CropAperture(const SourceCrop& crop, Size source) {
+  const auto extent = crop.RotatedSize(source);
+  return {extent.width * crop.area.width, extent.height * crop.area.height};
+}
+
+inline Affine2D CropToCover(Affine2D draw_to_source, Size aperture, PixelSize canvas, Rect bounds) {
+  const auto destination_aspect = (canvas.width * bounds.width) / (canvas.height * bounds.height);
+  const auto aperture_aspect = aperture.width / aperture.height;
+  const auto width = std::min(1.0F, destination_aspect / aperture_aspect);
+  const auto height = std::min(1.0F, aperture_aspect / destination_aspect);
+  return Compose(draw_to_source, UvRect({(1 - width) / 2, (1 - height) / 2, width, height}));
+}
+
 inline Affine2D LocalMatrix(const Transform2D& placement, PixelSize canvas) {
   const Rect bounds{placement.translation.x, placement.translation.y, placement.scale.width, placement.scale.height};
   if (placement.rotation_degrees == 0) return UvRect(bounds);

@@ -69,6 +69,8 @@ public:
   void Register(ResourceRef reference, RawAsset asset);
 
   void Register(ResourceRef reference, ScriptData script);
+  void Register(ResourceRef reference, ShaderData shader);
+  void Register(ResourceRef reference, EffectProgramData program);
 
   /// @brief Registers a local PAG file and its metadata under one key.
   /// @param reference Key unique in the catalog.
@@ -112,14 +114,15 @@ public:
   template<class T>
     requires (std::same_as<T, PagMetadata> || std::same_as<T, MaskSequenceData> ||
               std::same_as<T, NcnnModelResource> || std::same_as<T, ScriptData> || std::same_as<T, SceneTemplate> ||
-              std::same_as<T, CompositionData>)
+              std::same_as<T, CompositionData> || std::same_as<T, EffectProgramData> || std::same_as<T, ShaderData>)
   const T* Find(const ResourceRef& reference) const {
     const auto* data = Lookup(reference);
     if constexpr (std::same_as<T, PagMetadata>) {
       const auto* entry = dynamic_cast<const PagData*>(data);
       return entry ? &entry->metadata : nullptr;
     } else if constexpr (std::same_as<T, MaskSequenceData> || std::same_as<T, NcnnModelResource> ||
-                         std::same_as<T, ScriptData> || std::same_as<T, CompositionData>) {
+                         std::same_as<T, ScriptData> || std::same_as<T, CompositionData> ||
+                         std::same_as<T, EffectProgramData> || std::same_as<T, ShaderData>) {
       return dynamic_cast<const T*>(data);
     } else {
       const auto* entry = dynamic_cast<const SceneTemplateData*>(data);

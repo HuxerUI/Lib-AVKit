@@ -2,6 +2,7 @@
 #include "workbench_media.h"
 #include "workbench_overlay.h"
 
+#include <huxerui/avkit/asset_analysis.h>
 #include <huxerui/avkit/resources.h>
 #include <huxerui/avkit/template.h>
 #include <huxerui/data.h>
@@ -854,7 +855,7 @@ struct BeatAnalysis {
 
 struct BeatWorker {
   WorkerSequence sequence;
-  AssetSampler sampler{{}, CodecPolicy::Auto};
+  AssetAnalyzer analyzer;
 };
 
 using ClipBeats = std::vector<std::pair<ClipId, std::vector<media::MediaTimestamp>>>;
@@ -1647,7 +1648,7 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
         };
         try {
           auto points = co_await worker->sequence.Run([worker, project, input = *requested_beats](std::stop_token stop) {
-            return worker->sampler.ReadBeats(*project, input.asset, input.track, stop);
+            return worker->analyzer.AnalyzeBeats(*project, input.asset, input.track, stop);
           });
           if (!is_current()) co_return;
           if (points.empty()) context.Notify("未找到稳定拍点");
@@ -2783,17 +2784,18 @@ View WorkbenchEditor(WorkbenchContext context, State<std::optional<WorkbenchPage
     case EditorPanel::Transition:
       if (can_transition) {
         const auto current_transition = std::ranges::find(project->transitions, selection->id, &TransitionInstance::from);
-        const auto* script = current_transition != project->transitions.end()
-            ? std::get_if<Script>(&current_transition->spec.effect) : nullptr;
-        const auto active = script ? std::string_view(script->resource.key) : std::string_view{};
+        const auto* program = current_transition == project->transitions.end() ? nullptr
+            : std::get_if<ProgramTransition>(&current_transition->spec.effect);
         std::vector<View> choices;
         choices.push_back(WorkbenchTool(app::images::icons_transition, "无", theme,
             [choose_transition] { choose_transition(std::nullopt); }, allowed, true,
             current_transition == project->transitions.end()).With(Grow()).Key("none"));
         for (const auto& choice : kWorkbenchTransitions) {
+          const bool active = program && (program->script ? program->script->resource.key == choice.key
+                                                          : !choice.script && program->effect.program.key == choice.program);
           choices.push_back(WorkbenchTool(choice.icon, choice.label, theme,
               [choose_transition, key = choice.key] { choose_transition(ResourceRef{key}); },
-              allowed, true, active == choice.key).With(Grow()).Key(choice.key));
+              allowed, true, active).With(Grow()).Key(choice.key));
         }
         dock = EditorDock(theme, Text("转场", TextRole::Title), close_panel,
             Row(std::move(choices)).With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Center)));

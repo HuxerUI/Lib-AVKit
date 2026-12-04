@@ -80,6 +80,7 @@ struct CompositeShaders {
   std::span<const std::uint8_t> vertex;
   std::span<const std::uint8_t> fragment;
   std::span<const std::uint8_t> masked_fragment;
+  std::span<const std::uint8_t> effect_vertex, effect_fragment;
 };
 
 /// @brief Creates the compositor using the context and texture bridge selected by the platform.

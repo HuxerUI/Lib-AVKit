@@ -169,17 +169,28 @@ struct PagTransitionSample {
   media::MediaTimestamp offset, duration;
 };
 
-/// @brief CPU-evaluated controls for a two-input GPU transition.
-struct ScriptTransitionSample {
-  /// Blend progress in [0, 1]. A zero direction selects crossfade.
-  float progress{};
-  Point direction;
-  /// Soft edge width in normalized wipe coordinates.
-  float softness{};
-  /// Placement of each complete side in normalized canvas coordinates.
-  std::array<Rect, 2> sides{{{0, 0, 1, 1}, {0, 0, 1, 1}}};
+/// @brief Frame-local properties of an effect input in the program's output coordinates.
+struct EffectInputPlacement {
+  /// Maps the input picture's normalized unit rectangle to the program's normalized output coordinates.
+  Affine2D transform;
+  /// Opacity applied when sampling this input, in [0, 1].
+  float opacity{1.0F};
 
-  bool operator==(const ScriptTransitionSample&) const = default;
+  bool operator==(const EffectInputPlacement&) const = default;
+};
+
+/// @brief Evaluated effect program and parameter values for the current project timestamp.
+struct EffectSample {
+  /// Built-in effect program key or registered EffectProgramData to resolve during rendering.
+  ResourceRef program;
+  /// Visual transition progress in [0, 1], including any script override.
+  float progress{};
+  /// Linear position in the original overlap, used for timing and crossfade fallback.
+  float linear_progress{};
+  /// Sampled scalar values keyed by program parameter name. Unspecified values use program defaults.
+  std::vector<std::pair<std::string, float>> params;
+  /// Placement and opacity for the outgoing from picture followed by the incoming to picture.
+  std::array<EffectInputPlacement, 2> sides;
 };
 
 /// @brief How a drawable result is placed and blended into its parent.
@@ -193,7 +204,7 @@ struct NodePlacement {
 /// @brief Operation performed by a render node.
 enum class RenderNodeKind {
   Image, Texture, Pag, Composite, BackgroundReplacement, DepthOcclusion, MaskTransition, PagTransition, FaceBeauty,
-  ScriptTransition, PagComposition,
+  PagComposition, Effect,
 };
 
 /// @brief Base of the operations supported by a render plan.
@@ -440,18 +451,25 @@ struct PagCompositionNode final : RenderNode {
   std::optional<SourceSampling> sampling;
 };
 
-/// @brief Mixes two isolated compositions with evaluated script controls.
-struct ScriptTransitionNode final : RenderNode {
-  /// @param children Outgoing and incoming compositions, respectively.
-  /// @param effect Evaluated blend progress and side placements.
-  /// @param layout Placement of the mixed result in its parent.
-  ScriptTransitionNode(std::array<CompositeNode, 2> children, ScriptTransitionSample effect, NodePlacement layout = {})
-      : sides(std::move(children)), sample(effect), placement(layout) {}
+/// @brief Composites named render subtrees as inputs to a GPU effect program.
+/// During frame preparation, an unavailable program or shader preserves the source of a filter or
+/// falls back to a linear crossfade for a transition.
+struct EffectNode final : RenderNode {
+  /// @brief One input picture rendered into composition coordinates.
+  struct Input {
+    /// Picture slot declared by the effect program: source, from, or to.
+    std::string name;
+    /// Nonempty subtree that supplies the picture at the composition extent.
+    std::unique_ptr<const RenderNode> picture;
+  };
 
-  RenderNodeKind Kind() const noexcept override { return RenderNodeKind::ScriptTransition; }
+  RenderNodeKind Kind() const noexcept override { return RenderNodeKind::Effect; }
 
-  std::array<CompositeNode, 2> sides;
-  ScriptTransitionSample sample;
+  /// Program and control values evaluated for this frame.
+  EffectSample sample;
+  /// One source input for a filter, or the from and to inputs for a transition.
+  std::vector<Input> inputs;
+  /// Position, blend mode, and opacity of the program result in the parent target.
   NodePlacement placement;
 };
 
@@ -461,8 +479,9 @@ struct RenderPlan {
   ImageInfo target;
   /// Full-canvas composite. Children can cover any portion of it.
   CompositeNode root;
-  /// @brief Retains input resources for a directly authored plan that references PAG or masks.
-  /// @param resources Registered inputs needed by nodes in this plan.
+
+  /// @brief Retains input resources for a directly authored plan with resource-backed nodes.
+  /// @param resources Registered inputs needed by the plan, including PAG, masks, and effect programs or shaders.
   void SetResources(const ResourceInputs& resources);
 
 private:

@@ -55,6 +55,115 @@ struct ScriptData final : ResourceData {
   std::string source;
 };
 
+/// @brief Platform and graphics backend targeted by an offline-compiled shader binary.
+enum class ShaderTarget { MetalMacOS, MetalIOS, GLESAndroid, WebGL, D3D11, Vulkan, OpenGL };
+
+/// @brief Offline-compiled shader stages implementing one effect pass.
+/// All profiles must expose the same ordered texture slots and scalar uniforms.
+/// Built-in passes use AVKit's registered keys and can be referenced directly from an effect program.
+/// See "Built-in programs and passes" in docs/architecture.md for their slots, parameters, and input formats.
+struct ShaderData final : ResourceData {
+  /// @brief Compiled stages for one platform and graphics backend.
+  struct Binary {
+    /// Target selected by the compositor when preparing the pass.
+    ShaderTarget profile;
+    /// Optional vertex shader. An empty payload selects the AVKit effect vertex shader.
+    Bytes vertex;
+    /// Required fragment shader that writes the pass output in premultiplied RGBA.
+    Bytes fragment;
+  };
+
+  /// One to four unique texture slot names in sampler order, starting at slot zero.
+  std::vector<std::string> inputs;
+  /// Up to sixteen unique scalar uniform names in packed uniform order.
+  std::vector<std::string> parameters;
+  /// At least one binary, with a single entry per profile.
+  std::vector<Binary> binaries;
+
+  /// @brief Loads an ABI v1 shader asset and retains its compiled stages.
+  /// @param manifest Local JSON file with embedded stages or stage paths relative to its directory.
+  /// @return Shader interface and retained binaries for registration through ResourceInputs.
+  /// @throws std::invalid_argument If the manifest, profile, or shader binary is invalid.
+  /// @throws std::runtime_error If a required file cannot be read.
+  static ShaderData Load(const File& manifest);
+};
+
+/// @brief Reusable recipe for processing one picture or compositing a transition pair.
+/// A pass runs one GPU operation and writes one picture at the composition extent. Later passes
+/// can read that picture by the producing pass's name. The output field selects the program's result.
+/// The pass graph uses normalized UV coordinates and premultiplied RGBA picture outputs.
+/// See "Built-in programs and passes" in docs/architecture.md for built-in program keys and defaults.
+struct EffectProgramData final : ResourceData {
+  /// @brief One named scalar control exposed to effect instances.
+  struct Parameter {
+    /// Unique program parameter name used by RenderEffect::parameters and pass mappings.
+    std::string name;
+    /// Finite default value used when the instance has no override for this parameter.
+    float default_value{};
+  };
+
+  /// @brief Named mapping from a shader slot to a source in the program.
+  struct SlotMapping {
+    /// Texture slot in Pass::inputs or scalar uniform name in Pass::uniforms.
+    std::string slot;
+    /// In Pass::inputs, a program picture input, declared resource alias, or preceding pass name.
+    /// In Pass::uniforms, the name of a program parameter whose sampled value supplies the uniform.
+    std::string source;
+  };
+
+  /// @brief One GPU operation and the named inputs that supply it.
+  struct Pass {
+    /// Unique output name in this program. Referenced by later passes and serialized as id.
+    std::string name;
+    /// Built-in pass key such as builtin/shader/blur, or the key of registered ShaderData.
+    ResourceRef shader;
+    /// Texture mappings. Bind each declared shader slot exactly once, with up to four slots.
+    std::vector<SlotMapping> inputs;
+    /// Maps shader uniforms to program parameters. Serialized as parameters. Unmapped uniforms receive zero.
+    /// For example, {"radius", "blurRadius"} reads the program control blurRadius into the shader's radius uniform.
+    std::vector<SlotMapping> uniforms;
+  };
+
+  /// Scene picture inputs. Use source for a filter or from and to for a transition.
+  std::vector<std::string> inputs;
+  /// Up to thirty-two unique scalar controls shared by all passes in this program.
+  std::vector<Parameter> parameters;
+  /// Program-local aliases for registered images or mask sequences. Mask sequences follow effect progress.
+  std::vector<std::pair<std::string, ResourceRef>> resources;
+  /// One to eight passes in execution order. Each pass can reference only earlier pass outputs.
+  std::vector<Pass> passes;
+  /// Name of the pass whose picture is returned to the compositor.
+  std::string output;
+
+  /// @brief Lists the reserved keys for ready-to-use effect programs.
+  /// @return Built-in keys in lexical order.
+  static std::vector<ResourceRef> BuiltinKeys();
+
+  /// @brief Looks up a built-in graph and its declared parameters.
+  /// @param key Reserved program key, such as builtin/page-turn.
+  /// @return Immutable graph with process lifetime, or null for an unknown key.
+  static const EffectProgramData* FindBuiltin(const ResourceRef& key);
+
+  /// @brief Loads an effect program graph from a local JSON file.
+  /// @param manifest File containing the program inputs, parameters, passes, and output.
+  /// @return Graph ready for registration through ResourceInputs.
+  /// @throws std::invalid_argument If the graph or JSON is invalid.
+  /// @throws std::runtime_error If the file cannot be read.
+  static EffectProgramData Load(const File& manifest);
+
+  /// @brief Parses and checks the graph's structure and references within the graph.
+  /// The compositor resolves shader and texture resource keys and checks shader slots when preparing the frame.
+  /// @param json UTF-8 program definition with named passes and an output pass.
+  /// @return Validated graph ready for registration.
+  /// @throws std::invalid_argument If the graph or JSON is invalid.
+  static EffectProgramData FromJson(std::string_view json);
+
+  /// @brief Validates and serializes this graph using resource keys.
+  /// @return UTF-8 JSON accepted by FromJson and Load.
+  /// @throws std::invalid_argument If this graph is invalid.
+  std::string ToJson() const;
+};
+
 /// @brief Ordered coverage frames sampled by a clip effect or transition.
 struct MaskSequenceData final : ResourceData {
   MaskSequenceData() = default;
@@ -101,6 +210,16 @@ public:
   /// @param reference Unique logical resource key.
   /// @param script Source retained by the resource catalog.
   void RegisterResource(ResourceRef reference, ScriptData script);
+
+  /// @brief Registers a backend-independent shader key and its compiled targets.
+  /// @param reference Unique shader key used by effect passes. AVKit reserves its built-in pass keys.
+  /// @param shader Shader interface and offline-compiled payloads retained by the catalog.
+  void RegisterResource(ResourceRef reference, ShaderData shader);
+
+  /// @brief Registers an effect program that can be shared by multiple instances.
+  /// @param reference Unique program key used by RenderEffect components. AVKit reserves its built-in program keys.
+  /// @param program Ordered graph whose referenced resources share this catalog.
+  void RegisterResource(ResourceRef reference, EffectProgramData program);
 
   /// @brief Reads and registers a JavaScript module from a file.
   /// @param reference Unique logical resource key.

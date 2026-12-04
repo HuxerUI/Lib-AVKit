@@ -31,8 +31,10 @@ authoring documents across launches. The inspector, trial, and publish flows all
 In **Resources**, use the add menu to import a JavaScript module or start with an `onTransition` example.
 Open a script resource in CodeEditor to edit its source. In sequential and beat-cut templates, click the cut between
 two video clips on the authoring timeline to add, edit, or remove its transition. Choose an animated mask sequence,
-a PAG asset with outgoing and incoming image slots, or a JS script. Designer includes a mask wipe and a PAG dissolve,
-and lists compatible resources declared in the template. The entity add menu also supports choosing the adjacent pair.
+a PAG asset with outgoing and incoming image slots, or a programmable transition. The programmable inspector lists
+built-in and imported transition programs, their scalar values and ordered pass inputs, and an optional JS controller.
+The built-in choices include crossfade, directional wipe, and page-turn. Choose crossfade with a script for a JS-only
+transition. Designer also includes a mask wipe and a PAG dissolve. The entity add menu supports choosing the adjacent pair.
 Enter the requested overlap in milliseconds. Switching the effect preserves the linked clips and requested duration.
 To add a custom PAG transition, import a PAG file from **Resources**, or register one already in the package directory.
 Open **Configure transition layers** in the resource inspector and select two distinct editable image indices for the
@@ -44,10 +46,24 @@ Designer reads the alpha channel when available and otherwise uses 8-bit graysca
 available in the timeline's mask transition selector. Editing the sequence keeps the same resource key and updates
 every cut that uses it.
 
+Use **Resources** to create or import an effect program (`.aveffect` or JSON), or to import a self-contained compiled
+shader pack (`.avshader`). The program opens in CodeEditor. Declare the shader resource key on each pass, connect
+picture sources by name, and map scalar program controls to the shader parameters. The transition selector accepts
+programs with `from` and `to` picture inputs.
+
 In a beat cut, the overlap is centered on the assigned cut beat. Short media handles shorten both sides equally, and a
 missing handle gives a hard cut. The Trial inspector shows requested and actual durations for the assembled material.
 Trial preview and export use the same assembled project. Edit explicit transition intervals through the component
 inspector and the clip linking dialog.
+
+Add **2D motion** (`TransformAnimation2D`) to a video or image entity to author keyframes. Use the playhead to place
+keys and the inspector to set translation, zoom, rotation, interpolation, a scale anchor, and canvas coverage. Selected
+clip keys appear on the timeline. In **Trial**, select the clip and pause playback to drag its picture on the canvas.
+The motion inspector also works in Trial and stores edits on the template entity. A beat motion can be converted to
+editable keys after assembly. On a real video clip, **Generate person-follow motion** opens an oriented source picture
+for subject selection. Use body models already declared by the package or select the standard ncnn body-and-hand
+model directory. Analysis is cancellable and writes the generated motion to the selected template entity. The stored
+motion plays from its keyframes when the template is saved and opened again.
 
 In **Trial**, use the included pictures or select local videos and images. A replacement soundtrack is analyzed before
 `SceneTemplate::PrepareEdit` produces the editable project. The trial timeline shows the assembly result and, for beat cuts,

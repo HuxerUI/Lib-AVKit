@@ -133,8 +133,8 @@ public:
         value.session.time = time;
         value.session.playing = false;
       }
-      if (event.type != PointerEventType::Down || event.position.y < kRulerHeight || value.workspace != Workspace::Author)
-        return;
+      if (event.type != PointerEventType::Down || event.position.y < kRulerHeight ||
+          (value.workspace != Workspace::Author && value.workspace != Workspace::Trial)) return;
       const auto lane = static_cast<std::size_t>((event.position.y - kRulerHeight) / kLaneHeight);
       const auto& source = value.Current().Template();
       const auto overlays = OverlayKeys(source.scene);
@@ -142,6 +142,8 @@ public:
       if (lane == 0) {
         const auto clip = std::ranges::find_if(assembly.clips, [time](const Clip& item) { return time < item.end; });
         if (clip != assembly.clips.end()) value.selected = clip->entity;
+      } else if (value.workspace != Workspace::Author) {
+        return;
       } else if (lane == 1 && beat) {
         const auto music = std::ranges::find(source.media_slots, source.beat_cut->music_slot, &avkit::SceneTemplate::MediaSlot::name);
         if (music != source.media_slots.end() && !music->entity_keys.empty()) value.selected = music->entity_keys.front();
@@ -322,6 +324,13 @@ void DrawTimeline(PaintContext& paint, Size size, const Context& context, const 
     clip(lane, 0, assembly.duration, key, scene.EntityLabel(key), dark ? Color::Rgb(74, 59, 85) : Color::Rgb(232, 224, 238),
          dark ? Color::Rgb(237, 226, 245) : Color::Rgb(75, 48, 87), 0, beat ? "" : "全程");
   }
+  if (const auto marks = MotionKeyTimes(context, studio, assembly); !marks.empty()) {
+    const auto y = lane_y(0) + kLaneHeight - 8;
+    for (const auto key : marks) {
+      const auto at = x(key);
+      paint.DrawRect({at - 2, y, 4, 4}, palette.primary, CornerRadii{1.0F});
+    }
+  }
   const float head = x(std::clamp(studio.session.time, 0.0, span));
   line(head, 21, head, size.height, palette.primary);
   paint.DrawRect({head - 3, 20, 6, 5}, palette.primary, CornerRadii{1.0F});
@@ -387,7 +396,8 @@ View Viewer(Context context, const Studio& studio, const Assembly& assembly) {
   View picture = canvas;
   if (studio.workspace == Workspace::Trial) {
     if (preview.frame) {
-      picture = Image(preview.frame->texture).Fit(studio.session.fill ? ImageFit::Cover : ImageFit::Contain)
+      picture = MotionCanvas(context, studio, assembly,
+          Image(preview.frame->texture).Fit(studio.session.fill ? ImageFit::Cover : ImageFit::Contain).With(Grow()))
           .With(Grow(), Padding(EdgeInsets{.right = 10, .bottom = 10, .left = 10}));
     } else if (preview.output && context.file_player.Snapshot().status != media::MediaPlayerStatus::Failed) {
       picture = media::VideoSurface(context.file_player, {.fit = studio.session.fill ? ImageFit::Cover : ImageFit::Contain})

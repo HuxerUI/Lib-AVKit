@@ -11,6 +11,7 @@
 #include "render/bgfx/render_lease.h"
 #include "render/bgfx/video_texture_internal.h"
 #include "support/cancellation.h"
+#include "ecs/decoded_image_cache.h"
 
 #include <algorithm>
 #include <list>
@@ -44,11 +45,15 @@ struct Compositor::Impl {
 
   Texture Draw(const RenderPlan& plan, std::span<avkit::detail::TargetLayoutEntry> layouts) {
     if (plan.target != target_) throw std::invalid_argument("The render plan target does not match the compositor");
-    auto compiled = detail::CompileRenderPasses(plan);
+    UpdateResources(plan.resources_);
+    effect_images_.BeginFrame();
+    auto compiled = detail::CompileRenderPasses(plan, resources_,
+        [this](const ResourceRef& key, std::optional<std::uint32_t> frame) {
+          return frame ? effect_images_.LoadMaskFrame(Catalog(), key, *frame) : effect_images_.LoadImage(Catalog(), key);
+        }, [this](const auto& shader) { return detail::PrepareBgfxEffectShader(*backend_, shader); });
     const bool pag_composition = std::ranges::any_of(compiled.passes.offscreen_passes, [](const auto& pass) {
       return pass.pag.has_value();
     });
-    UpdateResources(plan.resources_);
     if (!overlays_) overlays_ = std::make_unique<avkit::detail::PagOverlayRenderer>(*backend_, resources_.get());
     std::vector<Texture> images(compiled.images.size());
     for (std::size_t index = 0; index < compiled.images.size(); ++index) {
@@ -201,6 +206,7 @@ private:
     if (resources_ == resources) return;
     overlays_.reset();
     pag_compositions_.clear();
+    effect_images_ = {};
     resources_ = resources;
   }
 
@@ -240,6 +246,7 @@ private:
   std::list<std::pair<ImagePixels, Texture>> uploaded_;
   std::size_t uploaded_bytes_{};
   std::unordered_map<std::uint64_t, Composition> pag_compositions_;
+  avkit::detail::DecodedImageCache effect_images_;
   std::uint64_t pag_frame_{};
 };
 

@@ -16,7 +16,7 @@ void PagSystem::update(entityx::EntityManager& entities, entityx::EventManager&,
                                                 const LayerLocalTime& time) {
     if (!IsLayerEnabled(layer) || layer.has_component<render::Texture>() || layer.has_component<render::ImagePixels>() ||
         layer.has_component<HiddenLayer>()) return;
-    if (const auto tracking = layer.component<LandmarkAttachment>();
+    if (const auto tracking = layer.component<FollowLandmarks>();
         tracking && (!tracking->anchor || !tracking->anchor.has_component<Affine2D>())) return;
     if (layer.has_component<OcclusionDepth>() && !layer.has_component<DepthOcclusionSample>()) return;
     const auto id = layer.component<InstanceId>();

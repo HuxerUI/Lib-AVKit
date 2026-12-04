@@ -1,6 +1,7 @@
 #pragma once
 
 #include "render/backend.h"
+#include "project/effect_resources.h"
 
 #include <span>
 
@@ -28,7 +29,6 @@ struct MaskedDraw {
   bool inverted;
   Rect mask_region;
   PassImageSlot incoming_image_slot;
-  std::optional<ScriptTransitionSample> script;
 
   bool operator==(const MaskedDraw&) const = default;
 };
@@ -52,6 +52,25 @@ struct DepthDraw {
   bool operator==(const DepthDraw&) const = default;
 };
 
+struct EffectDraw {
+  struct Input {
+    std::optional<PassImageSlot> image;
+    std::uint32_t data{};
+    int side{-1};
+
+    bool operator==(const Input&) const = default;
+  };
+
+  avkit::detail::BuiltinEffectShader builtin{};
+  std::shared_ptr<const ShaderData> shader;
+  std::vector<Input> inputs;
+  std::array<float, 16> parameters{};
+  float progress{}, linear_progress{};
+  std::array<EffectInputPlacement, 2> sides;
+
+  bool operator==(const EffectDraw&) const = default;
+};
+
 /// @brief One compiled draw. All referenced passes precede its target.
 struct Draw {
   PassImageSlot image_slot;
@@ -63,6 +82,7 @@ struct Draw {
   float opacity{1.0F};
   std::optional<BackgroundDraw> background;
   std::optional<FaceBeautySample> face_beauty;
+  std::optional<EffectDraw> effect;
 
   bool operator==(const Draw&) const = default;
 };
@@ -108,6 +128,7 @@ struct CompiledRenderPlan {
   RenderPasses passes;
   /// Borrowed ImageNode, TextureNode, or PagNode in GPU input order. The caller retains the tree during preparation.
   std::vector<const RenderNode*> images;
+  std::vector<std::unique_ptr<const ImageNode>> resource_images;
   /// Numeric mask and depth sources in GPU data input order.
   std::vector<PixelInput> data;
 };
@@ -115,7 +136,12 @@ struct CompiledRenderPlan {
 /// @brief Lowers a render tree in dependency order. Identity composites can expand into their parent pass.
 /// @param plan Evaluated tree retained by the caller through preparation.
 /// @return Ordered passes and their input sources.
-CompiledRenderPlan CompileRenderPasses(const RenderPlan& plan);
+using EffectPixels = std::function<ImagePixels(const ResourceRef&, std::optional<std::uint32_t>)>;
+using EffectSupport = std::function<bool(const std::shared_ptr<const ShaderData>&)>;
+CompiledRenderPlan CompileRenderPasses(const RenderPlan& plan,
+                                       std::shared_ptr<const avkit::detail::ResourceCatalog> catalog = {},
+                                       const EffectPixels& load_image = {}, const EffectSupport& supported = {});
+bool PrepareBgfxEffectShader(RenderBackend& backend, const std::shared_ptr<const ShaderData>& shader);
 
 /// @brief Submits a request already lowered and prepared on the active bgfx render sequence.
 /// @param backend Active bgfx compositor.
@@ -133,6 +159,8 @@ void VisitImageSlots(Draws draws, const Visitor& visit) {
   for (auto& draw : draws) {
     visit(draw.image_slot);
     if (draw.masked_blend) visit(draw.masked_blend->incoming_image_slot);
+    if (draw.effect)
+      for (auto& input : draw.effect->inputs) if (input.image) visit(*input.image);
   }
 }
 

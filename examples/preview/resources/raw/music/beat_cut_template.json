@@ -1,0 +1,72 @@
+{
+  "beat_cut": {
+    "music_slot": "bgm",
+    "preset": {
+      "source": "music/beat-cut-v1",
+      "times": [
+        {"ticks": 0, "timescale": 2},
+        {"ticks": 1, "timescale": 2},
+        {"ticks": 2, "timescale": 2},
+        {"ticks": 3, "timescale": 2},
+        {"ticks": 4, "timescale": 2},
+        {"ticks": 5, "timescale": 2},
+        {"ticks": 6, "timescale": 2},
+        {"ticks": 7, "timescale": 2},
+        {"ticks": 8, "timescale": 2},
+        {"ticks": 9, "timescale": 2},
+        {"ticks": 10, "timescale": 2},
+        {"ticks": 11, "timescale": 2},
+        {"ticks": 12, "timescale": 2},
+        {"ticks": 13, "timescale": 2},
+        {"ticks": 14, "timescale": 2},
+        {"ticks": 15, "timescale": 2},
+        {"ticks": 16, "timescale": 2},
+        {"ticks": 17, "timescale": 2}
+      ],
+      "track": 1
+    }
+  },
+  "key": "beat-cut",
+  "media_slots": [
+    {"default_resource": null, "entity_keys": ["opening"], "kind": "video", "name": "开场"},
+    {"default_resource": null, "entity_keys": ["accent"], "kind": "video", "name": "节奏切点"},
+    {"default_resource": null, "entity_keys": ["ending"], "kind": "video", "name": "收尾"},
+    {
+      "default_resource": "music/beat-cut-v1",
+      "entity_keys": ["music"],
+      "kind": "audio",
+      "name": "bgm"
+    }
+  ],
+  "name": "卡点快剪",
+  "placement": 0,
+  "resources": [{"key": "music/beat-cut-v1", "kind": "file", "path": "beat_cut.m4a"}],
+  "scene": {
+    "canvas_size": {"height": 360, "width": 640},
+    "entities": [
+      {"components": {"TrackKind": "video"}, "key": "main-track"},
+      {
+        "components": {"BeatLength": {"allow_shorten": true, "beats": 4}},
+        "key": "opening",
+        "parent": "main-track"
+      },
+      {
+        "components": {
+          "BeatLength": {"allow_shorten": true, "beats": 2},
+          "BeatMotion": {"anchor": {"x": 0.5, "y": 0.5}, "rebound": 1.0800000429153442, "zoom": 1.25}
+        },
+        "key": "accent",
+        "parent": "main-track"
+      },
+      {
+        "components": {"BeatLength": {"allow_shorten": true, "beats": 4}},
+        "key": "ending",
+        "parent": "main-track"
+      },
+      {"components": {"TrackKind": "audio"}, "key": "soundtrack"},
+      {"components": {}, "key": "music", "parent": "soundtrack"}
+    ]
+  },
+  "text_slots": [],
+  "version": 1
+}

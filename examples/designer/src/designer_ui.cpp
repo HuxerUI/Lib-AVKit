@@ -429,6 +429,8 @@ View StudioView(ThemeSpec theme) {
   return std::move(root).With(Dialog{.visible = true, .content = [context, studio, page, save] {
     if (page == DialogPage::LeaveTemplate) return LeaveTemplatePrompt(context, studio, [save] { save(true); });
     if (page == DialogPage::EditComponent) return ComponentEditorDialog(context, studio);
+    if (page == DialogPage::EditProgram) return ProgramEditorDialog(context, studio);
+    if (page == DialogPage::FollowPerson) return FollowPersonDialog(context, studio);
     if (page == DialogPage::EditScript) {
       if (studio.script_transition)
         return DesignerDialog(context, studio, studio.script_transition->empty() ? DialogPage::AddTransition

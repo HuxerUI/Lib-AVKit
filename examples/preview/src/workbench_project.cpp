@@ -1,6 +1,6 @@
 #include "workbench_project.h"
 
-#include <huxerui/avkit/asset_sampling.h>
+#include <huxerui/avkit/asset_analysis.h>
 #include <huxerui/avkit/resources.h>
 #include <huxerui/avkit/template.h>
 #include <huxerui/avkit/timeline.h>
@@ -258,19 +258,19 @@ bool CanAddWorkbenchTransition(const ProjectSnapshot& project, ClipId outgoing) 
   return FindTransitionCut(project, outgoing).has_value();
 }
 
-std::optional<TimeRange> SetWorkbenchTransition(Project& project, ClipId outgoing, std::optional<ResourceRef> script) {
+std::optional<TimeRange> SetWorkbenchTransition(Project& project, ClipId outgoing, std::optional<ResourceRef> preset_key) {
   const auto before = project.Snapshot();
   const auto cut = FindTransitionCut(*before, outgoing);
   if (!cut) throw std::invalid_argument("请选择主轨上紧邻下一段的素材");
-  if (!script && !cut->existing) return {};
+  if (!preset_key && !cut->existing) return {};
   const auto& clips = cut->track.clips;
   const auto& incoming = clips[cut->incoming];
   const auto& from = clips[cut->incoming - 1];
   const auto distance = [](MediaTimestamp end, MediaTimestamp start) {
     return AddWorkbenchTime(end, {-start.ticks, start.timescale});
   };
-  const auto shift = script ? (cut->existing ? MediaTimestamp{} : distance(cut->range.start, cut->range.end))
-                            : distance(from.placement.timeline.end, incoming.placement.timeline.start);
+  const auto shift = preset_key ? (cut->existing ? MediaTimestamp{} : distance(cut->range.start, cut->range.end))
+                                 : distance(from.placement.timeline.end, incoming.placement.timeline.start);
   const auto shift_range = [shift](TimeRange range) {
     return TimeRange{AddWorkbenchTime(range.start, shift), AddWorkbenchTime(range.end, shift)};
   };
@@ -286,10 +286,16 @@ std::optional<TimeRange> SetWorkbenchTransition(Project& project, ClipId outgoin
         if (effect != before->transitions.end()) edit.SetTransitionRange(effect->id, shift_range(effect->spec.range));
       }
     }
-    if (script) edit.SetTransition(outgoing, incoming.id, {cut->range, Script{*script, ScriptKind::Transition}});
-    else edit.RemoveTransition(cut->existing->id);
+    if (preset_key) {
+      const auto preset = std::ranges::find(kWorkbenchTransitions, std::string_view(preset_key->key), &WorkbenchTransition::key);
+      if (preset == kWorkbenchTransitions.end()) throw std::invalid_argument("Unknown transition preset");
+      const auto script = preset->script ? std::optional{Script{*preset_key, ScriptKind::Transition}} : std::nullopt;
+      edit.SetTransition(outgoing, incoming.id, cut->range, {RenderEffect{{preset->program}}, script});
+    } else {
+      edit.RemoveTransition(cut->existing->id);
+    }
   });
-  return script ? std::optional{cut->range} : std::nullopt;
+  return preset_key ? std::optional{cut->range} : std::nullopt;
 }
 
 void InsertWorkbenchLayer(WorkbenchDocument& document, AssetSource asset, TrackKind kind, MediaTimestamp position,
@@ -357,33 +363,64 @@ Rect FitWorkbenchInset(Rect bounds, PixelSize canvas, std::optional<PixelSize> s
   return source ? FitCanvasAspect(bounds, canvas, {static_cast<float>(source->width), static_cast<float>(source->height)}) : bounds;
 }
 
-WorkbenchDocument MakeWorkbenchTemplate(const ResourceInputs& resources, const ResourceRef& reference,
+WorkbenchDocument MakeWorkbenchTemplate(const ResourceInputs& resources, const SceneTemplate& source,
                                         std::string title, std::vector<AssetSource> assets) {
   TemplateInputs inputs;
   for (auto& asset : assets) inputs.AddMedia(std::move(asset));
-  const auto source = SceneTemplate::FromResource(resources, reference);
   auto project = std::make_shared<Project>(source.CreateProject(resources, inputs));
   return {project, project->Snapshot(), {}, std::move(title)};
 }
 
-WorkbenchTemplateCandidate PrepareWorkbenchBeatCut(ResourceInputs resources, const ResourceRef& reference,
-    std::vector<AssetSource> assets, const File& data, const RawAsset& builtin_music, const std::optional<File>& music,
-    std::stop_token stop) {
-  const auto source = SceneTemplate::FromResource(resources, reference);
-  if (!source.beat_cut || !source.beat_cut->preset) throw std::invalid_argument("卡点模板没有内置配乐");
-  if (!music) {
-    const File file(WorkbenchDirectory(data, "TemplateMedia"), "beat-cut-v1.m4a");
-    if (!file.IsFile()) {
-      const auto bytes = builtin_music.ReadBytes();
-      if (bytes.empty()) throw std::runtime_error("找不到内置配乐");
-      const auto pending = WorkbenchOutput(data, "TemplateMedia", "beat-cut.m4a");
-      const auto stored = pending.WriteBytes(bytes) && pending.MoveTo(file);
-      if (!stored) (void)pending.Delete();
-      if (const auto parent = pending.Parent()) (void)parent->Delete();
-      if (!stored && !file.IsFile()) throw std::runtime_error("无法保存内置配乐");
-    }
-    resources.RegisterResource(source.beat_cut->preset->source, file);
+namespace {
+
+File TemplateChild(File directory, std::string_view relative_path) {
+  while (!relative_path.empty()) {
+    const auto slash = relative_path.find('/');
+    directory = File(directory, relative_path.substr(0, slash));
+    if (slash == std::string_view::npos) break;
+    relative_path.remove_prefix(slash + 1);
   }
+  return directory;
+}
+
+void StageTemplateFile(const File& root, const std::string& path, const RawAsset& asset) {
+  const auto file = TemplateChild(root, path);
+  if (file.IsFile()) return;
+  const auto parent = file.Parent();
+  if (!parent || (!parent->IsDirectory() && !parent->CreateDirectories()))
+    throw std::runtime_error("无法创建模板素材目录 " + path);
+  const auto pending = WorkbenchOutput(*parent, ".staging", file.Name());
+  try {
+    auto input = asset.OpenRead();
+    auto output = pending.OpenWrite();
+    if (!output.Succeeded()) throw std::runtime_error(output.Error().message);
+    std::array<std::byte, 64 * 1024> buffer;
+    const auto copied = input.CopyTo(output.Value(), buffer);
+    if (!copied.Succeeded() || !copied.Value() ||
+        !output.Value().Close().Succeeded() || (!pending.MoveTo(file) && !file.IsFile()))
+      throw std::runtime_error("无法保存内置素材 " + path);
+  } catch (...) {
+    (void)pending.Delete();
+    if (const auto directory = pending.Parent()) (void)directory->Delete();
+    throw;
+  }
+  (void)pending.Delete();
+  if (const auto directory = pending.Parent()) (void)directory->Delete();
+}
+
+} // namespace
+
+ResourceInputs RegisterWorkbenchTemplatePackage(const SceneTemplate& source, const File& data, std::string_view bundle_path,
+    std::span<const std::pair<std::string, RawAsset>> files, ResourceInputs inputs) {
+  const auto root = TemplateChild(File(data, "TemplateMedia"), bundle_path);
+  for (const auto& [path, asset] : files) StageTemplateFile(root, path, asset);
+  return source.Register(root, std::move(inputs));
+}
+
+WorkbenchTemplateCandidate PrepareWorkbenchBeatCut(const ResourceInputs& resources, const SceneTemplate& source,
+    std::vector<AssetSource> assets, const std::optional<File>& music,
+    std::stop_token stop) {
+  if (!source.beat_cut) throw std::invalid_argument("模板没有卡点配置");
 
   auto project = std::make_shared<Project>(source.scene.canvas_size, resources);
   TemplateInputs inputs;
@@ -393,9 +430,9 @@ WorkbenchTemplateCandidate PrepareWorkbenchBeatCut(ResourceInputs resources, con
     const auto track = audio.tracks.front().id;
     ResourceRef key;
     const auto media = project->Edit([&](ProjectEdit& edit) { key = edit.Import(std::move(audio)); });
-    AssetSampler sampler({}, CodecPolicy::Auto);
+    AssetAnalyzer analyzer;
     inputs.SetMedia(source.beat_cut->music_slot, key);
-    inputs.SetMusicBeats({key, track, sampler.ReadBeats(*media, key, track, stop)});
+    inputs.SetMusicBeats({key, track, analyzer.AnalyzeBeats(*media, key, track, stop)});
   }
   return {project, source.PrepareEdit(*project, inputs)};
 }

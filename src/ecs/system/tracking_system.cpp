@@ -14,8 +14,9 @@ namespace {
 
 std::optional<Affine2D> AnchorTransform(const analysis::TrackingAnchor& anchor, const analysis::TrackedPersonSample& person,
                                            const Affine2D& source_to_clip, PixelSize canvas) {
-  const auto& part = anchor.part == analysis::TrackedPart::Face ? person.face
-                     : anchor.part == analysis::TrackedPart::LeftHand ? person.left_hand : person.right_hand;
+  using enum analysis::TrackedPart;
+  const auto& part = anchor.part == Face ? person.face : anchor.part == Body ? person.body
+                     : anchor.part == LeftHand ? person.left_hand : person.right_hand;
   if (!part || part->observed != person.target) return std::nullopt;
   const auto origin = detail::FindLandmark(*part, anchor.point);
   if (!origin) return std::nullopt;
@@ -51,10 +52,10 @@ void TrackingSystem::update(entityx::EntityManager& entities, entityx::EventMana
   const auto canvas = root.component<const SceneFrameContext>()->target.size;
   const auto stop = root.component<const VideoEvaluationOptions>()->stop;
   std::map<entityx::Entity, std::vector<analysis::TrackedPart>> requirements;
-  for (auto entity : entities.entities_with_components<ClipAttachment, LandmarkAttachment>()) {
+  for (auto entity : entities.entities_with_components<ClipAttachment, FollowLandmarks>()) {
     if (!IsLayerEnabled(entity)) continue;
     const auto clip = entity.component<ClipAttachment>()->clip;
-    if (clip && clip.has_component<ClipId>()) requirements[clip].push_back(entity.component<LandmarkAttachment>()->binding.part);
+    if (clip && clip.has_component<ClipId>()) requirements[clip].push_back(entity.component<FollowLandmarks>()->binding.part);
   }
   std::erase_if(trackers_, [&](const auto& entry) { return !requirements.contains(entry.first); });
   for (auto entity : entities.entities_with_components<VideoFrameRef>()) {
@@ -77,7 +78,7 @@ void TrackingSystem::update(entityx::EntityManager& entities, entityx::EventMana
     const auto person = std::ranges::find(tracking.people, *tracking.primary, &analysis::TrackedPersonSample::person);
     if (person != tracking.people.end()) entity.assign<PrimaryTrackedPerson>(&*person);
   }
-  entities.each<ClipAttachment, LandmarkAttachment>([&](entityx::Entity layer, ClipAttachment& attachment, LandmarkAttachment& tracking) {
+  entities.each<ClipAttachment, FollowLandmarks>([&](entityx::Entity layer, ClipAttachment& attachment, FollowLandmarks& tracking) {
     if (!tracking.anchor) return;
     const auto subject = IsLayerEnabled(layer) && IsEnabled(tracking.anchor)
         ? attachment.clip.component<PrimaryTrackedPerson>() : entityx::ComponentHandle<PrimaryTrackedPerson>{};

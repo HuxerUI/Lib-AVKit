@@ -8,6 +8,8 @@
 #include "avkit_fs_composite_gl.h"
 #include "avkit_fs_masked_blend_gl.h"
 #include "avkit_vs_composite_gl.h"
+#include "avkit_fs_effect_gl.h"
+#include "avkit_vs_effect_gl.h"
 
 namespace huxerui::avkit::render::detail {
 
@@ -70,7 +72,8 @@ std::unique_ptr<RenderBackend> CreatePlatformBgfxBackend(ImageInfo target, bgfx:
       auto gl = init;
       gl.type = bgfx::RendererType::OpenGL;
       gl.platformData.context = context;
-      const CompositeShaders shaders{avkit_vs_composite_gl, avkit_fs_composite_gl, avkit_fs_masked_blend_gl};
+      const CompositeShaders shaders{avkit_vs_composite_gl, avkit_fs_composite_gl, avkit_fs_masked_blend_gl,
+                                      avkit_vs_effect_gl, avkit_fs_effect_gl};
       try {
         return CreateBgfxBackend(target, gl, stop, std::make_unique<GdkTextureBridge>(), &shaders);
       } catch (const std::runtime_error&) {

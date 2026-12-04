@@ -83,7 +83,7 @@ Project v1 stores imported media and local resource paths, including local model
 
 ### Shared declarations
 
-The following C++20 declarations compose in document order and define the interface contracts for implementation. Identifiers are scoped to their project, session, or pack. A `TimeRange` is half-open, and time conversion uses `MediaTimestamp`. Validate specifications, coordinates, and parameters before committing a transaction.
+The following C++20 declarations sketch the broader editing model. See [GPU effect programs](#gpu-effect-programs) for the implemented picture effect API. Identifiers are scoped to their project, session, or pack. A `TimeRange` is half-open, and time conversion uses `MediaTimestamp`. Validate specifications, coordinates, and parameters before committing a transaction.
 
 ```cpp
 #include <cstddef>
@@ -178,7 +178,7 @@ struct LayerLayout {
     float rotation_radians{};
     float opacity{1.0F};
 };
-enum class TrackedPart { Face, Body, LeftHand, RightHand };
+enum class TrackedPart { Face = 0, LeftHand = 1, RightHand = 2, Body = 3 };
 struct TrackingAnchor {
     TrackedPart part;
     std::string point;
@@ -362,13 +362,13 @@ A distributable package is a directory containing `template.json` and the relati
 
 `SceneTemplate::FromJson` reads the v1 manifest into a template, and `SceneTemplate::ToJson` writes it. `SceneTemplate::Register` resolves the declared files under the package directory and registers the resources, models, and full template through `ResourceInputs`. Built-in templates can be registered directly against resources already supplied by the app. Timeline assembly calls `SceneTemplate::PrepareEdit`, while recording passes the template and registered resources to `CaptureEffects`. Designer edits `SceneTemplate::scene` directly. Its component inspector uses the same type registry as the v1 manifest, with typed controls for frequently used fields. Entity labels are authoring metadata. Stable keys identify slot targets, parent links, and transition endpoints across edits. [Template API](../include/huxerui/avkit/template.h) · [Designer](../examples/designer/README.md)
 
-Author a transition as one node with `TimeRange`, a mask, PAG, or transition script component, and an outgoing and incoming entity key assigned through `SceneDefinition::SetTransition`. Place both clips over the authored overlap. For example, a 12-second project with cuts centered at seconds 4 and 8 and 0.4-second overlaps uses clip ranges `[0, 4.2)`, `[3.8, 8.2)`, and `[7.8, 12)`. A frame script on its own root node receives the scope of the assembled template entities.
+Author a transition as one node with `TimeRange`, a mask, PAG, or effect program component, and an outgoing and incoming entity key assigned through `SceneDefinition::SetTransition`. Place both clips over the authored overlap. For example, a 12-second project with cuts centered at seconds 4 and 8 and 0.4-second overlaps uses clip ranges `[0, 4.2)`, `[3.8, 8.2)`, and `[7.8, 12)`. A frame script on its own root node receives the scope of the assembled template entities.
 
 ### Beat-cut templates
 
 Add `BeatCut` to an explicit `SceneTemplate` and set `music_slot` to a named slot bound to one forward audio clip. Add `BeatLength` to the media entities on one visual track. The track's declaration order is the shot order. Each length gives a preferred count of beat intervals and whether assembly can shorten it. The soundtrack and these shots get their placement from the beat markers. Their optional `SourceTiming` constrains the available source trim.
 
-`MusicBeats` pairs strictly increasing source presentation timestamps with the soundtrack's resource key and audio track ID. A preset applies to the slot's packaged default. To replace the song, import its audio into the project before assembling tracks, call `AssetSampler::ReadBeats` on that resource, and pass the selection and markers through `TemplateInputs::SetMedia` and `SetMusicBeats`. Reuse markers only with the matching source version. The same marker representation can carry manual corrections.
+`MusicBeats` pairs strictly increasing source presentation timestamps with the soundtrack's resource key and audio track ID. A preset applies to the slot's packaged default. To replace the song, import its audio into the project before assembling tracks, call `AssetAnalyzer::AnalyzeBeats` on that resource, and pass the selection and markers through `TemplateInputs::SetMedia` and `SetMusicBeats`. Reuse markers only with the matching source version. The same marker representation can carry manual corrections.
 
 Assembly starts the soundtrack at the first marker in the available trim. It tries the longest allowed beat count for each shot, reducing the count by half rounded up when shortening is allowed. It keeps alternate endings so a later fixed or short shot can require a shorter earlier slot. Stills without an authored source trim may fill the assigned interval. A shot with no feasible placement rejects the candidate. The soundtrack ends at the final shot boundary. Placements use exact media timestamps, and the resulting clips store those times in the project document. Preview, undo, save, and export work with the ordinary project revision. [Template API](../include/huxerui/avkit/template.h)
 
@@ -669,17 +669,135 @@ export function onInit(ctx) {
 }
 
 export function onTransition(ctx) {
-  const { progress } = ctx.transition
+  const p = ctx.math.smoothstep(0, 1, ctx.transition.progress)
   return {
-    mode: "wipe",
-    angleDegrees: ctx.params.angle,
-    softness: 0.08,
-    progress: progress * progress,
+    progress: p,
+    from: { transform: { rotationDegrees: 8 * p } },
+    params: { softness: 0.08 },
   }
 }
 ```
 
-For a programmable transition, place a `Script` of kind `Transition` in `TransitionSpec::effect`. `onTransition` receives `ctx.transition` with the input clip entities `from` and `to` and normalized overlap `progress`. It returns a crossfade or a directional wipe with optional easing, softness, and normalized placement rectangles for the two sides. Each side owns its full clip composition, including attached overlays. bgfx blends the two GPU results. If the module is missing, throws, or exceeds its budget, the transition uses the authored overlap as a linear crossfade. Resizing the overlap retimes the parameter keyframes and retains the transition ID. The module may export both entry points so a template and its transition can use the same resource. [Render API](../include/huxerui/avkit/render.h)
+Use this module with a `ProgramTransition` whose `RenderEffect` refers to `builtin/wipe`. A `ProgramTransition` with only a `Script` uses `builtin/crossfade` by default. The ECS places the program, script, `TimeRange`, and `TransitionLink` on the transition entity. `ctx.transition.progress` is the linear overlap progress and `ctx.params` contains program defaults with the sampled effect parameters and any additional script controls. `onTransition` may override the visual progress, each side's `Transform2D` and opacity, and declared program parameters for the current frame. The program key is fixed for the instance. Resizing the overlap retimes the local keys and preserves the transition ID. Each side is a canvas-sized composition containing the clip and its attached overlays. A failed script or unavailable program uses a linear crossfade. Project transitions choose one of `MaskTransition`, `PagTransition`, or `ProgramTransition`. The optional controller belongs to `ProgramTransition`.
+
+### GPU effect programs
+
+`ShaderData` holds one compiled graphics program and the names of its samplers and scalar uniforms. The same shader can be referenced from any pass with compatible slots. `EffectProgramData` connects named pictures and resources to an ordered series of passes, maps program parameters to uniforms, and selects the output pass. A program accepts `source` for a filter or `from` and `to` for a transition. A pass can sample another pass's output, an image resource, or a frame from a mask sequence. Passes run on the compositor's GPU at the composition extent, with normalized UV and premultiplied RGBA output. AVKit samples the inputs and parameters in ECS, creates an `EffectNode`, and resolves shaders while lowering the render tree for bgfx. A missing backend binary leaves the original filter input visible or falls back to a linear transition.
+
+A built-in program needs no resource declarations. The Preview example uses `builtin/crossfade`, `builtin/wipe`, and `builtin/page-turn` with JavaScript. Page-turn combines a cylindrical fold, a shadow over the incoming picture, and an over pass. Use `ProjectEdit::AddEffect` to add a picture filter such as `builtin/color`. The clip entity carries an `EffectStack`, and its active entries run in list order before attached overlays are composited. Each entry retains a stable project identity, a local interval, and a parameter time offset that preserves keyframe phase after splitting. Attach a stack to the scene root to process the composited canvas. Ordinary pan, zoom, and rotation use `ProjectEdit::SetTransformAnimation` on the clip, which evaluates geometry through the spatial system. Shader-based distortion can be applied to the same clip as a filter. Both use clip-local project time, including during seeks and reversed source playback.
+
+```cpp
+edit.SetTransition(from, to, overlap,
+                   {RenderEffect{{"builtin/page-turn"}}, Script{{"effects/page-turn.js"}, ScriptKind::Transition}});
+edit.AddEffect(to, {}, RenderEffect{{"builtin/color"}, {{"saturation", 0.7F}}});
+edit.SetTransformAnimation(to, {{
+    {{0, 1}, Transform2D{}},
+    {{2, 1}, Transform2D{{-0.05F, -0.05F}, {1.1F, 1.1F}}}
+}});
+```
+
+#### Built-in programs and passes
+
+Use a built-in program key directly in `RenderEffect::program`. Use a built-in pass key in `EffectProgramData::Pass::shader` to assemble your own program. Both run on the GPU using code shipped with AVKit. Template authors can register the program JSON alone and optionally add JavaScript to animate the declared parameters.
+
+Built-in programs are ordinary `EffectProgramData` entries in `kPrograms`. The sibling `kShaders` table declares the built-in pass interfaces and their texture and uniform slots. Each pass names its shader key. Built-in keys resolve through those tables. Custom program and shader keys resolve through the resource catalog after registration with `ResourceInputs`. The bgfx backend submits built-in operations using `avkit_fs_effect.sc` and uses the active target binary for a custom shader. [Built-in registry](../src/project/effect_resources.cpp) · [Built-in GPU operations](../src/render/bgfx/shaders/avkit_fs_effect.sc)
+
+A pass is one render step for the current frame. It reads pictures through its named texture slots, applies the selected operation using the available scalar values, and writes one picture. In a color-then-blur program, the color pass reads the clip's picture and writes `graded`. The blur pass uses `graded` as its `source` and writes `softened`. Only `softened` is selected as the program output. Both steps run when composing the same frame at the same timestamp.
+
+| Program key | Picture inputs | Parameters and defaults |
+| --- | --- | --- |
+| `builtin/crossfade` | `from`, `to` | The current transition progress drives the mix. |
+| `builtin/wipe` | `from`, `to` | `angleDegrees: 0`, `softness: 0`. |
+| `builtin/page-turn` | `from`, `to` | `curl: -1` follows transition progress, `shadow: 0.35`. |
+| `builtin/whip-pan` | `from`, `to` | `direction: 1` moves right. A negative value moves left. `blur: 0.12` sets the maximum shutter radius as a fraction of canvas width. |
+| `builtin/color` | `source` | `exposure: 0` in stops, `saturation: 1` at the source level. |
+| `builtin/blur` | `source` | `radius: 0.01` in normalized UV units. |
+
+The following keys are recognized in the current program graph. Each input name is a slot on that pass. The parameter names are mapped to program parameters in the pass's `parameters` object. Program defaults apply when the caller omits an instance value. A pass parameter with no mapping receives zero, so explicitly map values such as `saturation: 1` for unchanged saturation or `curl: -1` to follow progress.
+
+| Pass key | Input slots | Parameters and behavior |
+| --- | --- | --- |
+| `builtin/shader/crossfade` | `from`, `to` | Mixes the pictures with transition progress. |
+| `builtin/shader/wipe` | `from`, `to` | `angleDegrees` sets the sweep direction, `softness` sets the edge's half-width in normalized sweep coordinates. Progress moves the edge. |
+| `builtin/shader/color` | `source` | `exposure` scales brightness by powers of two. `saturation` uses `0` for grayscale and `1` for the source level. |
+| `builtin/shader/blur` | `source` | `radius` is the normalized UV offset of the blur taps. `0` keeps the source sample. |
+| `builtin/shader/lut` | `source`, `lut` | `strength` blends the result over `[0, 1]`. `size` is the LUT cube edge length, an integer of at least two. Supply an opaque `N² × N` image with horizontal blue slices. Red runs along X and green along Y within each slice. |
+| `builtin/shader/mask` | `from`, `to`, `mask` | The mask's red channel selects `to` at coverage `0.5` and above. `feather` softens that threshold. Use `invert: 1` to reverse coverage. A registered mask sequence advances with transition progress. |
+| `builtin/shader/over` | `background`, `foreground` | Composites the premultiplied foreground over the background. |
+| `builtin/shader/copy` | `source` | Passes through the sampled picture. |
+| `builtin/shader/whip-pan` | `from`, `to` | Sweeps both inputs through one horizontal seam. `direction` sets the sign of travel. The `blur` radius is clamped to `[0, 0.28]` and follows sweep velocity, reaching zero at the endpoints. |
+| `builtin/shader/page` | `source` | Draws the curled outgoing page. `curl` is the turn amount in `[0, 1]`. Map a negative value to use current transition progress. |
+| `builtin/shader/shadow` | `background`, `caster` | Uses the caster alpha to shade the incoming picture. `shadow` sets the strength in `[0, 1]`. `curl` has the same interpretation as in `page`. |
+
+In the example below, `blurRadius` is a control on the whole program with a default of `0.005`. The blur pass maps that control into its `radius` uniform with `"radius": "blurRadius"`. An instance overrides `blurRadius`, or adds keyframes to it, through `RenderEffect::parameters`. A pass can share that control with other passes by mapping the same name. Register the program with `EffectProgramData::Load`, then reference its registered key through `RenderEffect`.
+
+```json
+{
+  "inputs": ["source"],
+  "parameters": {"saturation": 0.65, "blurRadius": 0.005},
+  "passes": [
+    {
+      "id": "graded",
+      "shader": "builtin/shader/color",
+      "inputs": {"source": "source"},
+      "parameters": {"saturation": "saturation"}
+    },
+    {
+      "id": "softened",
+      "shader": "builtin/shader/blur",
+      "inputs": {"source": "graded"},
+      "parameters": {"radius": "blurRadius"}
+    }
+  ],
+  "output": "softened"
+}
+```
+
+Program v1 permits up to eight ordered passes. Each pass can bind up to four texture inputs and sixteen scalar uniforms. Connections refer to a top-level picture input, a registered image or mask sequence declared in `resources`, or an earlier pass output. The declared `output` names the pass whose picture the compositor uses.
+
+#### Custom shaders
+
+Use the `shaderc` from the AVKit bgfx build. Author a fragment stage using `avkit_effect.sh`, `avkitSample0` through `avkitSample3`, and `u_effect_params` in binding order. The default vertex stage emits `v_texcoord0`. Supply an optional vertex stage with the same varying interface and fullscreen geometry. The packer places all requested target binaries in one self-contained file.
+
+```sh
+python3 tools/pack_shader.py --shaderc "$SHADERC" --bgfx "$BGFX_SOURCE" \
+  --target metal-macos --target gles-android --fragment tint.sc \
+  --inputs source --parameters strength --output tint.avshader
+```
+
+The program resource binds the shader's slots by name. For example:
+
+```json
+{
+  "inputs": ["source"],
+  "parameters": {"amount": 0.6},
+  "passes": [{
+    "id": "result",
+    "shader": "effects/tint-shader",
+    "inputs": {"source": "source"},
+    "parameters": {"strength": "amount"}
+  }],
+  "output": "result"
+}
+```
+
+```cpp
+ResourceInputs resources;
+resources.RegisterResource({"effects/tint-shader"}, ShaderData::Load(shaderFile));
+resources.RegisterResource({"effects/tint"}, EffectProgramData::Load(programFile));
+edit.RegisterResources(resources);
+edit.AddEffect(clip, {}, RenderEffect{{"effects/tint"}, {{"amount", 0.8F}}});
+```
+
+In template v1 JSON, declare the files with kinds `shader` and `effect-program`. Add `RenderEffect` to a transition entity and `EffectStack` to a visual media entity. A transition may also carry `Script`, and a media entity may also carry `TransformAnimation2D`. An effect stack contains an ordered `entries` array. Each entry has an `effect` program and optional `range` and `offset`. Template assembly assigns a new project instance ID to each entry. Project v1 retains shader binaries, program definitions, and per-instance keyframes on save.
+
+#### Clip motion
+
+`TransformAnimation2D` stores a clip-local curve and an optional sampling offset after a split. Use `EaseIn`, `EaseOut`, or `EaseInOut` for a slow setup, quick push, and smooth settle. The curve can animate translation, scale, and rotation together. `scale_anchor` uses normalized canvas coordinates. Set it to `{0.5F, 0.5F}` for a centered zoom. With `cover_canvas`, spatial evaluation adjusts the affine result to cover the composition, and the clip samples its source in cover mode.
+
+A beat-cut template can assign `BeatMotion` alongside `BeatLength` on a visual entity. Template preparation applies the final clip overlap, maps the selected soundtrack's markers to project time, and writes ordinary editable transform keys. Changing the soundtrack and its markers changes the generated motion timing. Authored transform animation and generated beat motion are alternative inputs on a template shot.
+
+For person follow, call `AssetAnalyzer::AnalyzeLandmarks` on a worker with a body-and-hand model pack configured in the project resources. The request names an imported video resource, its track, and a half-open source interval. The independent video cursor feeds the existing tracker in source presentation order and retains the resulting observations in an immutable `LandmarkTrack`. Reuse that track to select another person or adjust framing. Call `BuildPersonMotion` with the track, the target clip, and a subject selected in oriented source coordinates at a project timestamp. The curve holds the last confirmed framing during missing observations, resumes after repeated observations of that identity, and maps source samples to clip-local project time. Commit the returned curve with `ProjectEdit::SetTransformAnimation`. Preview, seek, reversed source playback, and export evaluate the committed curve using the same time mapping. [Asset analysis API](../include/huxerui/avkit/asset_analysis.h) · [Body model pack](../models/mediapipe/body-hand/README.md)
 
 ```cpp
 #include <huxerui/avkit/component.h>
@@ -770,7 +888,7 @@ Live camera effects must deliver the matching image within the synchronous frame
 
 Analysis landmarks use normalized coordinates within the valid source image after orientation correction and before display mirroring, with a top-left origin. Undo model-input scaling, padding, and cropping when mapping landmarks into that space. Core computes final coordinates in the actual render order for mirroring, project cropping, picture-in-picture, and warping. 2D anchor points, expressions, skeletal poses, masks, and depth share the frame identifier. [Data textures](#data-textures) · [Camera frame geometry](https://github.com/HuxerUI/Lib-Camera/blob/e20e2fa7a26fdc59ff31f1c50fce641427cbc233/include/huxerui/camera.h#L201-L219)
 
-**Stickers are children of their anchors.** `TrackingAnchor` binds to the camera image or clip that owns the sticker and samples the selected person track by body part and semantic point name. Left and right are from the subject's perspective. A single point drives position, and local offset and size are evaluated in the owning image's normalized layout. With two points, the first point is the origin, the line between them is the horizontal axis, and their pixel distance is the local unit of length. Glasses can use the centers of both eyes. Treat missing, expired, or coincident points as tracking loss. Animation keyframes and JS update the sticker's local transform relative to the anchor.
+**Stickers are children of their anchors.** On the timeline, `FollowLandmarks` is the sticker's spatial following component. `ClipAttachment` supplies the source clip and its active interval. The authored `TrackingAnchor` selects a body part and semantic landmark names on the tracked person. Left and right are from the subject's perspective. A single point drives position, and local offset and size are evaluated in the owning image's normalized layout. With two points, the first point is the origin, the line between them is the horizontal axis, and their pixel distance is the local unit of length. Glasses can use the centers of both eyes. Treat missing, expired, or coincident points as tracking loss. Animation keyframes and JS update the sticker's local transform relative to the anchor.
 
 ### Cross-model person association
 
@@ -1141,7 +1259,7 @@ Omit the track and supply the active `TimelinePreviewSession` to request a PAG c
 
 ### Music beats
 
-`AssetSampler::ReadBeats` decodes the selected audio track on an independent cursor. It measures energy changes on a 10 ms grid, estimates the pulse from nearby attacks, and follows detected attacks through each rhythmic passage. The result contains ascending source timestamps, with no extrapolated beats in silent intervals. The sampler caches results by audio track and source version and publishes only completed analyses. [Sampling API](../include/huxerui/avkit/asset_sampling.h)
+`AssetAnalyzer::AnalyzeBeats` decodes the selected audio track on an independent cursor. It measures energy changes on a 10 ms grid, estimates the pulse from nearby attacks, and follows detected attacks through each rhythmic passage. The result contains ascending source timestamps, with no extrapolated beats in silent intervals. The analyzer caches completed beats by audio track and source version. Landmark analyses also use the requested source interval, landmark sets, and model inputs in their cache keys. [Asset analysis API](../include/huxerui/avkit/asset_analysis.h)
 
 The preview example analyzes a selected independent audio clip on a cancellable worker. It maps beats from the source interval to every matching audio clip on the project clock, including trimmed, split, and reversed clips. A main-track cut within the snap distance can use the exact beat time. The editor commits that change through the ordinary trim or split transaction, so undo and redo restore the timeline placement. The project document stores the edit itself. The example keeps the analysis in its bounded session cache.
 

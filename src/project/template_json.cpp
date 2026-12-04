@@ -80,9 +80,15 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(AudioMix, gain, muted, fade_in, 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Keyframe<float>, time, value, interpolation)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MaskTransition, resource, feather, inverted, feather_keys)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(PagTransition, resource)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ScriptParameter, name, value, keys)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ScalarParameter, name, value, keys)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Script, resource, kind, parameters)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(RenderEffect, program, parameters)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(EffectInstance, range, effect, offset)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(EffectStack, entries)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Keyframe<Transform2D>, time, value, interpolation)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TransformAnimation2D, keys, offset, scale_anchor, cover_canvas)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(BeatLength, beats, allow_shorten)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(BeatMotion, zoom, rebound, anchor)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(MusicBeats, source, track, times)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(BeatCut, music_slot, preset)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SceneTemplate::MediaSlot, name, entity_keys, kind, default_resource, live)
@@ -107,7 +113,9 @@ constexpr auto kComponents = std::tuple{
     AuthoredComponent<AudioMix>{"AudioMix"}, AuthoredComponent<VoiceEffect>{"VoiceEffect"},
     AuthoredComponent<OverlayRole>{"OverlayRole"}, AuthoredComponent<MaskTransition>{"MaskTransition"},
     AuthoredComponent<PagTransition>{"PagTransition"}, AuthoredComponent<Script>{"Script"},
-    AuthoredComponent<BeatLength>{"BeatLength"},
+    AuthoredComponent<RenderEffect>{"RenderEffect"}, AuthoredComponent<EffectStack>{"EffectStack"},
+    AuthoredComponent<TransformAnimation2D>{"TransformAnimation2D"},
+    AuthoredComponent<BeatLength>{"BeatLength"}, AuthoredComponent<BeatMotion>{"BeatMotion"},
 };
 
 template<class Visitor>
@@ -161,13 +169,15 @@ const char* KindName(Kind kind) {
     case Kind::Pag: return "pag";
     case Kind::Script: return "script";
     case Kind::MaskSequence: return "mask-sequence";
+    case Kind::Shader: return "shader";
+    case Kind::EffectProgram: return "effect-program";
   }
   throw std::invalid_argument("Unknown template resource kind");
 }
 
 Kind ReadKind(const json& kind) {
   for (auto value : {Kind::File, Kind::Pag, Kind::Script,
-                     Kind::MaskSequence})
+                     Kind::MaskSequence, Kind::Shader, Kind::EffectProgram})
     if (kind == KindName(value)) return value;
   throw std::invalid_argument("Unknown template resource kind");
 }
@@ -347,8 +357,12 @@ ResourceInputs SceneTemplate::Register(const File& root, ResourceInputs inputs) 
       case Kind::MaskSequence:
         inputs.RegisterResource(entry.reference, entry.sequence);
         break;
-      default:
-        throw std::invalid_argument("Unknown template resource kind");
+      case Kind::Shader:
+        inputs.RegisterResource(entry.reference, ShaderData::Load(detail::ResolvePackFile(root, entry.path)));
+        break;
+      case Kind::EffectProgram:
+        inputs.RegisterResource(entry.reference, EffectProgramData::Load(detail::ResolvePackFile(root, entry.path)));
+        break;
     }
   }
   for (const auto& model : models) inputs.ConfigureModel(model.reference, model.kind, model.parameters, model.weights);

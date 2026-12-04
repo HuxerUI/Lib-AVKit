@@ -134,16 +134,6 @@ public:
   /// @throws std::system_error With std::errc::operation_canceled when stopped.
   Waveform ReadWaveform(const ProjectSnapshot& project, const WaveformRequest& request, std::stop_token stop = {});
 
-  /// @brief Finds rhythmic attacks on the selected audio track's source presentation clock.
-  /// The sampler analyzes the whole track with an independent cursor and caches the result by source version.
-  /// @param project Immutable revision containing the imported audio.
-  /// @param asset Resource key of the imported file.
-  /// @param track Audio track identifier in that file.
-  /// @param stop Cancels decoding and analysis. A cancelled result is discarded.
-  /// @return Ascending source timestamps. Quiet passages and insufficient rhythmic evidence produce no markers.
-  std::vector<media::MediaTimestamp> ReadBeats(const ProjectSnapshot& project, const ResourceRef& asset,
-                                               std::uint32_t track, std::stop_token stop = {});
-
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

@@ -32,6 +32,12 @@ public:
   const TrackingFrame& Sample(const media::VideoFrame& image, const ReadWindow& read, const ReadReference& reference,
                               const OpenOrdered& open_ordered, std::stop_token stop);
 
+  /// @brief Advances a dedicated offline instance by one picture and returns every observed person.
+  /// @param image Decoded picture with a PTS strictly greater than the last picture's PTS.
+  /// @param stop Cancels inference for this analysis run.
+  /// @return Observations valid until the next advance or destruction.
+  const TrackingFrame& Advance(const media::VideoFrame& image, std::stop_token stop);
+
   void Reset();
 
 private:

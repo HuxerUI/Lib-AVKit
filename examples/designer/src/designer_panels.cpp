@@ -8,8 +8,11 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <iomanip>
 #include <iterator>
+#include <locale>
 #include <map>
+#include <sstream>
 #include <utility>
 
 namespace designer {
@@ -187,6 +190,8 @@ void RegisterFile(Studio& studio, std::string path, std::string local_file, Scen
         std::ranges::none_of(authored.models, [&](const auto& model) { return model.reference.key == key; })) break;
   }
   if (kind == SceneTemplate::Resource::Kind::Script) ResourceInputs{}.RegisterScript({key}, File(local_file));
+  else if (kind == SceneTemplate::Resource::Kind::EffectProgram) (void)EffectProgramData::Load(File(local_file));
+  else if (kind == SceneTemplate::Resource::Kind::Shader) (void)ShaderData::Load(File(local_file));
   auto next = authored;
   next.resources.push_back({{key}, kind, path});
   (void)next.ToJson();
@@ -206,7 +211,8 @@ void RegisterPackageFile(const Context& context, const std::string& path) {
     auto suffix = dot == name.npos ? std::string{} : std::string(name.substr(dot + 1));
     std::ranges::transform(suffix, suffix.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     using Kind = SceneTemplate::Resource::Kind;
-    const auto kind = suffix == "js" || suffix == "mjs" ? Kind::Script : suffix == "pag" ? Kind::Pag : Kind::File;
+    const auto kind = suffix == "js" || suffix == "mjs" ? Kind::Script : suffix == "pag" ? Kind::Pag
+                    : suffix == "aveffect" ? Kind::EffectProgram : suffix == "avshader" ? Kind::Shader : Kind::File;
     try {
       RegisterFile(studio, path, file->local_file, kind);
     } catch (const std::exception& failure) {
@@ -531,7 +537,7 @@ View TestResults(Context context, const Studio& studio, const Assembly& assembly
 
 template<class T, class Edit>
 void EditComponent(const Context& context, const std::string& key, std::string field, Edit edit) {
-  EditScene(context, key + ":" + field, [&](auto& package) {
+  EditScene(context, field.empty() ? std::string{} : key + ":" + field, [&](auto& package) {
     auto& scene = package.scene;
     if (const auto* value = scene.template Find<T>(key)) {
       auto next = *value;
@@ -548,7 +554,8 @@ std::string ComponentName(std::string_view type) {
        {"PortraitSegmentation", "人像分割"}, {"StaticMask", "静态遮罩"}, {"AnimatedMask", "动画遮罩"},
        {"PagOverlay", "PAG 叠加"}, {"PagInputSlot", "PAG 输入槽"}, {"StillImageSource", "图片素材"},
        {"AudioMix", "音量与混音"}, {"VoiceEffect", "变声"}, {"OverlayRole", "叠加层类型"},
-       {"MaskTransition", "遮罩转场"}, {"PagTransition", "PAG 转场"}, {"Script", "脚本"}, {"BeatLength", "拍点时长"}}) {
+       {"MaskTransition", "遮罩转场"}, {"PagTransition", "PAG 转场"}, {"Script", "脚本"}, {"BeatLength", "拍点时长"},
+       {"RenderEffect", "渲染程序"}, {"EffectStack", "效果栈"}, {"TransformAnimation2D", "二维运镜"}, {"BeatMotion", "卡点运镜"}}) {
     if (type == name) return label;
   }
   return std::string(type);
@@ -596,6 +603,53 @@ View ComponentFields(Context context, const SceneDefinition& scene, std::string 
         package.scene.Assign(key, value);
       });
     }));
+  } else if (type == "EffectStack") {
+    const auto& entries = scene.Find<EffectStack>(key)->entries;
+    const auto move = [context, key](std::size_t from, std::size_t to) {
+      EditComponent<EffectStack>(context, key, {}, [from, to](auto& stack) {
+        if (from < stack.entries.size() && to < stack.entries.size())
+          std::swap(stack.entries[from], stack.entries[to]);
+      });
+    };
+    for (std::size_t index = 0; index < entries.size(); ++index) {
+      fields.push_back(Column {
+        Label(entries[index].effect.program.key, context, 12.0F),
+        Row {
+          Action(context, "上移", [move, index] { if (index) move(index, index - 1); }, Tone::Quiet, index > 0),
+          Action(context, "下移", [move, index] { move(index, index + 1); }, Tone::Quiet, index + 1 < entries.size()),
+          Action(context, "移除", [context, key, index] {
+            EditComponent<EffectStack>(context, key, {}, [index](auto& stack) {
+              if (index < stack.entries.size()) stack.entries.erase(stack.entries.begin() + index);
+            });
+          }, Tone::Quiet),
+        }.With(Spacing(4.0F)),
+      }.With(Spacing(3.0F)));
+    }
+    fields.push_back(Choice(context, "添加效果", {"选择效果", "调色", "模糊"}, 0,
+        [context, key](std::size_t index) {
+          if (!index) return;
+          EditComponent<EffectStack>(context, key, {}, [index](auto& stack) {
+            stack.entries.push_back({.effect = RenderEffect{{index == 1 ? "builtin/color" : "builtin/blur"}}});
+          });
+        }, true, false));
+  } else if (type == "TransformAnimation2D") {
+    const auto studio = context.studio.Get();
+    fields.push_back(MotionControls(context, studio, DisplayAssembly(context, studio)));
+  } else if (type == "BeatMotion") {
+    const auto& motion = *scene.Find<BeatMotion>(key);
+    fields.push_back(ParameterSlider(context, "推进", motion.zoom * 100.0F, 100.0F, 200.0F, "%",
+        [context, key](float next) {
+          EditComponent<BeatMotion>(context, key, "zoom", [next](auto& value) {
+            value.zoom = next / 100.0F;
+            value.rebound = std::min(value.rebound, value.zoom);
+          });
+        }));
+    fields.push_back(ParameterSlider(context, "回弹", motion.rebound * 100.0F, 100.0F, std::max(101.0F, motion.zoom * 100.0F), "%",
+        [context, key](float next) {
+          EditComponent<BeatMotion>(context, key, "rebound", [next](auto& value) {
+            value.rebound = std::clamp(next / 100.0F, 1.0F, value.zoom);
+          });
+        }));
   } else if (type == "Transform2D") {
     const auto& transform = *scene.Find<avkit::Transform2D>(key);
     const auto integer = [&](std::string label, float current,
@@ -740,7 +794,7 @@ View EntityFields(Context context, const SceneTemplate& source, std::string key)
   const auto* script = scene.Find<Script>(key);
   const auto transition = scene.TransitionSources(key);
   if (transition || scene.Find<MaskTransition>(key) || scene.Find<PagTransition>(key) ||
-      (script && script->kind == ScriptKind::Transition)) {
+      (scene.Find<RenderEffect>(key) && !FindMediaSlot(source, key)) || (script && script->kind == ScriptKind::Transition)) {
     std::vector<View> links;
     if (transition) {
       links.push_back(KeyValue(context, "出场", std::string(scene.EntityLabel((*transition)[0]))));
@@ -857,6 +911,11 @@ View InputsPane(Context context, const Studio& studio) {
           MenuItem("新建 PNG 遮罩序列", [context] { context.dialog = DialogPage::AddMaskSequence; }),
           MenuItem("导入 JS 文件", [context] { PickScriptFile(context); }).Enabled(context.picker && context.picker->CanOpenFiles()),
           MenuItem("新建 JS 脚本", [context] { OpenScriptEditor(context); }),
+          MenuItem("导入效果程序", [context] { PickEffectResource(context, SceneTemplate::Resource::Kind::EffectProgram); })
+              .Enabled(context.picker && context.picker->CanOpenFiles()),
+          MenuItem("导入 shader 包", [context] { PickEffectResource(context, SceneTemplate::Resource::Kind::Shader); })
+              .Enabled(context.picker && context.picker->CanOpenFiles()),
+          MenuItem("新建效果程序", [context] { OpenProgramEditor(context); }),
         });
       }, Tone::Quiet, true, app::images::icons_add, true)}.With(resource_anchor)),
     }.With(Frame{.min_height = 41.0F}, Padding(EdgeInsets::Symmetric(7.0F, 4.0F)), Spacing(3.0F),
@@ -868,7 +927,10 @@ View InputsPane(Context context, const Studio& studio) {
 
 [[huxerui::composable]]
 View InspectorPane(Context context, const Studio& studio, const Assembly& assembly) {
-  if (studio.workspace == Workspace::Trial) return ScrollView(TestResults(context, studio, assembly));
+  if (studio.workspace == Workspace::Trial) return ScrollView(Column {
+    MotionControls(context, studio, assembly),
+    TestResults(context, studio, assembly),
+  }.With(CrossAlign(CrossAxisAlignment::Stretch)));
   const auto& package = studio.Current().Template();
   const auto& scene = package.scene;
   if (!studio.resources && scene.ContainsEntity(studio.selected)) return Column {
@@ -895,6 +957,9 @@ View InspectorPane(Context context, const Studio& studio, const Assembly& assemb
       PaneHead("资源", context), Divider(),
       resource == package.resources.end() ? View{} : View(ScrollView(Group(context, "声明", {KeyValue(context, "键", key),
           KeyValue(context, "包内路径", resource->path),
+          resource->kind == SceneTemplate::Resource::Kind::EffectProgram ? Action(context, "编辑效果程序", [context, key] {
+            OpenProgramEditor(context, key);
+          }, Tone::Surface) : View{},
           resource->kind == SceneTemplate::Resource::Kind::Script ? Action(context, "编辑 JS 源码", [context, key] {
             OpenScriptEditor(context, key);
           }, Tone::Surface) : View{},
@@ -1142,6 +1207,37 @@ View PagTransitionSlotsDialog(Context context, const Studio& studio) {
   return DialogFrame(context, title, content, apply, close);
 }
 
+std::string ProgramLabel(const ResourceRef& ref) {
+  if (ref.key == "builtin/crossfade") return "淡化";
+  if (ref.key == "builtin/wipe") return "方向擦除";
+  if (ref.key == "builtin/page-turn") return "翻页";
+  return ref.key;
+}
+
+bool IsTransitionProgram(const EffectProgramData& program) {
+  return program.inputs.size() == 2 && std::ranges::find(program.inputs, "from") != program.inputs.end() &&
+         std::ranges::find(program.inputs, "to") != program.inputs.end();
+}
+
+struct ProgramChoice {
+  ResourceRef key;
+  std::string path;
+};
+
+std::vector<ProgramChoice> TransitionPrograms(const Document& document) {
+  std::vector<ProgramChoice> choices;
+  for (const auto& key : EffectProgramData::BuiltinKeys())
+    if (const auto* program = EffectProgramData::FindBuiltin(key); program && IsTransitionProgram(*program))
+      choices.push_back({key});
+  for (const auto& resource : document.Template().resources) {
+    if (resource.kind != SceneTemplate::Resource::Kind::EffectProgram) continue;
+    const auto file = std::ranges::find(document.resource_files, resource.reference.key,
+                                        &decltype(Document::resource_files)::value_type::first);
+    if (file != document.resource_files.end()) choices.push_back({resource.reference, file->second});
+  }
+  return choices;
+}
+
 const ResourceRef* AssignedTransitionResource(const SceneDefinition& scene, std::string_view key, TransitionKind kind) {
   if (kind == TransitionKind::Mask) {
     const auto* mask = scene.Find<MaskTransition>(key);
@@ -1151,15 +1247,14 @@ const ResourceRef* AssignedTransitionResource(const SceneDefinition& scene, std:
     const auto* pag = scene.Find<PagTransition>(key);
     return pag ? &pag->resource : nullptr;
   }
-  const auto* script = scene.Find<Script>(key);
-  return script && script->kind == ScriptKind::Transition ? &script->resource : nullptr;
+  const auto* effect = scene.Find<RenderEffect>(key);
+  return effect ? &effect->program : nullptr;
 }
 
 bool IsTransitionResource(const SceneTemplate::Resource& resource, TransitionKind kind) {
   using Kind = SceneTemplate::Resource::Kind;
-  if (kind == TransitionKind::Script) return resource.kind == Kind::Script;
   if (kind == TransitionKind::Mask) return resource.kind == Kind::MaskSequence && !resource.sequence.frames.empty();
-  if (resource.kind != Kind::Pag || !resource.pag.transition_slots) return false;
+  if (kind != TransitionKind::Pag || resource.kind != Kind::Pag || !resource.pag.transition_slots) return false;
   const auto& [outgoing, incoming] = *resource.pag.transition_slots;
   const auto from = std::ranges::find(resource.pag.image_slots, outgoing, &PagEditableSlot::name);
   const auto to = std::ranges::find(resource.pag.image_slots, incoming, &PagEditableSlot::name);
@@ -1167,36 +1262,35 @@ bool IsTransitionResource(const SceneTemplate::Resource& resource, TransitionKin
          from->editable_index >= 0 && to->editable_index >= 0 && from->editable_index != to->editable_index;
 }
 
-void AssignTransition(SceneDefinition& scene, const std::string& entity, TransitionKind kind,
-                      const ResourceRef& resource, float feather, bool inverted) {
-  if (kind != TransitionKind::Mask) scene.Remove<MaskTransition>(entity);
-  if (kind != TransitionKind::Pag) scene.Remove<PagTransition>(entity);
-  if (kind != TransitionKind::Script) {
-    if (const auto* script = scene.Find<Script>(entity); script && script->kind == ScriptKind::Transition)
-      scene.Remove<Script>(entity);
-  }
-  switch (kind) {
-    case TransitionKind::Mask: {
-      const auto* current = scene.Find<MaskTransition>(entity);
-      auto effect = current ? *current : MaskTransition{};
-      effect.resource = resource;
-      effect.feather = feather;
-      effect.inverted = inverted;
-      scene.Assign(entity, std::move(effect));
-      break;
-    }
-    case TransitionKind::Pag:
-      scene.Assign(entity, PagTransition{resource});
-      break;
-    case TransitionKind::Script: {
-      const auto* current = scene.Find<Script>(entity);
-      auto effect = current && current->kind == ScriptKind::Transition ? *current : Script{};
-      effect.resource = resource;
-      effect.kind = ScriptKind::Transition;
-      scene.Assign(entity, std::move(effect));
-      break;
-    }
-  }
+struct ProgramControls {
+  ResourceRef key;
+  std::shared_ptr<const EffectProgramData> data;
+  std::string issue;
+};
+
+ProgramControls UseTransitionProgram(Context context, ProgramChoice choice) {
+  const auto loaded = UseState(ProgramControls{});
+  Lifecycle([context, choice, loaded] {
+    TaskHandle task;
+    loaded = ProgramControls{};
+    if (!choice.path.empty()) task = context.tasks.Launch([choice, loaded]() -> Task<void> {
+      try {
+        const auto data = co_await RunWorker([file = File(choice.path)] {
+          return std::make_shared<const EffectProgramData>(EffectProgramData::Load(file));
+        });
+        loaded = ProgramControls{choice.key, data,
+            IsTransitionProgram(*data) ? std::string{} : "转场程序需要 from 和 to 两个输入"};
+      } catch (const std::exception& error) {
+        loaded = ProgramControls{choice.key, {}, error.what()};
+      }
+    });
+    return [task] { task.Cancel(); };
+  }, choice.key.key, choice.path);
+  if (const auto* builtin = EffectProgramData::FindBuiltin(choice.key))
+    return {choice.key, std::make_shared<const EffectProgramData>(*builtin), {}};
+  if (!choice.key.key.empty() && choice.path.empty()) return {choice.key, {}, "找不到效果程序资源"};
+  const auto result = loaded.Get();
+  return result.key == choice.key ? result : ProgramControls{choice.key};
 }
 
 [[huxerui::composable]]
@@ -1215,6 +1309,8 @@ View TransitionDialog(Context context, const Studio& studio, bool editing) {
   const auto cut_choice = UseState(std::optional<std::size_t>{});
   const auto kind_choice = UseState(std::optional<TransitionKind>{});
   const auto resource_choice = UseState(ResourceRef{});
+  const auto script_choice = UseState(std::optional<ResourceRef>{});
+  const auto overrides = UseState(std::vector<std::pair<std::string, std::string>>{});
   const auto duration_input = UseState(TextEditingValue::FromText(stored_duration));
   const auto feather = UseState(mask ? mask->feather : MaskTransition{}.feather);
   const auto inverted = UseState(mask && mask->inverted);
@@ -1263,11 +1359,11 @@ View TransitionDialog(Context context, const Studio& studio, bool editing) {
   for (const auto& candidate : cuts)
     cut_labels.push_back(std::string(scene.EntityLabel(candidate.from)) + " → " + std::string(scene.EntityLabel(candidate.to)));
 
-  constexpr std::array kinds{TransitionKind::Mask, TransitionKind::Pag, TransitionKind::Script};
+  constexpr std::array kinds{TransitionKind::Mask, TransitionKind::Pag, TransitionKind::Program};
   const auto stored_kind = TransitionKindOf(scene, key).value_or(TransitionKind::Mask);
-  const auto kind = kind_choice.Get().value_or(studio.transition_script.empty() ? stored_kind : TransitionKind::Script);
+  const auto kind = kind_choice.Get().value_or(studio.transition_script.empty() ? stored_kind : TransitionKind::Program);
   const auto kind_index = static_cast<std::size_t>(std::ranges::find(kinds, kind) - kinds.begin());
-  const std::array labels{"遮罩序列", "PAG 素材", "JS 脚本"};
+  const std::array labels{"遮罩序列", "PAG 素材", "效果程序"};
   const auto preset = BuiltinTransitionResources(kind);
   const auto preset_name = kind == TransitionKind::Mask ? "内置扫场" : "内置叠化";
   const auto can_add_preset = !preset.empty() && std::ranges::all_of(preset, [&](const auto& item) {
@@ -1290,30 +1386,132 @@ View TransitionDialog(Context context, const Studio& studio, bool editing) {
   }
   const auto* assigned = AssignedTransitionResource(scene, key, kind);
   auto desired = resource_choice.Get();
-  if (kind == TransitionKind::Script && !studio.transition_script.empty()) desired = {studio.transition_script};
   if (desired.key.empty() && assigned) desired = *assigned;
   const auto selected = std::ranges::find_if(resources, [&](const auto* entry) { return entry->reference == desired; });
   const auto resource_index = selected == resources.end() ? 0 : static_cast<std::size_t>(selected - resources.begin());
 
+  const auto program_choices = TransitionPrograms(document);
+  const auto program_key = desired.key.empty() ? ResourceRef{"builtin/crossfade"} : desired;
+  const auto selected_program = std::ranges::find(program_choices, program_key, &ProgramChoice::key);
+  const auto program_index = selected_program == program_choices.end() ? 0U
+      : static_cast<std::size_t>(selected_program - program_choices.begin());
+  const auto program = UseTransitionProgram(context, kind == TransitionKind::Program
+      ? (selected_program == program_choices.end() ? ProgramChoice{program_key} : *selected_program)
+      : ProgramChoice{});
+  const auto* authored_effect = scene.Find<RenderEffect>(key);
+  auto parameters = authored_effect && authored_effect->program == program_key ? authored_effect->parameters
+                                                                                : std::vector<ScalarParameter>{};
+  const auto values = overrides.Get();
+  bool valid_parameters = true;
+  for (const auto& [name, text] : values) {
+    std::istringstream input(text);
+    input.imbue(std::locale::classic());
+    float number{};
+    if (!(input >> number) || (input >> std::ws).peek() != std::char_traits<char>::eof() || !std::isfinite(number)) {
+      valid_parameters = false;
+      continue;
+    }
+    const auto found = std::ranges::find(parameters, name, &ScalarParameter::name);
+    if (found == parameters.end()) parameters.push_back({name, number});
+    else found->value = number;
+  }
+  std::erase_if(parameters, [&](const ScalarParameter& parameter) {
+    return program.data && std::ranges::find(program.data->parameters, parameter.name,
+        &EffectProgramData::Parameter::name) == program.data->parameters.end();
+  });
+
+  const auto* authored_script = scene.Find<Script>(key);
+  const auto controller = studio.transition_script.empty()
+      ? script_choice.Get().value_or(authored_script ? authored_script->resource : ResourceRef{})
+      : ResourceRef{studio.transition_script};
   std::vector<View> fields;
   if (fixed_cut) fields.push_back(KeyValue(context, "连接片段", cut_labels[cut_index]));
   else fields.push_back(Choice(context, "连接片段", std::move(cut_labels), cut_index,
                               [cut_choice](std::size_t index) { cut_choice = index; }));
-  fields.push_back(Choice(context, "转场类型", {"遮罩", "PAG", "JS"}, kind_index,
-      [kind_choice, resource_choice, context, kinds](std::size_t index) {
+  fields.push_back(Choice(context, "转场类型", {"遮罩", "PAG", "可编程"}, kind_index,
+      [kind_choice, resource_choice, overrides, context, kinds](std::size_t index) {
         kind_choice = kinds[index];
         resource_choice = ResourceRef{};
+        overrides = std::vector<std::pair<std::string, std::string>>{};
         context.studio.Update([](auto& value) { value.transition_script.clear(); });
       }));
-  if (resources.empty()) {
-    if (kind == TransitionKind::Script) {
-      fields.push_back(Action(context, "新建 JS 脚本", [context] { OpenScriptEditor(context); }, Tone::Surface));
-      fields.push_back(Action(context, "导入 JS 文件", [context] { PickScriptFile(context); }, Tone::Surface,
-                             context.picker && context.picker->CanOpenFiles()));
-    } else {
-      fields.push_back(Label(kind == TransitionKind::Mask ? "模板中没有可用的遮罩序列"
-          : "模板中没有配置出场和入场图层的 PAG 素材", context, 12.0F, true));
+  if (kind == TransitionKind::Program) {
+    std::vector<ResourceRef> programs;
+    std::vector<std::string> names;
+    for (const auto& choice : program_choices) {
+      programs.push_back(choice.key);
+      names.push_back(ProgramLabel(choice.key));
     }
+    if (selected_program == program_choices.end()) {
+      programs.insert(programs.begin(), program_key);
+      names.insert(names.begin(), program_key.key + "（资源不可用）");
+    }
+    fields.push_back(Choice(context, "效果程序", std::move(names), program_index,
+        [programs = std::move(programs), resource_choice, overrides](std::size_t index) {
+          resource_choice = programs[index];
+          overrides = std::vector<std::pair<std::string, std::string>>{};
+        }));
+    if (program.data && program.issue.empty()) {
+      for (const auto& param : program.data->parameters) {
+        const auto current = std::ranges::find(parameters, param.name, &ScalarParameter::name);
+        auto value = current == parameters.end() ? ScalarParameter{param.name, param.default_value} : *current;
+        if (!value.keys.empty()) {
+          fields.push_back(KeyValue(context, param.name, "由参数关键帧控制"));
+          continue;
+        }
+        const auto changed = std::ranges::find(values, param.name, &std::pair<std::string, std::string>::first);
+        std::ostringstream formatted;
+        formatted.imbue(std::locale::classic());
+        formatted << std::setprecision(7) << value.value;
+        fields.push_back(EditField(context, param.name, changed == values.end() ? formatted.str() : changed->second,
+            [overrides, name = param.name](std::string text) {
+              overrides.Update([&](auto& values) {
+                const auto found = std::ranges::find(values, name, &std::pair<std::string, std::string>::first);
+                if (found == values.end()) values.emplace_back(name, std::move(text));
+                else found->second = std::move(text);
+              });
+            }, program_key.key + ":param:" + param.name));
+      }
+      std::vector<View> steps;
+      for (const auto& pass : program.data->passes) {
+        std::string inputs;
+        for (const auto& slot : pass.inputs) {
+          if (!inputs.empty()) inputs += " · ";
+          inputs += slot.slot + " ← " + slot.source;
+        }
+        steps.push_back(Column { KeyValue(context, pass.name, pass.shader.key),
+            Label(std::move(inputs), context, 11.0F, true) }.With(CrossAlign(CrossAxisAlignment::Stretch)));
+      }
+      fields.push_back(Group(context, "渲染步骤", std::move(steps), {}, false));
+    } else {
+      fields.push_back(Label(program.issue.empty() ? "等待载入效果程序" : program.issue, context, 12.0F, true));
+    }
+    std::vector<ResourceRef> scripts{{}};
+    std::vector<std::string> script_names{"无"};
+    for (const auto& entry : authored.resources) if (entry.kind == SceneTemplate::Resource::Kind::Script) {
+      scripts.push_back(entry.reference);
+      script_names.push_back(entry.reference.key);
+    }
+    auto selected_script = std::ranges::find(scripts, controller);
+    if (selected_script == scripts.end()) {
+      scripts.push_back(controller);
+      script_names.push_back(controller.key + "（资源不可用）");
+    }
+    const auto index = static_cast<std::size_t>(std::ranges::find(scripts, controller) - scripts.begin());
+    fields.push_back(Choice(context, "控制脚本", std::move(script_names), index,
+        [script_choice, context, scripts = std::move(scripts)](std::size_t choice) {
+          script_choice = scripts[choice];
+          context.studio.Update([](auto& value) { value.transition_script.clear(); });
+        }));
+    fields.push_back(Row {
+      Action(context, controller.key.empty() ? "新建 JS" : "编辑 JS",
+          [context, controller] { OpenScriptEditor(context, controller.key); }, Tone::Surface),
+      Action(context, "导入 JS", [context] { PickScriptFile(context); }, Tone::Surface,
+          context.picker && context.picker->CanOpenFiles()),
+    }.With(Spacing(6.0F)));
+  } else if (resources.empty()) {
+    fields.push_back(Label(kind == TransitionKind::Mask ? "模板中没有可用的遮罩序列"
+        : "模板中没有配置出场和入场图层的 PAG 素材", context, 12.0F, true));
   } else {
     std::vector<ResourceRef> references;
     for (const auto* entry : resources) references.push_back(entry->reference);
@@ -1327,7 +1525,7 @@ View TransitionDialog(Context context, const Studio& studio, bool editing) {
       else fields.push_back(Field(context, "羽化", Slider(feather.Get() * 100.0F).Range(0.0F, 100.0F).Step(1.0F)
           .OnChanged([feather](float value) { feather = value / 100.0F; }).With(Semantics{.label = "羽化"})));
       fields.push_back(Checkbox("反转遮罩", inverted.Get()).OnChanged([inverted](bool value) { inverted = value; }));
-    } else if (kind == TransitionKind::Pag) {
+    } else {
       const auto& [outgoing, incoming] = *resources[resource_index]->pag.transition_slots;
       fields.push_back(KeyValue(context, "图层", outgoing + " → " + incoming));
     }
@@ -1342,13 +1540,19 @@ View TransitionDialog(Context context, const Studio& studio, bool editing) {
   const bool valid_duration = same_duration || (parsed.ec == std::errc{} && parsed.ptr == end && duration > 0);
   fields.push_back(Field(context, "时长 (ms)", TextField(duration_input).Label("转场时长（毫秒）").MaxLength(10)
       .OnChanged([duration_input](const TextEditingValue& value) { duration_input = value; })));
+  if (!valid_parameters) fields.push_back(Label("请输入有效的效果参数", context, 12.0F));
   if (!issue.Get().empty()) fields.push_back(Label(issue.Get(), context, 12.0F));
 
-  const auto resource = resources.empty() ? ResourceRef{} : resources[resource_index]->reference;
+  const auto resource = kind == TransitionKind::Program ? program_key
+      : resources.empty() ? ResourceRef{} : resources[resource_index]->reference;
+  const bool valid_resource = kind == TransitionKind::Program ? program.data && program.issue.empty() && valid_parameters &&
+      (controller.key.empty() || std::ranges::any_of(authored.resources, [&](const auto& entry) {
+        return entry.kind == SceneTemplate::Resource::Kind::Script && entry.reference == controller;
+      })) : !resources.empty();
   const auto add_preset = can_add_preset && resource == preset.front().reference;
   auto apply = Action(context, editing ? "应用" : "添加",
       [context, key, editing, fixed_cut, cut, kind, resource, preset = add_preset ? preset : std::vector<SceneTemplate::Resource>{},
-       overlap, feather, inverted, issue, close] {
+       overlap, feather, inverted, issue, close, controller, parameters] {
         bool applied = false;
         context.studio.Update([&](auto& state) {
           try {
@@ -1358,11 +1562,11 @@ View TransitionDialog(Context context, const Studio& studio, bool editing) {
             if (!editing) {
               scene.AddEntity(entity);
               scene.SetEntityLabel(entity, "转场");
-            } else if (scene.EntityLabel(entity) == "JS 转场" && kind != TransitionKind::Script) {
+            } else if (scene.EntityLabel(entity) == "JS 转场" && kind != TransitionKind::Program) {
               scene.SetEntityLabel(entity, "转场");
             }
             next.resources.insert(next.resources.end(), preset.begin(), preset.end());
-            AssignTransition(scene, entity, kind, resource, feather.Get(), inverted.Get());
+            AssignTransition(scene, entity, kind, resource, feather.Get(), inverted.Get(), controller, parameters);
             scene.SetTransition(entity, cut.from, cut.to, overlap);
             state.CommitEdit(std::move(next));
             state.selected = entity;
@@ -1372,9 +1576,10 @@ View TransitionDialog(Context context, const Studio& studio, bool editing) {
           } catch (const std::exception& failure) { issue = failure.what(); }
         });
         if (applied) close();
-      }, Tone::Primary, valid_duration && !resource.key.empty());
-  return DialogFrame(context, title, Column(std::move(fields)).With(Spacing(9.0F),
-      CrossAlign(CrossAxisAlignment::Stretch)), std::move(apply), close, std::move(remove));
+      }, Tone::Primary, valid_duration && valid_resource);
+  const auto content = ScrollView(Column(std::move(fields)).With(Spacing(9.0F),
+      CrossAlign(CrossAxisAlignment::Stretch))).With(Frame{.max_height = context.compact ? 390.0F : 510.0F});
+  return DialogFrame(context, title, content, std::move(apply), close, std::move(remove)).With(AvoidKeyboard{});
 }
 
 } // namespace
@@ -1435,10 +1640,16 @@ View DesignerDialog(Context context, const Studio& studio, DialogPage page) {
   } else if (page == DialogPage::AddComponent) {
     title = "添加组件";
     const auto assigned = authored.scene.ComponentTypes(key);
+    const auto* media = FindMediaSlot(authored, key);
     const auto query = search.Get().text;
     std::vector<View> choices;
     for (const auto type : kinds) {
       if (std::ranges::find(assigned, type) != assigned.end()) continue;
+      if (type == "RenderEffect" && media) continue;
+      if (type == "EffectStack" && (!media || media->live || media->kind != TrackKind::Video ||
+                                    authored.scene.Find<PagInputSlot>(key))) continue;
+      if (type == "TransformAnimation2D" && authored.scene.Find<BeatMotion>(key)) continue;
+      if (type == "BeatMotion" && authored.scene.Find<TransformAnimation2D>(key)) continue;
       const auto name = ComponentName(type);
       const auto code = std::ranges::search(type, query, [](unsigned char a, unsigned char b) {
         return std::tolower(a) == std::tolower(b);

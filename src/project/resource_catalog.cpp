@@ -313,6 +313,14 @@ void ResourceInputs::RegisterScript(ResourceRef reference, File file) {
   RegisterResource(std::move(reference), ReadScriptSource(std::move(stream).Value()));
 }
 
+void ResourceInputs::RegisterResource(ResourceRef reference, ShaderData shader) {
+  Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(shader)); });
+}
+
+void ResourceInputs::RegisterResource(ResourceRef reference, EffectProgramData program) {
+  Add([&](ResourceCatalog& catalog) { catalog.Register(std::move(reference), std::move(program)); });
+}
+
 void ResourceInputs::RegisterScript(ResourceRef reference, RawAsset asset) {
   RegisterResource(std::move(reference), ReadScriptSource(asset.OpenRead()));
 }

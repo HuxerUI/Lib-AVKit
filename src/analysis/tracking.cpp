@@ -30,6 +30,7 @@ const char* Name(AnalysisCapability capability) {
 
 std::optional<AnalysisCapability> Capability(TrackedPart part) {
   switch (part) {
+    case TrackedPart::Body: return AnalysisCapability::BodyLandmarks;
     case TrackedPart::Face: return AnalysisCapability::FaceLandmarks;
     case TrackedPart::LeftHand:
     case TrackedPart::RightHand: return AnalysisCapability::HandLandmarks;
@@ -75,6 +76,7 @@ std::optional<Point> FindLandmark(const SubjectLandmarks& points, std::string_vi
 
 std::string_view BodyPoint(TrackedPart part) {
   switch (part) {
+    case TrackedPart::Body: return "left_shoulder";
     case TrackedPart::Face: return "head";
     case TrackedPart::LeftHand: return "left_wrist";
     case TrackedPart::RightHand: return "right_wrist";
@@ -84,6 +86,7 @@ std::string_view BodyPoint(TrackedPart part) {
 
 std::optional<TrackedPartSample>& Part(TrackedPersonSample& person, TrackedPart part) {
   switch (part) {
+    case TrackedPart::Body: return person.body;
     case TrackedPart::Face: return person.face;
     case TrackedPart::LeftHand: return person.left_hand;
     case TrackedPart::RightHand: return person.right_hand;
@@ -201,7 +204,7 @@ struct SourceTracking::Impl {
     if (!models.empty() && models.front().config.format == image.format &&
         models.front().config.storage == image.Storage()) return;
     if (!models.empty()) Reset();
-    const bool body = Uses(AnalysisCapability::HandLandmarks);
+    const bool body = Uses(AnalysisCapability::BodyLandmarks) || Uses(AnalysisCapability::HandLandmarks);
     for (const auto capability : {AnalysisCapability::BodyLandmarks, AnalysisCapability::FaceLandmarks,
                                   AnalysisCapability::HandLandmarks}) {
       if (capability == AnalysisCapability::BodyLandmarks ? !body : !Uses(capability)) continue;
@@ -395,6 +398,36 @@ struct SourceTracking::Impl {
     return result;
   }
 
+  TrackedPersonSample* ConfirmPrimaryHands(TrackingFrame& result, const VideoFrame& image, const TrackingFrame* previous) {
+    hand_reference.reset();
+    const auto selected = std::ranges::find_if(result.people, [&](const auto& person) { return person.person == result.primary; });
+    if (selected == result.people.end()) return nullptr;
+    if (previous) {
+      const auto prior = std::ranges::find(previous->people, selected->person, &TrackedPersonSample::person);
+      if (prior != previous->people.end()) SuppressHandSwitch(*selected, *prior);
+    }
+    RememberHands(*selected, image);
+    return &*selected;
+  }
+
+  const TrackingFrame& Advance(const VideoFrame& image, std::stop_token stop) {
+    CheckCancelled(stop);
+    if (last && !Before(last->pts, image.pts))
+      throw std::logic_error("Asset analysis requires increasing presentation timestamps");
+    if (!models.empty() && (models.front().config.format != image.format ||
+                            models.front().config.storage != image.Storage()))
+      throw std::runtime_error("The decoded format changed while analyzing landmarks");
+    Prepare(image);
+    if (std::ranges::any_of(models, [](const auto& model) { return model.window.past_frames || model.window.future_frames; }))
+      throw std::runtime_error("Asset analysis requires models that accept a single input picture");
+    const auto read = [](const VideoFrame& target, const AnalysisWindow&) { return std::vector{target}; };
+    auto result = Evaluate(image, read, sampled.primary, stop);
+    if (Uses(AnalysisCapability::HandLandmarks)) ConfirmPrimaryHands(result, image, &sampled);
+    sampled = std::move(result);
+    last = Key(image.pts);
+    return sampled;
+  }
+
   const TrackingFrame& SampleOrdered(media::MediaTimestamp target, const ReadWindow& read,
                                      const OpenOrdered& open, std::stop_token stop) {
     if (!ordered_frames.empty() && !Before(ordered_frames.rbegin()->first, target)) {
@@ -421,13 +454,9 @@ struct SourceTracking::Impl {
       auto result = Evaluate(*pending, read, primary, stop);
       primary = result.primary;
       TrackingFrame cached{{}, primary};
-      const auto selected = std::ranges::find_if(result.people, [&](const auto& person) { return person.person == primary; });
-      hand_reference.reset();
-      if (selected != result.people.end()) {
-        if (!ordered_frames.empty() && !ordered_frames.rbegin()->second.people.empty())
-          SuppressHandSwitch(*selected, ordered_frames.rbegin()->second.people.front());
-        RememberHands(*selected, *pending);
-        selected->body.reset();
+      const auto* previous = ordered_frames.empty() ? nullptr : &ordered_frames.rbegin()->second;
+      if (auto* selected = ConfirmPrimaryHands(result, *pending, previous)) {
+        if (!Uses(AnalysisCapability::BodyLandmarks)) selected->body.reset();
         cached.people.push_back(std::move(*selected));
       }
       pending.reset();
@@ -469,6 +498,10 @@ const TrackingFrame& SourceTracking::Sample(const VideoFrame& image, const ReadW
     impl_->Reset();
     throw;
   }
+}
+
+const TrackingFrame& SourceTracking::Advance(const VideoFrame& image, std::stop_token stop) {
+  return impl_->Advance(image, stop);
 }
 
 void SourceTracking::Reset() {

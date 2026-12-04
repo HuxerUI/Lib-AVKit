@@ -1,0 +1,366 @@
+{
+  "key": "motion-reel",
+  "media_slots": [
+    {
+      "default_resource": "motion-reel/video",
+      "entity_keys": [
+        "opening-sleeve",
+        "open-arms",
+        "footwork",
+        "turn-arc",
+        "turn-reveal",
+        "face-reveal",
+        "sleeve-match",
+        "wide-reframe",
+        "closing-sleeve"
+      ],
+      "kind": "video",
+      "name": "红袖独舞"
+    },
+    {
+      "default_resource": "motion-reel/foreground",
+      "entity_keys": ["stage-reveal", "orbit-parallax"],
+      "kind": "video",
+      "name": "幕前台柱"
+    },
+    {
+      "default_resource": "motion-reel/music",
+      "entity_keys": ["imperial-china"],
+      "kind": "audio",
+      "name": "Imperial China Cinematic"
+    }
+  ],
+  "name": "AVKit 运镜样片 · 红袖",
+  "placement": 0,
+  "resources": [
+    {"key": "motion-reel/video", "kind": "file", "path": "gubei.mp4"},
+    {"key": "motion-reel/foreground", "kind": "file", "path": "stage_curtain.png"},
+    {"key": "motion-reel/music", "kind": "file", "path": "imperial_china.m4a"},
+    {"key": "motion-reel/shader", "kind": "shader", "path": "showcase_shader.json"},
+    {"key": "motion-reel/camera", "kind": "script", "path": "showcase.js"},
+    {"key": "motion-reel/showcase", "kind": "effect-program", "path": "showcase_program.json"}
+  ],
+  "scene": {
+    "canvas_size": {"height": 720, "width": 1280},
+    "entities": [
+      {"components": {"TrackKind": "video"}, "key": "picture"},
+      {
+        "components": {
+          "SourceTiming": {"trim": {"end": {"ticks": 336, "timescale": 24}, "start": {"ticks": 240, "timescale": 24}}},
+          "TimeRange": {"end": {"ticks": 96, "timescale": 24}, "start": {"ticks": 0, "timescale": 24}},
+          "TransformAnimation2D": {
+            "cover_canvas": true,
+            "keys": [
+              {"interpolation": 4, "time": {"ticks": 0, "timescale": 24}, "value": {"rotation_degrees": -4.0, "scale": {"height": 1.4800000190734863, "width": 1.4800000190734863}, "translation": {"x": 0.1599999964237213, "y": -0.10000000149011612}}},
+              {"interpolation": 2, "time": {"ticks": 19, "timescale": 24}, "value": {"rotation_degrees": 1.0, "scale": {"height": 1.5700000524520874, "width": 1.5700000524520874}, "translation": {"x": 0.014999999664723873, "y": -0.06499999761581421}}},
+              {"interpolation": 3, "time": {"ticks": 29, "timescale": 24}, "value": {"rotation_degrees": 5.0, "scale": {"height": 2.0, "width": 2.0}, "translation": {"x": -0.11500000208616257, "y": 0.09000000357627869}}},
+              {"interpolation": 4, "time": {"ticks": 36, "timescale": 24}, "value": {"rotation_degrees": 8.0, "scale": {"height": 2.4200000762939453, "width": 2.4200000762939453}, "translation": {"x": -0.2199999988079071, "y": 0.1899999976158142}}},
+              {"interpolation": 3, "time": {"ticks": 45, "timescale": 24}, "value": {"rotation_degrees": 2.0, "scale": {"height": 1.8799999952316284, "width": 1.8799999952316284}, "translation": {"x": -0.1599999964237213, "y": 0.04500000178813934}}},
+              {"interpolation": 4, "time": {"ticks": 59, "timescale": 24}, "value": {"rotation_degrees": 4.0, "scale": {"height": 1.9800000190734863, "width": 1.9800000190734863}, "translation": {"x": -0.13500000536441803, "y": 0.07000000029802322}}},
+              {"interpolation": 2, "time": {"ticks": 72, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.7000000476837158, "width": 1.7000000476837158}, "translation": {"x": -0.11999999731779099, "y": -0.029999999329447746}}},
+              {"interpolation": 4, "time": {"ticks": 84, "timescale": 24}, "value": {"rotation_degrees": 5.0, "scale": {"height": 1.9199999570846558, "width": 1.9199999570846558}, "translation": {"x": 0.11999999731779099, "y": 0.04500000178813934}}}
+            ],
+            "scale_anchor": {"x": 0.5, "y": 0.5}
+          }
+        },
+        "key": "opening-sleeve",
+        "parent": "picture"
+      },
+      {
+        "components": {
+          "SourceTiming": {"trim": {"end": {"ticks": 433, "timescale": 24}, "start": {"ticks": 361, "timescale": 24}}},
+          "TimeRange": {"end": {"ticks": 144, "timescale": 24}, "start": {"ticks": 72, "timescale": 24}},
+          "TransformAnimation2D": {
+            "cover_canvas": true,
+            "keys": [
+              {"interpolation": 3, "time": {"ticks": 12, "timescale": 24}, "value": {"rotation_degrees": 5.0, "scale": {"height": 1.8600000143051147, "width": 1.8600000143051147}, "translation": {"x": -0.10000000149011612, "y": 0.03999999910593033}}},
+              {"interpolation": 4, "time": {"ticks": 21, "timescale": 24}, "value": {"rotation_degrees": 2.0, "scale": {"height": 1.75, "width": 1.75}, "translation": {"x": 0.02500000037252903, "y": -0.029999999329447746}}},
+              {"interpolation": 3, "time": {"ticks": 31, "timescale": 24}, "value": {"rotation_degrees": -2.0, "scale": {"height": 1.559999942779541, "width": 1.559999942779541}, "translation": {"x": -0.03999999910593033, "y": -0.07999999821186066}}},
+              {"interpolation": 4, "time": {"ticks": 43, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.649999976158142, "width": 1.649999976158142}, "translation": {"x": -0.03500000014901161, "y": -0.06499999761581421}}},
+              {"interpolation": 4, "time": {"ticks": 72, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.4600000381469727, "width": 1.4600000381469727}, "translation": {"x": 0.06499999761581421, "y": -0.11999999731779099}}}
+            ],
+            "scale_anchor": {"x": 0.5, "y": 0.5}
+          }
+        },
+        "key": "open-arms",
+        "parent": "picture"
+      },
+      {
+        "components": {
+          "RenderEffect": {
+            "parameters": [
+              {"name": "mode", "value": 0.0},
+              {"name": "direction", "value": 1.0},
+              {"name": "focusX", "value": 0.5199999809265137},
+              {"name": "focusY", "value": 0.3799999952316284},
+              {
+                "keys": [
+                  {"interpolation": 2, "time": {"ticks": 0, "timescale": 24}, "value": 0.6800000071525574},
+                  {"interpolation": 3, "time": {"ticks": 12, "timescale": 24}, "value": 1.0},
+                  {"interpolation": 1, "time": {"ticks": 24, "timescale": 24}, "value": 0.6800000071525574}
+                ],
+                "name": "strength",
+                "value": 1.0
+              }
+            ],
+            "program": "motion-reel/showcase"
+          },
+          "Script": {"kind": 1, "resource": "motion-reel/camera"},
+          "TimeRange": {"end": {"ticks": 96, "timescale": 24}, "start": {"ticks": 72, "timescale": 24}}
+        },
+        "key": "silk-fold",
+        "transition": {"from": "opening-sleeve", "to": "open-arms"}
+      },
+      {
+        "components": {
+          "SourceTiming": {"trim": {"end": {"ticks": 198, "timescale": 24}, "start": {"ticks": 126, "timescale": 24}}},
+          "TimeRange": {"end": {"ticks": 216, "timescale": 24}, "start": {"ticks": 144, "timescale": 24}},
+          "TransformAnimation2D": {
+            "cover_canvas": true,
+            "keys": [
+              {"interpolation": 4, "time": {"ticks": 0, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.2300000190734863, "width": 1.2300000190734863}, "translation": {"x": -0.0949999988079071, "y": -0.14000000059604645}}},
+              {"interpolation": 1, "time": {"ticks": 29, "timescale": 24}, "value": {"rotation_degrees": -1.0, "scale": {"height": 1.25, "width": 1.25}, "translation": {"x": -0.054999999701976776, "y": -0.15000000596046448}}},
+              {"interpolation": 3, "time": {"ticks": 55, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.2899999618530273, "width": 1.2899999618530273}, "translation": {"x": 0.02500000037252903, "y": -0.15000000596046448}}},
+              {"interpolation": 4, "time": {"ticks": 71, "timescale": 24}, "value": {"rotation_degrees": 1.0, "scale": {"height": 1.399999976158142, "width": 1.399999976158142}, "translation": {"x": 0.06499999761581421, "y": -0.17000000178813934}}}
+            ],
+            "scale_anchor": {"x": 0.5, "y": 0.5}
+          }
+        },
+        "key": "footwork",
+        "parent": "picture"
+      },
+      {
+        "components": {
+          "SourceTiming": {"trim": {"end": {"ticks": 559, "timescale": 24}, "start": {"ticks": 437, "timescale": 24}}},
+          "TimeRange": {"end": {"ticks": 338, "timescale": 24}, "start": {"ticks": 216, "timescale": 24}},
+          "TransformAnimation2D": {
+            "cover_canvas": true,
+            "keys": [
+              {"interpolation": 4, "time": {"ticks": 0, "timescale": 24}, "value": {"rotation_degrees": -2.0, "scale": {"height": 1.4800000190734863, "width": 1.4800000190734863}, "translation": {"x": 0.10000000149011612, "y": -0.08500000089406967}}},
+              {"interpolation": 4, "time": {"ticks": 21, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.4199999570846558, "width": 1.4199999570846558}, "translation": {"x": 0.10000000149011612, "y": -0.10999999940395355}}},
+              {"interpolation": 2, "time": {"ticks": 32, "timescale": 24}, "value": {"rotation_degrees": -3.0, "scale": {"height": 1.6299999952316284, "width": 1.6299999952316284}, "translation": {"x": 0.14000000059604645, "y": -0.054999999701976776}}},
+              {"interpolation": 3, "time": {"ticks": 39, "timescale": 24}, "value": {"rotation_degrees": -5.0, "scale": {"height": 1.9500000476837158, "width": 1.9500000476837158}, "translation": {"x": 0.15000000596046448, "y": 0.054999999701976776}}},
+              {"interpolation": 4, "time": {"ticks": 45, "timescale": 24}, "value": {"rotation_degrees": -8.0, "scale": {"height": 2.3299999237060547, "width": 2.3299999237060547}, "translation": {"x": 0.1899999976158142, "y": 0.14000000059604645}}},
+              {"interpolation": 3, "time": {"ticks": 55, "timescale": 24}, "value": {"rotation_degrees": 1.0, "scale": {"height": 1.7799999713897705, "width": 1.7799999713897705}, "translation": {"x": 0.17000000178813934, "y": -0.014999999664723873}}},
+              {"interpolation": 4, "time": {"ticks": 64, "timescale": 24}, "value": {"rotation_degrees": -2.0, "scale": {"height": 1.8799999952316284, "width": 1.8799999952316284}, "translation": {"x": 0.20000000298023224, "y": 0.02500000037252903}}},
+              {"interpolation": 2, "time": {"ticks": 79, "timescale": 24}, "value": {"rotation_degrees": -4.0, "scale": {"height": 1.5499999523162842, "width": 1.5499999523162842}, "translation": {"x": 0.25, "y": -0.11999999731779099}}},
+              {"interpolation": 1, "time": {"ticks": 96, "timescale": 24}, "value": {"rotation_degrees": -13.0, "scale": {"height": 1.9900000095367432, "width": 1.9900000095367432}, "translation": {"x": 0.2199999988079071, "y": -0.02500000037252903}}},
+              {"interpolation": 1, "time": {"ticks": 108, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 2.0799999237060547, "width": 2.0799999237060547}, "translation": {"x": 0.10999999940395355, "y": 0.07500000298023224}}},
+              {"interpolation": 4, "time": {"ticks": 122, "timescale": 24}, "value": {"rotation_degrees": 8.0, "scale": {"height": 1.7899999618530273, "width": 1.7899999618530273}, "translation": {"x": 0.03500000014901161, "y": -0.014999999664723873}}}
+            ],
+            "scale_anchor": {"x": 0.5, "y": 0.5}
+          }
+        },
+        "key": "turn-arc",
+        "parent": "picture"
+      },
+      {
+        "components": {
+          "SourceTiming": {"trim": {"end": {"ticks": 631, "timescale": 24}, "start": {"ticks": 557, "timescale": 24}}},
+          "TimeRange": {"end": {"ticks": 384, "timescale": 24}, "start": {"ticks": 310, "timescale": 24}},
+          "TransformAnimation2D": {
+            "cover_canvas": true,
+            "keys": [
+              {"interpolation": 3, "time": {"ticks": 0, "timescale": 24}, "value": {"rotation_degrees": 8.0, "scale": {"height": 1.7300000190734863, "width": 1.7300000190734863}, "translation": {"x": 0.054999999701976776, "y": -0.02500000037252903}}},
+              {"interpolation": 4, "time": {"ticks": 22, "timescale": 24}, "value": {"rotation_degrees": 12.0, "scale": {"height": 1.6200000047683716, "width": 1.6200000047683716}, "translation": {"x": 0.03500000014901161, "y": -0.06700000166893005}}},
+              {"interpolation": 3, "time": {"ticks": 34, "timescale": 24}, "value": {"rotation_degrees": 3.0, "scale": {"height": 1.2400000095367432, "width": 1.2400000095367432}, "translation": {"x": 0.02500000037252903, "y": -0.12999999523162842}}},
+              {"interpolation": 4, "time": {"ticks": 48, "timescale": 24}, "value": {"rotation_degrees": -2.0, "scale": {"height": 1.3700000047683716, "width": 1.3700000047683716}, "translation": {"x": 0.014999999664723873, "y": -0.11999999731779099}}},
+              {"interpolation": 4, "time": {"ticks": 74, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.2899999618530273, "width": 1.2899999618530273}, "translation": {"x": 0.029999999329447746, "y": -0.10999999940395355}}}
+            ],
+            "scale_anchor": {"x": 0.5, "y": 0.5}
+          }
+        },
+        "key": "turn-reveal",
+        "parent": "picture"
+      },
+      {
+        "components": {
+          "RenderEffect": {
+            "parameters": [
+              {"name": "mode", "value": 1.0},
+              {"name": "direction", "value": -1.0},
+              {"name": "focusX", "value": 0.47999998927116394},
+              {"name": "focusY", "value": 0.41999998688697815},
+              {
+                "keys": [
+                  {"interpolation": 2, "time": {"ticks": 0, "timescale": 24}, "value": 0.6800000071525574},
+                  {"interpolation": 3, "time": {"ticks": 14, "timescale": 24}, "value": 1.0},
+                  {"interpolation": 1, "time": {"ticks": 28, "timescale": 24}, "value": 0.6800000071525574}
+                ],
+                "name": "strength",
+                "value": 1.0
+              }
+            ],
+            "program": "motion-reel/showcase"
+          },
+          "Script": {"kind": 1, "resource": "motion-reel/camera"},
+          "TimeRange": {"end": {"ticks": 338, "timescale": 24}, "start": {"ticks": 310, "timescale": 24}}
+        },
+        "key": "prism",
+        "transition": {"from": "turn-arc", "to": "turn-reveal"}
+      },
+      {
+        "components": {
+          "SourceTiming": {"trim": {"end": {"ticks": 724, "timescale": 24}, "start": {"ticks": 630, "timescale": 24}}},
+          "TimeRange": {"end": {"ticks": 478, "timescale": 24}, "start": {"ticks": 384, "timescale": 24}},
+          "TransformAnimation2D": {
+            "cover_canvas": true,
+            "keys": [
+              {"interpolation": 4, "time": {"ticks": 0, "timescale": 24}, "value": {"rotation_degrees": -2.0, "scale": {"height": 1.2599999904632568, "width": 1.2599999904632568}, "translation": {"x": 0.04500000178813934, "y": -0.10000000149011612}}},
+              {"interpolation": 2, "time": {"ticks": 11, "timescale": 24}, "value": {"rotation_degrees": -4.0, "scale": {"height": 1.2799999713897705, "width": 1.2799999713897705}, "translation": {"x": 0.07000000029802322, "y": -0.125}}},
+              {"interpolation": 3, "time": {"ticks": 19, "timescale": 24}, "value": {"rotation_degrees": 5.0, "scale": {"height": 1.8899999856948853, "width": 1.8899999856948853}, "translation": {"x": 0.0949999988079071, "y": 0.009999999776482582}}},
+              {"interpolation": 4, "time": {"ticks": 24, "timescale": 24}, "value": {"rotation_degrees": 10.0, "scale": {"height": 2.5199999809265137, "width": 2.5199999809265137}, "translation": {"x": 0.14000000059604645, "y": 0.1550000011920929}}},
+              {"interpolation": 3, "time": {"ticks": 33, "timescale": 24}, "value": {"rotation_degrees": -3.0, "scale": {"height": 1.940000057220459, "width": 1.940000057220459}, "translation": {"x": 0.07999999821186066, "y": 0.03500000014901161}}},
+              {"interpolation": 4, "time": {"ticks": 48, "timescale": 24}, "value": {"rotation_degrees": 2.0, "scale": {"height": 2.0199999809265137, "width": 2.0199999809265137}, "translation": {"x": 0.09000000357627869, "y": 0.05000000074505806}}},
+              {"interpolation": 2, "time": {"ticks": 66, "timescale": 24}, "value": {"rotation_degrees": -2.0, "scale": {"height": 1.659999966621399, "width": 1.659999966621399}, "translation": {"x": 0.11500000208616257, "y": -0.07500000298023224}}},
+              {"interpolation": 4, "time": {"ticks": 84, "timescale": 24}, "value": {"rotation_degrees": -5.0, "scale": {"height": 2.119999885559082, "width": 2.119999885559082}, "translation": {"x": 0.15000000596046448, "y": 0.019999999552965164}}}
+            ],
+            "scale_anchor": {"x": 0.5, "y": 0.5}
+          }
+        },
+        "key": "face-reveal",
+        "parent": "picture"
+      },
+      {
+        "components": {
+          "SourceTiming": {"trim": {"end": {"ticks": 836, "timescale": 24}, "start": {"ticks": 766, "timescale": 24}}},
+          "TimeRange": {"end": {"ticks": 528, "timescale": 24}, "start": {"ticks": 458, "timescale": 24}},
+          "TransformAnimation2D": {
+            "cover_canvas": true,
+            "keys": [
+              {"interpolation": 4, "time": {"ticks": 0, "timescale": 24}, "value": {"rotation_degrees": -9.0, "scale": {"height": 2.0, "width": 2.0}, "translation": {"x": 0.23000000417232513, "y": 0.03999999910593033}}},
+              {"interpolation": 4, "time": {"ticks": 10, "timescale": 24}, "value": {"rotation_degrees": -5.0, "scale": {"height": 2.140000104904175, "width": 2.140000104904175}, "translation": {"x": 0.2840000092983246, "y": 0.0949999988079071}}},
+              {"interpolation": 4, "time": {"ticks": 17, "timescale": 24}, "value": {"rotation_degrees": -1.0, "scale": {"height": 1.9299999475479126, "width": 1.9299999475479126}, "translation": {"x": 0.21400000154972076, "y": 0.03500000014901161}}},
+              {"interpolation": 4, "time": {"ticks": 27, "timescale": 24}, "value": {"rotation_degrees": 2.0, "scale": {"height": 1.6399999856948853, "width": 1.6399999856948853}, "translation": {"x": 0.15000000596046448, "y": -0.05999999865889549}}},
+              {"interpolation": 4, "time": {"ticks": 47, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.3200000524520874, "width": 1.3200000524520874}, "translation": {"x": 0.11999999731779099, "y": -0.10499999672174454}}},
+              {"interpolation": 4, "time": {"ticks": 67, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.3600000143051147, "width": 1.3600000143051147}, "translation": {"x": 0.09000000357627869, "y": -0.10999999940395355}}}
+            ],
+            "scale_anchor": {"x": 0.5, "y": 0.5}
+          }
+        },
+        "key": "sleeve-match",
+        "parent": "picture"
+      },
+      {
+        "components": {
+          "RenderEffect": {
+            "parameters": [
+              {"name": "mode", "value": 2.0},
+              {"name": "direction", "value": 1.0},
+              {"name": "focusX", "value": 0.3799999952316284},
+              {"name": "focusY", "value": 0.30000001192092896},
+              {
+                "keys": [
+                  {"interpolation": 2, "time": {"ticks": 0, "timescale": 24}, "value": 0.6800000071525574},
+                  {"interpolation": 3, "time": {"ticks": 10, "timescale": 24}, "value": 1.0},
+                  {"interpolation": 1, "time": {"ticks": 20, "timescale": 24}, "value": 0.6800000071525574}
+                ],
+                "name": "strength",
+                "value": 1.0
+              }
+            ],
+            "program": "motion-reel/showcase"
+          },
+          "Script": {"kind": 1, "resource": "motion-reel/camera"},
+          "TimeRange": {"end": {"ticks": 478, "timescale": 24}, "start": {"ticks": 458, "timescale": 24}}
+        },
+        "key": "lens-vortex",
+        "transition": {"from": "face-reveal", "to": "sleeve-match"}
+      },
+      {
+        "components": {
+          "SourceTiming": {"trim": {"end": {"ticks": 136, "timescale": 24}, "start": {"ticks": 24, "timescale": 24}}},
+          "TimeRange": {"end": {"ticks": 640, "timescale": 24}, "start": {"ticks": 528, "timescale": 24}},
+          "TransformAnimation2D": {
+            "cover_canvas": true,
+            "keys": [
+              {"interpolation": 4, "time": {"ticks": 0, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.2100000381469727, "width": 1.2100000381469727}, "translation": {"x": -0.11500000208616257, "y": -0.12999999523162842}}},
+              {"interpolation": 1, "time": {"ticks": 51, "timescale": 24}, "value": {"rotation_degrees": -1.0, "scale": {"height": 1.25, "width": 1.25}, "translation": {"x": -0.11999999731779099, "y": -0.14000000059604645}}},
+              {"interpolation": 2, "time": {"ticks": 90, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.3200000524520874, "width": 1.3200000524520874}, "translation": {"x": -0.15000000596046448, "y": -0.14499999582767487}}},
+              {"interpolation": 4, "time": {"ticks": 112, "timescale": 24}, "value": {"rotation_degrees": -8.0, "scale": {"height": 1.8700000047683716, "width": 1.8700000047683716}, "translation": {"x": -0.3400000035762787, "y": -0.014999999664723873}}}
+            ],
+            "scale_anchor": {"x": 0.5, "y": 0.5}
+          }
+        },
+        "key": "wide-reframe",
+        "parent": "picture"
+      },
+      {
+        "components": {
+          "SourceTiming": {"trim": {"end": {"ticks": 922, "timescale": 24}, "start": {"ticks": 834, "timescale": 24}}},
+          "TimeRange": {"end": {"ticks": 720, "timescale": 24}, "start": {"ticks": 632, "timescale": 24}},
+          "TransformAnimation2D": {
+            "cover_canvas": true,
+            "keys": [
+              {"interpolation": 3, "time": {"ticks": 0, "timescale": 24}, "value": {"rotation_degrees": -8.0, "scale": {"height": 1.8799999952316284, "width": 1.8799999952316284}, "translation": {"x": 0.36000001430511475, "y": 0.014999999664723873}}},
+              {"interpolation": 4, "time": {"ticks": 10, "timescale": 24}, "value": {"rotation_degrees": -5.0, "scale": {"height": 1.7000000476837158, "width": 1.7000000476837158}, "translation": {"x": 0.07999999821186066, "y": -0.05999999865889549}}},
+              {"interpolation": 4, "time": {"ticks": 19, "timescale": 24}, "value": {"rotation_degrees": 2.0, "scale": {"height": 1.7300000190734863, "width": 1.7300000190734863}, "translation": {"x": 0.1899999976158142, "y": -0.029999999329447746}}},
+              {"interpolation": 2, "time": {"ticks": 45, "timescale": 24}, "value": {"rotation_degrees": 1.0, "scale": {"height": 1.5299999713897705, "width": 1.5299999713897705}, "translation": {"x": 0.16500000655651093, "y": -0.07999999821186066}}},
+              {"interpolation": 4, "time": {"ticks": 53, "timescale": 24}, "value": {"rotation_degrees": -6.0, "scale": {"height": 1.9800000190734863, "width": 1.9800000190734863}, "translation": {"x": 0.25, "y": 0.03999999910593033}}},
+              {"interpolation": 3, "time": {"ticks": 64, "timescale": 24}, "value": {"rotation_degrees": 2.0, "scale": {"height": 1.4800000190734863, "width": 1.4800000190734863}, "translation": {"x": 0.15000000596046448, "y": -0.08500000089406967}}},
+              {"interpolation": 4, "time": {"ticks": 80, "timescale": 24}, "value": {"rotation_degrees": 0.0, "scale": {"height": 1.2400000095367432, "width": 1.2400000095367432}, "translation": {"x": 0.10000000149011612, "y": -0.07999999821186066}}}
+            ],
+            "scale_anchor": {"x": 0.5, "y": 0.5}
+          }
+        },
+        "key": "closing-sleeve",
+        "parent": "picture"
+      },
+      {
+        "components": {
+          "RenderEffect": {
+            "parameters": [{"name": "direction", "value": -1.0}, {"name": "blur", "value": 0.11500000208616257}],
+            "program": "builtin/whip-pan"
+          },
+          "TimeRange": {"end": {"ticks": 640, "timescale": 24}, "start": {"ticks": 632, "timescale": 24}}
+        },
+        "key": "closing-whip",
+        "transition": {"from": "wide-reframe", "to": "closing-sleeve"}
+      },
+      {"components": {"TrackKind": "video"}, "key": "foreground"},
+      {
+        "components": {
+          "TimeRange": {"end": {"ticks": 22, "timescale": 24}, "start": {"ticks": 0, "timescale": 24}},
+          "TransformAnimation2D": {
+            "cover_canvas": false,
+            "keys": [
+              {"interpolation": 3, "time": {"ticks": 0, "timescale": 24}, "value": {"rotation_degrees": -2.0, "scale": {"height": 1.25, "width": 1.399999976158142}, "translation": {"x": -0.9300000071525574, "y": -0.11999999731779099}}},
+              {"interpolation": 2, "time": {"ticks": 11, "timescale": 24}, "value": {"rotation_degrees": -3.0, "scale": {"height": 1.25, "width": 1.3200000524520874}, "translation": {"x": -1.2300000190734863, "y": -0.11999999731779099}}},
+              {"interpolation": 1, "time": {"ticks": 22, "timescale": 24}, "value": {"rotation_degrees": -4.0, "scale": {"height": 1.25, "width": 1.2999999523162842}, "translation": {"x": -1.5700000524520874, "y": -0.11999999731779099}}}
+            ],
+            "scale_anchor": {"x": 0.0, "y": 0.0}
+          }
+        },
+        "key": "stage-reveal",
+        "parent": "foreground"
+      },
+      {
+        "components": {
+          "TimeRange": {"end": {"ticks": 310, "timescale": 24}, "start": {"ticks": 273, "timescale": 24}},
+          "TransformAnimation2D": {
+            "cover_canvas": false,
+            "keys": [
+              {"interpolation": 3, "time": {"ticks": 0, "timescale": 24}, "value": {"rotation_degrees": -2.0, "scale": {"height": 1.2599999904632568, "width": 1.3300000429153442}, "translation": {"x": -1.4900000095367432, "y": -0.12999999523162842}}},
+              {"interpolation": 1, "time": {"ticks": 15, "timescale": 24}, "value": {"rotation_degrees": -8.0, "scale": {"height": 1.2599999904632568, "width": 1.340000033378601}, "translation": {"x": -1.159999966621399, "y": -0.12999999523162842}}},
+              {"interpolation": 1, "time": {"ticks": 21, "timescale": 24}, "value": {"rotation_degrees": -5.0, "scale": {"height": 1.2599999904632568, "width": 1.340000033378601}, "translation": {"x": -1.0700000524520874, "y": -0.12999999523162842}}},
+              {"interpolation": 1, "time": {"ticks": 37, "timescale": 24}, "value": {"rotation_degrees": 7.0, "scale": {"height": 1.2599999904632568, "width": 1.2799999713897705}, "translation": {"x": -1.4900000095367432, "y": -0.12999999523162842}}}
+            ],
+            "scale_anchor": {"x": 0.0, "y": 0.0}
+          }
+        },
+        "key": "orbit-parallax",
+        "parent": "foreground"
+      },
+      {"components": {"TrackKind": "audio"}, "key": "score-track"},
+      {
+        "components": {
+          "TimeRange": {"end": {"ticks": 720, "timescale": 24}, "start": {"ticks": 0, "timescale": 24}}
+        },
+        "key": "imperial-china",
+        "parent": "score-track"
+      }
+    ]
+  },
+  "text_slots": [],
+  "version": 1
+}

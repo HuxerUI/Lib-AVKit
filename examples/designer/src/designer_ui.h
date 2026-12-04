@@ -10,7 +10,7 @@ namespace designer {
 
 enum class DialogPage {
   None, NewTemplate, AddComponent, EditComponent, LinkTransition, AddTransition, EditTransition,
-  EditScript, EditResourcePath, EditPagTransitionSlots, AddMaskSequence, EditMaskSequence, DeleteEntity, LeaveTemplate, Publish
+  EditScript, EditProgram, FollowPerson, EditResourcePath, EditPagTransitionSlots, AddMaskSequence, EditMaskSequence, DeleteEntity, LeaveTemplate, Publish
 };
 enum class Tone { Quiet, Surface, Primary, Selected };
 
@@ -58,6 +58,8 @@ void PickTrialCameraInput(const Context& context);
 void PickTrialMedia(const Context& context, std::string entity, bool audio);
 void PickResourceFile(const Context& context, std::string key);
 void PickScriptFile(const Context& context);
+void PickEffectResource(const Context& context, huxerui::avkit::SceneTemplate::Resource::Kind kind);
+void OpenProgramEditor(const Context& context, std::string key = {});
 void OpenScriptEditor(const Context& context, std::string key = {});
 void ReturnFromScriptEditor(const Context& context);
 Assembly DisplayAssembly(const Context& context, const Studio& studio);
@@ -69,9 +71,15 @@ void ExportTrial(const Context& context);
 [[huxerui::composable]] huxerui::View DesignerDialog(Context context, const Studio& studio, DialogPage page);
 [[huxerui::composable]] huxerui::View ComponentEditorDialog(Context context, const Studio& studio);
 [[huxerui::composable]] huxerui::View ScriptEditorDialog(Context context, const Studio& studio);
+[[huxerui::composable]] huxerui::View ProgramEditorDialog(Context context, const Studio& studio);
 [[huxerui::composable]] huxerui::View Viewer(Context context, const Studio& studio, const Assembly& assembly);
 [[huxerui::composable]] huxerui::View Timeline(Context context, const Studio& studio, const Assembly& assembly);
 [[huxerui::composable]] huxerui::View LiveViewer(Context context, const Studio& studio);
+std::vector<double> MotionKeyTimes(const Context& context, const Studio& studio, const Assembly& assembly);
+[[huxerui::composable]] huxerui::View MotionControls(Context context, const Studio& studio, const Assembly& assembly);
+[[huxerui::composable]] huxerui::View MotionCanvas(Context context, const Studio& studio, const Assembly& assembly,
+                                                  huxerui::View picture);
+[[huxerui::composable]] huxerui::View FollowPersonDialog(Context context, const Studio& studio);
 void InstallCapture(huxerui::ApplicationContext& context);
 
 } // namespace designer

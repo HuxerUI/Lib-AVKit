@@ -4,7 +4,7 @@
 #include "designer_ui.h"
 #include "transition_assets_resources.h"
 
-#include <huxerui/avkit/asset_sampling.h>
+#include <huxerui/avkit/asset_analysis.h>
 
 #include <algorithm>
 #include <array>
@@ -250,6 +250,7 @@ Document MakeExample(TemplateKind kind) {
       scene.AddEntity(key, "main-track");
       scene.SetEntityLabel(key, label);
       scene.Assign(key, BeatLength{beats, true});
+      if (beats == 2) scene.Assign(key, BeatMotion{});
       package->media_slots.push_back({slot, {key}, TrackKind::Video});
     }
     scene.AddEntity("soundtrack");
@@ -285,8 +286,8 @@ MusicBeats AnalyzeSoundtrack(File file, PixelSize canvas, ResourceRef resource, 
   Project project(canvas);
   ResourceRef input;
   const auto revision = project.Edit([&](ProjectEdit& edit) { input = edit.Import(std::move(audio)); });
-  AssetSampler sampler({}, CodecPolicy::Auto);
-  auto markers = sampler.ReadBeats(*revision, input, track);
+  AssetAnalyzer analyzer;
+  auto markers = analyzer.AnalyzeBeats(*revision, input, track);
   if (markers.size() <= shot_count) throw std::invalid_argument("替换配乐的有效拍点不足");
   return {std::move(resource), track, std::move(markers)};
 }

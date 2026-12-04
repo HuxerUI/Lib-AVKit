@@ -68,9 +68,44 @@ std::vector<TransitionCut> TransitionCuts(const SceneTemplate& source, std::stri
 std::optional<TransitionKind> TransitionKindOf(const SceneDefinition& scene, std::string_view key) {
   if (scene.Find<MaskTransition>(key)) return TransitionKind::Mask;
   if (scene.Find<PagTransition>(key)) return TransitionKind::Pag;
-  if (const auto* script = scene.Find<Script>(key); script && script->kind == ScriptKind::Transition)
-    return TransitionKind::Script;
+  const auto* script = scene.Find<Script>(key);
+  if (scene.Find<RenderEffect>(key) || (script && script->kind == ScriptKind::Transition))
+    return TransitionKind::Program;
   return std::nullopt;
+}
+
+void AssignTransition(SceneDefinition& scene, const std::string& entity, TransitionKind kind,
+                      const ResourceRef& resource, float feather, bool inverted,
+                      const ResourceRef& controller, const std::vector<ScalarParameter>& parameters) {
+  if (kind != TransitionKind::Mask) scene.Remove<MaskTransition>(entity);
+  if (kind != TransitionKind::Pag) scene.Remove<PagTransition>(entity);
+  if (kind != TransitionKind::Program) scene.Remove<RenderEffect>(entity);
+  if (kind != TransitionKind::Program || controller.key.empty()) scene.Remove<Script>(entity);
+  switch (kind) {
+    case TransitionKind::Mask: {
+      const auto* current = scene.Find<MaskTransition>(entity);
+      auto effect = current ? *current : MaskTransition{};
+      effect.resource = resource;
+      effect.feather = feather;
+      effect.inverted = inverted;
+      scene.Assign(entity, std::move(effect));
+      break;
+    }
+    case TransitionKind::Pag:
+      scene.Assign(entity, PagTransition{resource});
+      break;
+    case TransitionKind::Program: {
+      scene.Assign(entity, RenderEffect{resource, parameters});
+      if (!controller.key.empty()) {
+        const auto* previous = scene.Find<Script>(entity);
+        auto script = previous && previous->resource == controller ? *previous : Script{};
+        script.resource = controller;
+        script.kind = ScriptKind::Transition;
+        scene.Assign(entity, std::move(script));
+      }
+      break;
+    }
+  }
 }
 
 std::vector<std::string_view> OverlayKeys(const SceneDefinition& scene) {

@@ -16,11 +16,16 @@ namespace {
 
 using media::VideoTextureOptions;
 
+ClipFit AnimatedFit(entityx::Entity entity, ClipFit layout) {
+  if (const auto animation = entity.component<const TransformAnimation2D>(); animation && animation->cover_canvas)
+    layout.fill = true;
+  return layout;
+}
+
 Affine2D FitCrop(entityx::Entity entity, const SourceCrop& crop, Size source, PixelSize canvas,
                  const ClipFit& layout, Transform2D transform) {
   auto draw_to_source = crop.DrawToSource(source);
-  const auto extent = crop.RotatedSize(source);
-  const Size aperture{extent.width * crop.area.width, extent.height * crop.area.height};
+  const auto aperture = CropAperture(crop, source);
   const Rect bounds{transform.translation.x, transform.translation.y, transform.scale.width, transform.scale.height};
   if (!layout.fill || layout.match_source_aspect) {
     const auto fitted = FitCanvasAspect(bounds, canvas, aperture);
@@ -28,11 +33,7 @@ Affine2D FitCrop(entityx::Entity entity, const SourceCrop& crop, Size source, Pi
     transform.scale = {fitted.width, fitted.height};
     entity.assign<FittedTransform2D>(transform);
   } else {
-    const auto destination_aspect = (canvas.width * bounds.width) / (canvas.height * bounds.height);
-    const auto aperture_aspect = aperture.width / aperture.height;
-    const auto width = std::min(1.0F, destination_aspect / aperture_aspect);
-    const auto height = std::min(1.0F, aperture_aspect / destination_aspect);
-    draw_to_source = Compose(draw_to_source, UvRect({(1 - width) / 2, (1 - height) / 2, width, height}));
+    draw_to_source = CropToCover(draw_to_source, aperture, canvas, bounds);
   }
   return draw_to_source;
 }
@@ -49,14 +50,14 @@ void ClipSamplingSystem::update(entityx::EntityManager& entities, entityx::Event
   std::set<entityx::Entity> analysis_sources;
   for (auto entity : entities.entities_with_components<ClipAttachment>()) {
     if (!IsLayerEnabled(entity)) continue;
-    if (entity.has_component<LandmarkAttachment>() || entity.has_component<OcclusionDepth>())
+    if (entity.has_component<FollowLandmarks>() || entity.has_component<OcclusionDepth>())
       analysis_sources.insert(entity.component<ClipAttachment>()->clip);
   }
   entities.each<ClipLocalTime, CompositionExtent, ClipFit, Transform2D>([&](entityx::Entity entity,
       const ClipLocalTime&, const CompositionExtent& extent, const ClipFit& layout, const Transform2D& transform) {
     const auto crop = entity.component<const SourceCrop>();
     const auto uv = FitCrop(entity, crop ? *crop : SourceCrop{}, {float(extent.size.width), float(extent.size.height)},
-                            canvas, layout, transform);
+                            canvas, AnimatedFit(entity, layout), transform);
     entity.assign<ClipSourceMapping>(uv, InverseAffine(uv), render::SourceSampling{uv});
   });
   entities.each<ClipLocalTime, StillImageSource, ClipFit, Transform2D>([&](entityx::Entity entity,
@@ -68,7 +69,7 @@ void ClipSamplingSystem::update(entityx::EntityManager& entities, entityx::Event
     const auto size = *image->tracks.front().display_size;
     const auto crop = entity.component<SourceCrop>();
     const auto draw_to_source = FitCrop(entity, crop ? *crop : SourceCrop{}, {float(size.width), float(size.height)},
-                                       canvas, layout, transform);
+                                       canvas, AnimatedFit(entity, layout), transform);
     entity.assign<ClipSourceMapping>(draw_to_source, InverseAffine(draw_to_source),
                                      render::SourceSampling{draw_to_source});
   });
@@ -84,7 +85,7 @@ void ClipSamplingSystem::update(entityx::EntityManager& entities, entityx::Event
     if (!IsEnabled(entity)) continue;
     const auto& picture = *entity.component<VideoFrameRef>();
     if (!picture.picture) continue;
-    const auto& layout = *entity.component<ClipFit>();
+    const auto layout = AnimatedFit(entity, *entity.component<ClipFit>());
     auto bounds = *entity.component<Transform2D>();
     if (const auto crop = entity.component<SourceCrop>()) {
       const auto [width, height] = VideoDisplaySize(picture.picture->format);

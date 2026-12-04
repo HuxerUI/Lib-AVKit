@@ -63,6 +63,10 @@ For capture on macOS and Android, CMake fetches Lib-AudioCapture and Lib-Camera 
 
 The macOS workbench supports file editing, export, PAG, and ncnn. [File workflow](docs/architecture.md#macos-file-media-milestone)
 
+Open **Templates → AVKit 运镜样片 · 红袖 → 打开模板** for a 30-second editable project. Its v1 scene manifest declares the media, shader, program, and JavaScript controller as packaged resources. Three transitions use a custom Metal and OpenGL ES shader with two live pictures. The JavaScript controller drives both cameras during each overlap. At 3.5 seconds a silk fold bends the pictures, at 13.5 seconds three facets hand off the dancer's turn, and at 19.5 seconds a rotating iris follows the raised sleeve. Transform keys and an independent foreground track provide the framing and parallax between cuts. The footage is [Traditional Chinese Dance in Gubei by Codas](https://commons.wikimedia.org/wiki/File:Traditional_chinese_dance_in_Gubei.webm), filmed in Gubei Water Town, Beijing. The video was transcoded and muted, the cover and foreground were cropped from the source, and the demo trims and reframes the footage. The footage, cover, foreground, and audiovisual demo adaptation are licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+Music is [Imperial China Cinematic by Shane Ivers](https://www.silvermansound.com/free-music/imperial-china-cinematic), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The 30-second edit starts with flute and plucked strings, then brings in the drums at the silk fold. The excerpt was trimmed, tempo-aligned from 100 to 120 BPM with pitch preserved, level-adjusted, and faded.
+
 ```sh
 cmake -S examples/preview -B build/preview
 cmake --build build/preview --target example_av_kit

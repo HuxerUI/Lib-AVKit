@@ -44,15 +44,6 @@ struct AnalysisWindow {
   bool accepts_gaps{}; ///< The model accepts missing window samples.
 };
 
-/// @brief One named model observation in oriented source image coordinates.
-struct Landmark {
-  /// Semantic name used by tracking anchors, such as right_eye or wrist.
-  std::string name;
-  /// Normalized in the oriented visible source image, with a top-left origin.
-  Point position;
-  std::optional<float> confidence; ///< Score in [0, 1] when supplied by the provider.
-};
-
 /// @brief Output requested from one model session.
 enum class AnalysisCapability { BodyLandmarks, FaceLandmarks, HandLandmarks, PortraitMask, DepthMap };
 
@@ -68,14 +59,6 @@ struct AnalysisConfig {
   bool uses_roi{};
   /// Stable model ID. An empty value selects the provider's default for this capability.
   std::string model_id;
-};
-
-/// @brief Runtime person identity scoped to a source and analysis generation.
-struct PersonTrackId {
-  /// Runtime identity valid only for the source and analysis generation.
-  std::uint64_t value;
-
-  bool operator==(const PersonTrackId&) const = default;
 };
 
 /// @brief Source region proposed by the caller for a particular person and body part.

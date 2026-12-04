@@ -87,6 +87,7 @@ target_sources(huxerui_avkit PRIVATE
         src/project/resource_catalog.cpp
         src/project/scene_template.cpp
         src/project/template_json.cpp
+        src/project/effect_resources.cpp
         src/media/image_decode.cpp
         src/render/image_pixels.cpp
         src/render/thumbnail_source.cpp

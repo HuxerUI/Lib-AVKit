@@ -1,8 +1,10 @@
 #include "render/render_passes.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <utility>
 
@@ -35,6 +37,119 @@ bool Identity(const NodePlacement& placement) {
 
 struct PassCompiler {
   CompiledRenderPlan result;
+  std::shared_ptr<const avkit::detail::ResourceCatalog> catalog;
+  const EffectPixels& load_image;
+  const EffectSupport& supported;
+
+  PassImageSlot AddEffectPass(EffectDraw effect) {
+    const auto first = std::ranges::find_if(effect.inputs, [](const auto& input) { return input.image.has_value(); });
+    if (first == effect.inputs.end()) throw std::invalid_argument("An effect pass needs a picture input");
+    Draw draw{*first->image, Blend::Replace};
+    draw.effect = std::move(effect);
+    return PassImageSlot::PassOutput(AddPass({std::move(draw)}));
+  }
+
+  void AppendEffect(std::vector<Draw>& draws, const EffectNode& node) {
+    using Input = EffectDraw::Input;
+    std::map<std::string_view, Input> inputs;
+    for (const auto& input : node.inputs) {
+      if (!input.picture || inputs.contains(input.name))
+        throw std::invalid_argument("An effect needs distinct named pictures");
+      std::vector<Draw> picture;
+      Append(picture, *input.picture);
+      inputs.emplace(input.name, Input{PassImageSlot::PassOutput(AddPass(std::move(picture))), 0,
+                                      input.name == "from" ? 0 : input.name == "to" ? 1 : -1});
+    }
+    const auto* program = avkit::detail::FindEffectProgram(catalog.get(), node.sample.program);
+    const auto from = inputs.find("from"), to = inputs.find("to");
+    const bool transition = from != inputs.end() && to != inputs.end() && inputs.size() == 2;
+    if (!transition && (inputs.size() != 1 || !inputs.contains("source")))
+      throw std::invalid_argument("An effect needs source, or from and to pictures");
+    const auto place = [&](PassImageSlot image) {
+      const auto& layout = node.placement;
+      draws.push_back({image, layout.blend, layout.local_to_target, {}, {}, {}, layout.opacity});
+    };
+    const auto begin = result.passes.offscreen_passes.size();
+    const auto image_begin = result.images.size(), owned_begin = result.resource_images.size(), data_begin = result.data.size();
+    try {
+      if (!program || program->inputs.size() != inputs.size() ||
+          !std::ranges::all_of(program->inputs, [&](const auto& name) { return inputs.contains(name); }))
+        throw std::invalid_argument("RenderEffect program inputs do not match the scene");
+      if (transition && node.sample.linear_progress <= 0) {
+        place(*from->second.image);
+        return;
+      }
+      auto values = program->parameters;
+      for (const auto& [name, value] : node.sample.params) {
+        const auto found = std::ranges::find(values, name, &EffectProgramData::Parameter::name);
+        if (found == values.end() || !std::isfinite(value)) throw std::invalid_argument("Invalid effect parameter");
+        found->default_value = value;
+      }
+      for (const auto& [name, resource] : program->resources) {
+        if (!catalog || !load_image) throw std::invalid_argument("RenderEffect resource is unavailable");
+        if (const auto* sequence = catalog->Find<MaskSequenceData>(resource)) {
+          const auto count = static_cast<std::uint32_t>(sequence->frames.size());
+          const auto index = std::min(static_cast<std::uint32_t>(std::clamp(node.sample.progress, 0.F, 1.F) * count),
+                                      count - 1);
+          inputs.emplace(name, Input{{}, AddData(load_image(resource, index))});
+        } else {
+          auto image = std::make_unique<ImageNode>(load_image(resource, {}));
+          const auto slot = AddImage(*image);
+          result.resource_images.push_back(std::move(image));
+          inputs.emplace(name, Input{slot});
+        }
+      }
+      for (const auto& pass : program->passes) {
+        EffectDraw effect;
+        effect.progress = node.sample.progress;
+        effect.linear_progress = node.sample.linear_progress;
+        effect.sides = node.sample.sides;
+        const auto assign = [&](const auto& shader_inputs, const auto& params) {
+          if (shader_inputs.size() != pass.inputs.size())
+            throw std::invalid_argument("RenderEffect shader has incompatible input slots");
+          for (const auto& name : shader_inputs) {
+            const auto binding = std::ranges::find(pass.inputs, std::string_view(name),
+                                                   &EffectProgramData::SlotMapping::slot);
+            if (binding == pass.inputs.end()) throw std::invalid_argument("Missing effect shader input");
+            effect.inputs.push_back(inputs.at(binding->source));
+          }
+          for (const auto& binding : pass.uniforms)
+            if (std::ranges::find(params, std::string_view(binding.slot)) == params.end())
+              throw std::invalid_argument("Unknown effect shader uniform");
+          for (std::size_t index = 0; index < params.size(); ++index) {
+            const auto binding = std::ranges::find(pass.uniforms, std::string_view(params[index]),
+                                                   &EffectProgramData::SlotMapping::slot);
+            if (binding != pass.uniforms.end())
+              effect.parameters[index] =
+                  std::ranges::find(values, binding->source, &EffectProgramData::Parameter::name)->default_value;
+          }
+        };
+        if (const auto* builtin = avkit::detail::FindBuiltinEffectShader(pass.shader)) {
+          effect.builtin = builtin->builtin;
+          assign(builtin->inputs, builtin->parameters);
+        } else {
+          const auto* shader = catalog ? catalog->Find<ShaderData>(pass.shader) : nullptr;
+          if (!shader) throw std::invalid_argument("Missing effect shader");
+          effect.shader = std::shared_ptr<const ShaderData>(catalog, shader);
+          if (!supported || !supported(effect.shader)) throw std::invalid_argument("RenderEffect shader is unavailable on this backend");
+          assign(shader->inputs, shader->parameters);
+        }
+        inputs.emplace(pass.name, Input{AddEffectPass(std::move(effect))});
+      }
+      place(*inputs.at(program->output).image);
+    } catch (const std::exception&) {
+      result.passes.offscreen_passes.resize(begin);
+      result.images.resize(image_begin);
+      result.resource_images.resize(owned_begin);
+      result.data.resize(data_begin);
+      if (transition) {
+        EffectDraw fallback;
+        fallback.progress = node.sample.linear_progress;
+        fallback.inputs = {from->second, to->second};
+        place(AddEffectPass(std::move(fallback)));
+      } else place(*inputs.at("source").image);
+    }
+  }
 
   std::uint32_t AddPass(std::vector<Draw> draws, std::optional<PixelSize> extent = {}) {
     auto& passes = result.passes.offscreen_passes;
@@ -186,15 +301,9 @@ struct PassCompiler {
         AppendPag(draws, std::move(pass), composition.placement, composition.sampling);
         return;
       }
-      case RenderNodeKind::ScriptTransition: {
-        const auto& transition = dynamic_cast<const ScriptTransitionNode&>(node);
-        const auto [outgoing, incoming] = AddSides(transition.sides);
-        const auto& layout = transition.placement;
-        MaskedDraw blend{.incoming_image_slot = PassImageSlot::PassOutput(incoming), .script = transition.sample};
-        draws.push_back({PassImageSlot::PassOutput(outgoing), layout.blend, layout.local_to_target,
-                         blend, {}, {}, layout.opacity});
+      case RenderNodeKind::Effect:
+        AppendEffect(draws, dynamic_cast<const EffectNode&>(node));
         return;
-      }
     }
     throw std::invalid_argument("Unknown render node kind");
   }
@@ -212,9 +321,11 @@ struct PassCompiler {
 
 } // namespace
 
-CompiledRenderPlan CompileRenderPasses(const RenderPlan& plan) {
+CompiledRenderPlan CompileRenderPasses(const RenderPlan& plan,
+                                       std::shared_ptr<const avkit::detail::ResourceCatalog> catalog,
+                                       const EffectPixels& load_image, const EffectSupport& supported) {
   if (!Identity(plan.root.placement)) throw std::invalid_argument("The render root must use canvas coordinates");
-  PassCompiler compiler;
+  PassCompiler compiler{{}, std::move(catalog), load_image, supported};
   compiler.result.passes.target = plan.target;
   compiler.result.passes.final_draws = compiler.Compile(plan.root);
   return std::move(compiler.result);

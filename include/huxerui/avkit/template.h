@@ -192,6 +192,16 @@ struct BeatLength {
   bool allow_shorten{true};
 };
 
+/// @brief Generates editable push and rebound keys from the selected soundtrack's beat markers.
+struct BeatMotion {
+  /// Magnification reached exactly on each beat.
+  float zoom{1.25F};
+  /// Magnification after the beat during the return to the base framing.
+  float rebound{1.08F};
+  /// Scaling center in normalized project canvas coordinates.
+  Point anchor{0.5F, 0.5F};
+};
+
 /// @brief Assembles one track of BeatLength media entities against a named audio slot.
 struct BeatCut {
   /// Name of the media slot bound to the soundtrack.
@@ -232,11 +242,11 @@ struct SceneTemplate {
 
   /// @brief One packaged resource. File paths are relative to the template directory.
   struct Resource {
-    enum class Kind { File, Pag, Script, MaskSequence };
+    enum class Kind { File, Pag, Script, MaskSequence, Shader, EffectProgram };
 
     ResourceRef reference;
     Kind kind{Kind::File};
-    /// File path for file, PAG and script entries. Mask sequences reference frame resources by key.
+    /// Relative file path. Mask sequences reference frame resources by key.
     std::string path;
     PagMetadata pag;
     MaskSequenceData sequence;

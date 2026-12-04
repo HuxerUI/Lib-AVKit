@@ -19,7 +19,7 @@ namespace sl = sweetline;
 
 constexpr auto kInitialScript = "export function onTransition(ctx) {\n"
                                 "  const { progress } = ctx.transition\n"
-                                "  return { mode: \"crossfade\", progress }\n"
+                                "  return { progress }\n"
                                 "}\n";
 
 class SweetLineHighlightProvider final : public ce::DecorationProvider {
@@ -148,26 +148,30 @@ View EditorDialogFrame(const Context& context, std::string title, View editor, s
       CrossAlign(CrossAxisAlignment::Stretch), AvoidKeyboard{});
 }
 
-void PublishScriptFile(const Context& context, const ResourceRef& document_key, const File& file, std::string key,
-                       bool select_for_transition = false) {
+using ResourceKind = SceneTemplate::Resource::Kind;
+
+void PublishSourceFile(const Context& context, const ResourceRef& document_key, const File& file, std::string key,
+                       ResourceKind kind, bool select_for_transition = false) {
   context.studio.Update([&](auto& studio) {
     const auto& document = studio.Current();
-    if (document.Template().reference != document_key) return;
+    if (studio.workspace != Workspace::Author || document.Template().reference != document_key) return;
     auto authored = document.Template();
     if (key.empty()) {
+      const auto prefix = kind == ResourceKind::Script ? "script-" : kind == ResourceKind::Shader ? "shader-" : "program-";
+      const auto extension = kind == ResourceKind::Script ? ".js" : kind == ResourceKind::Shader ? ".avshader" : ".aveffect";
       for (std::size_t index = 1;; ++index) {
-        key = "script-" + std::to_string(index);
-        const auto path = key + ".js";
+        key = prefix + std::to_string(index);
+        const auto path = key + extension;
         if (authored.reference.key == key || std::ranges::any_of(authored.models, [&](const auto& model) {
               return model.reference.key == key;
             }) || std::ranges::any_of(authored.resources, [&](const auto& entry) {
               return entry.reference.key == key;
             }) || !IsPackagePathAvailable(document, path)) continue;
-        authored.resources.push_back({{key}, SceneTemplate::Resource::Kind::Script, path});
+        authored.resources.push_back({{key}, kind, path});
         break;
       }
     } else if (std::ranges::none_of(authored.resources, [&](const auto& entry) {
-                 return entry.reference.key == key && entry.kind == SceneTemplate::Resource::Kind::Script;
+                 return entry.reference.key == key && entry.kind == kind;
                })) return;
 
     studio.CommitEdit(std::move(authored));
@@ -202,11 +206,37 @@ void PickScriptFile(const Context& context) {
       const auto current = context.studio.Get();
       const auto resume = transition && context.dialog.Get() == page && current.transition_cut == cut &&
                           current.selected == selected;
-      PublishScriptFile(context, document, file, {}, resume);
+      PublishSourceFile(context, document, file, {}, ResourceKind::Script, resume);
     } catch (const std::exception& error) {
       context.studio.Update([&](auto& studio) { studio.notice = error.what(); });
     }
   });
+}
+
+void PickEffectResource(const Context& context, ResourceKind kind) {
+  const auto document = context.studio.Get().Current().Template().reference;
+  context.tasks.Launch([context, document, kind]() -> Task<void> {
+    try {
+      const bool shader = kind == ResourceKind::Shader;
+      const FilePickerFilter filter = shader ? FilePickerFilter{"AVKit shader 包", {"avshader"}}
+                                           : FilePickerFilter{"AVKit 效果程序", {"aveffect", "json"}};
+      auto selected = co_await context.picker->OpenFileAsync(filter);
+      if (!selected) co_return;
+      const auto file = co_await ImportMediaFile(*selected, context.directories.data_directory);
+      co_await RunWorker([file, shader] {
+        if (shader) (void)ShaderData::Load(file);
+        else (void)EffectProgramData::Load(file);
+      });
+      PublishSourceFile(context, document, file, {}, kind);
+    } catch (const std::exception& error) {
+      context.studio.Update([&](auto& studio) { studio.notice = error.what(); });
+    }
+  });
+}
+
+void OpenProgramEditor(const Context& context, std::string key) {
+  context.studio.Update([&](auto& studio) { studio.program_resource = std::move(key); });
+  context.dialog = DialogPage::EditProgram;
 }
 
 void OpenScriptEditor(const Context& context, std::string key) {
@@ -304,7 +334,7 @@ View ScriptEditorDialog(Context context, const Studio& studio) {
         if (!co_await file.WriteStringAsync(std::move(text))) throw std::runtime_error("无法保存脚本文件");
         const auto active_editor = context.dialog.Get() == DialogPage::EditScript;
         const auto resume = active_editor && transition && context.studio.Get().script_transition == transition;
-        PublishScriptFile(context, document, file, key, resume);
+        PublishSourceFile(context, document, file, key, ResourceKind::Script, resume);
         if (active_editor) ReturnFromScriptEditor(context);
       } catch (const std::exception& failure) { error = failure.what(); }
       saving = false;
@@ -315,6 +345,68 @@ View ScriptEditorDialog(Context context, const Studio& studio) {
   return EditorDialogFrame(context, key.empty() ? "新建 JS 脚本" : "编辑 JS 脚本", body, error.Get(),
       Action(context, "返回", [context] { ReturnFromScriptEditor(context); }, Tone::Surface, !saving.Get()),
       Action(context, saving.Get() ? "保存中" : "保存脚本", save, Tone::Primary, text.has_value() && !saving.Get()));
+}
+
+[[huxerui::composable]]
+View ProgramEditorDialog(Context context, const Studio& studio) {
+  const auto editor = ce::UseCodeEditor();
+  const auto text = UseState(std::optional<std::string>{});
+  const auto error = UseState(std::string{});
+  const auto saving = UseState(false);
+  const auto key = studio.program_resource;
+  const auto document = studio.Current().Template().reference;
+  const auto row = std::ranges::find(studio.Current().resource_files, key, &decltype(Document::resource_files)::value_type::first);
+  const auto path = row == studio.Current().resource_files.end() ? std::string{} : row->second;
+  Lifecycle([context, text, error, key, path] {
+    TaskHandle task;
+    text = std::optional<std::string>{};
+    error = std::string{};
+    if (key.empty()) {
+      text = std::string(R"({
+  "inputs": ["from", "to"],
+  "passes": [{
+    "id": "result",
+    "shader": "builtin/shader/crossfade",
+    "inputs": {"from": "from", "to": "to"}
+  }],
+  "output": "result"
+})");
+    } else if (path.empty()) {
+      error = "找不到效果程序";
+    } else {
+      task = context.tasks.Launch([text, error, path]() -> Task<void> {
+        auto result = co_await File(path).ReadStringAsync();
+        if (result.Succeeded()) text = std::move(result).Value();
+        else error = result.Error().message;
+      });
+    }
+    return [task] { task.Cancel(); };
+  }, document.key, key, path);
+  const auto save = [context, editor, document, key, saving, error] {
+    const auto current = editor.GetDocument();
+    if (!current || saving.Get()) return;
+    saving = true;
+    error = std::string{};
+    context.tasks.Launch([context, document, key, value = current->GetText(), saving, error]() -> Task<void> {
+      try {
+        co_await RunWorker([value] { (void)EffectProgramData::FromJson(value); });
+        const auto directory = co_await MakeOutputDirectory(context.directories.data_directory, "designer-effect");
+        const File file(directory, "program.aveffect");
+        if (!co_await file.WriteStringAsync(value)) throw std::runtime_error("无法保存效果程序");
+        PublishSourceFile(context, document, file, key, ResourceKind::EffectProgram);
+        if (context.dialog.Get() == DialogPage::EditProgram) context.dialog = DialogPage::None;
+      } catch (const std::exception& failure) {
+        error = failure.what();
+      }
+      saving = false;
+    });
+  };
+  const auto content = text.Get();
+  View body;
+  if (content) body = SourceEditor(context, editor, *content, CodeLanguage::Json).Key("designer-effect-json");
+  return EditorDialogFrame(context, key.empty() ? "新建效果程序" : "编辑效果程序", body, error.Get(),
+      Action(context, "返回", [context] { context.dialog = DialogPage::None; }, Tone::Surface, !saving.Get()),
+      Action(context, saving.Get() ? "保存中" : "保存程序", save, Tone::Primary, content.has_value() && !saving.Get()));
 }
 
 } // namespace designer

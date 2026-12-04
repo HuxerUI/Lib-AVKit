@@ -37,7 +37,7 @@ enum class SceneSystemPhase {
 class RenderScene {
 public:
   /// @brief Creates an ECS world and retains registered resources for its systems and render plans.
-  /// @param resources Effect and model inputs. Pass an empty set for texture-only scenes.
+  /// @param resources RenderEffect and model inputs. Pass an empty set for texture-only scenes.
   explicit RenderScene(const ResourceInputs& resources = {});
 
   ~RenderScene();

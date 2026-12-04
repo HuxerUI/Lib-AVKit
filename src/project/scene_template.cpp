@@ -8,6 +8,7 @@
 #include "support/media_time.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -22,8 +23,9 @@ void RetimeTransitionKeys(std::vector<Keyframe<float>>& keys, media::MediaTimest
   for (auto& key : keys) key.time = detail::Retime(key.time, before, after);
 }
 
-void RetimeTransitionParameters(Script& script, media::MediaTimestamp before, media::MediaTimestamp after) {
-  for (auto& parameter : script.parameters)
+void RetimeTransitionParameters(std::vector<ScalarParameter>& parameters, media::MediaTimestamp before,
+                                media::MediaTimestamp after) {
+  for (auto& parameter : parameters)
     RetimeTransitionKeys(parameter.keys, before, after);
 }
 
@@ -107,9 +109,14 @@ void SceneDefinition::SetTransition(std::string_view key, std::string from, std:
     throw std::invalid_argument("A transition overlap must have a positive duration");
   auto& node = RequireNode(key);
   if (node.overlap && overlap && *node.overlap != *overlap) {
+    if (const auto* effect = Find<RenderEffect>(key)) {
+      auto retimed = *effect;
+      RetimeTransitionParameters(retimed.parameters, *node.overlap, *overlap);
+      Assign(key, std::move(retimed));
+    }
     if (const auto* script = Find<Script>(key); script && script->kind == ScriptKind::Transition) {
       auto retimed = *script;
-      RetimeTransitionParameters(retimed, *node.overlap, *overlap);
+      RetimeTransitionParameters(retimed.parameters, *node.overlap, *overlap);
       Assign(key, std::move(retimed));
     } else if (const auto* mask = Find<MaskTransition>(key)) {
       auto retimed = *mask;
@@ -236,6 +243,10 @@ struct SceneTemplateAccess {
 
   static ResourceRef AddComposition(ProjectEdit& edit, CompositionData composition) {
     return edit.AddComposition(std::move(composition));
+  }
+
+  static void AppendEffects(ProjectEdit& edit, ClipId clip, const EffectStack& stack) {
+    for (const auto& entry : stack.entries) edit.AppendEffect(clip, entry);
   }
 
   static void RequireAvailableMedia(PreparedEdit& edit) { edit.require_available_media_ = true; }
@@ -547,7 +558,41 @@ void CenterBeatTransitions(std::span<BeatShot> shots, const IncomingTransitions&
   }
 }
 
-void PlaceBeatCut(const SceneTemplate& source, const TemplateInputs& inputs, std::span<ClipInput> clips,
+TransformAnimation2D MakeBeatMotion(const BeatMotion& motion, TimeRange placement,
+                                     std::span<const MediaTimestamp> points) {
+  if (!(std::isfinite(motion.zoom) && motion.zoom >= 1 && motion.zoom <= 8 &&
+        motion.rebound >= 1 && motion.rebound <= motion.zoom && Rect{0, 0, 1, 1}.Contains(motion.anchor)))
+    throw std::invalid_argument("Invalid beat motion framing");
+  TransformAnimation2D result{.scale_anchor = motion.anchor, .cover_canvas = true};
+  const auto add = [&](MediaTimestamp at, float zoom, Interpolation interpolation) {
+    const auto local = Difference(at, placement.start);
+    const Keyframe<Transform2D> key{local, Transform2D{{}, {zoom, zoom}}, interpolation};
+    if (!result.keys.empty() && result.keys.back().time == local) result.keys.back() = key;
+    else result.keys.push_back(key);
+  };
+  add(placement.start, 1, Interpolation::Hold);
+  for (std::size_t i = 0; i + 1 < points.size(); ++i) {
+    const auto beat = Difference(points[i], points.front());
+    if (Before(beat, placement.start) || !Before(beat, placement.end)) continue;
+    const auto following = Difference(points[i + 1], points.front());
+    const auto prior = i ? Difference(points[i - 1], points.front()) : placement.start;
+    const auto interval = Difference(following, beat);
+    const auto lead = Before(prior, beat) ? Retime({1, 6}, {1, 1}, Difference(beat, prior)) : MediaTimestamp{};
+    auto entry = std::max(placement.start, Difference(beat, lead), Before);
+    if (!result.keys.empty()) entry = std::max(entry, Add(placement.start, result.keys.back().time), Before);
+    if (Before(entry, beat)) add(entry, 1, Interpolation::EaseIn);
+    add(beat, motion.zoom, Interpolation::EaseOut);
+    const auto recovery = Add(beat, Retime({1, 3}, {1, 1}, interval));
+    const auto finish = Add(beat, Retime({2, 3}, {1, 1}, interval));
+    if (Before(beat, recovery) && Before(recovery, placement.end))
+      add(recovery, motion.rebound, Interpolation::EaseInOut);
+    if (Before(result.keys.back().time, Difference(std::min(finish, placement.end, Before), placement.start)))
+      add(std::min(finish, placement.end, Before), 1, Interpolation::Hold);
+  }
+  return result;
+}
+
+std::span<const MediaTimestamp> PlaceBeatCut(const SceneTemplate& source, const TemplateInputs& inputs, std::span<ClipInput> clips,
                   const IncomingTransitions& incoming, ResolvedTransitions& resolved) {
   const auto& cut = *source.beat_cut;
   const auto& scene = source.scene;
@@ -609,6 +654,7 @@ void PlaceBeatCut(const SceneTemplate& source, const TemplateInputs& inputs, std
   music->duration = start;
   music->placement = TimeRange{{}, start};
   CenterBeatTransitions(shots, incoming, resolved);
+  return points;
 }
 
 MediaSource CompositionMedia(const ClipSource& source, const AssetSource& media, const AssetTrack& track,
@@ -689,6 +735,9 @@ CompositionData BindComposition(const SceneTemplate& source, const TemplateInput
 
 void SetClipEffects(ProjectEdit& edit, ClipId id, const SceneDefinition& scene, const Node& node) {
   const auto& key = node.key;
+  const auto* effects = scene.Find<EffectStack>(key);
+  const auto* motion = scene.Find<TransformAnimation2D>(key);
+  const auto* beat_motion = scene.Find<BeatMotion>(key);
   const auto* beauty = scene.Find<FaceBeauty>(key);
   const auto* crop = scene.Find<SourceCrop>(key);
   const auto* transform = scene.Find<Transform2D>(key);
@@ -697,13 +746,15 @@ void SetClipEffects(ProjectEdit& edit, ClipId id, const SceneDefinition& scene, 
   const auto* still = scene.Find<StaticMask>(key);
   const auto* animated = scene.Find<AnimatedMask>(key);
   const auto masks = std::size_t(bool(portrait)) + std::size_t(bool(still)) + std::size_t(bool(animated));
-  const auto count = std::size_t(bool(beauty)) + std::size_t(bool(crop)) + std::size_t(bool(transform)) +
+  const auto count = std::size_t(bool(effects)) + std::size_t(bool(motion)) + std::size_t(bool(beat_motion)) + std::size_t(bool(beauty)) + std::size_t(bool(crop)) + std::size_t(bool(transform)) +
       std::size_t(bool(background)) + masks + std::size_t(bool(scene.Find<SourceTiming>(key))) +
       std::size_t(bool(scene.Find<TimeRange>(key))) + std::size_t(bool(scene.Find<AudioMix>(key))) +
       std::size_t(bool(scene.Find<VoiceEffect>(key))) + std::size_t(bool(scene.Find<BeatLength>(key)));
-  if (node.components.size() != count || masks != std::size_t(bool(background)) ||
+  if (node.components.size() != count || masks != std::size_t(bool(background)) || (motion && beat_motion) ||
       (transform && (!transform->Validate() || transform->pivot != Point{.5F, .5F})))
     throw std::invalid_argument("Unsupported template media component: " + key);
+  if (effects) SceneTemplateAccess::AppendEffects(edit, id, *effects);
+  if (motion) edit.SetTransformAnimation(id, *motion);
   if (beauty) edit.SetFaceBeauty(id, *beauty);
   if (crop) edit.SetSourceCrop(id, *crop);
   if (transform) {
@@ -752,7 +803,7 @@ void AssembleProject(ProjectEdit& edit, const ProjectSnapshot& base, const Resou
     if (node.overlap) {
       const auto* script = scene.Find<Script>(node.key);
       const auto valid_effect = (script && script->kind == ScriptKind::Transition) ||
-          scene.Find<MaskTransition>(node.key) || scene.Find<PagTransition>(node.key);
+          scene.Find<MaskTransition>(node.key) || scene.Find<PagTransition>(node.key) || scene.Find<RenderEffect>(node.key);
       if (!valid_effect || (source.placement != TemplatePlacement::Sequence && !source.beat_cut) ||
           scene.Find<TimeRange>(node.key) ||
           !incoming_transitions.emplace(node.to, &node).second)
@@ -768,7 +819,8 @@ void AssembleProject(ProjectEdit& edit, const ProjectSnapshot& base, const Resou
       frame_script = script;
     }
   }
-  if (source.beat_cut) PlaceBeatCut(source, inputs, clips, incoming_transitions, resolved_transitions);
+  const auto beats = source.beat_cut ? PlaceBeatCut(source, inputs, clips, incoming_transitions, resolved_transitions)
+                                   : std::span<const MediaTimestamp>{};
   for (const auto& node : nodes) {
     const auto& key = node.key;
     if (IsPagComposition(scene, node.parent)) continue;
@@ -825,6 +877,11 @@ void AssembleProject(ProjectEdit& edit, const ProjectSnapshot& base, const Resou
     targets.push_back(EditTarget::ForClip(id));
     edit.SetClipName(id, key);
     SetClipEffects(edit, id, scene, node);
+    if (const auto* motion = scene.Find<BeatMotion>(key)) {
+      if (beats.empty() || !scene.Find<BeatLength>(key))
+        throw std::invalid_argument("Beat motion needs a visual shot on a beat-cut track: " + key);
+      edit.SetTransformAnimation(id, MakeBeatMotion(*motion, placed, beats));
+    }
     const auto* mix = scene.Find<AudioMix>(key);
     const auto* voice = scene.Find<VoiceEffect>(key);
     if (clip.original_audio) {
@@ -852,9 +909,12 @@ void AssembleProject(ProjectEdit& edit, const ProjectSnapshot& base, const Resou
     const auto* mask = scene.Find<MaskTransition>(node.key);
     const auto* pag = scene.Find<PagTransition>(node.key);
     const auto* script = scene.Find<Script>(node.key);
+    const auto* program = scene.Find<RenderEffect>(node.key);
+    const auto count = std::size_t(bool(mask)) + std::size_t(bool(pag)) + std::size_t(bool(program));
     if (from == ids.end() || to == ids.end() || !range || !node.parent.empty() ||
-        node.components.size() != 1 + std::size_t(authored_range != nullptr) ||
-        std::size_t(bool(mask)) + std::size_t(bool(pag)) + std::size_t(bool(script)) != 1)
+        node.components.size() != count + std::size_t(bool(script)) + std::size_t(bool(authored_range)) ||
+        count + std::size_t(script && !program) != 1 ||
+        (script && script->kind != ScriptKind::Transition))
       throw std::invalid_argument("Invalid template transition: " + node.key);
     if (source.beat_cut && resolved != resolved_transitions.end() && range->start == range->end) continue;
     const auto actual = Difference(range->end, range->start);
@@ -864,10 +924,21 @@ void AssembleProject(ProjectEdit& edit, const ProjectSnapshot& base, const Resou
       edit.SetTransition(from->second, to->second, {*range, std::move(effect)});
     }
     if (pag) edit.SetTransition(from->second, to->second, {*range, *pag});
+    std::optional<Script> controller;
     if (script) {
-      auto effect = *script;
-      if (node.overlap && actual != *node.overlap) RetimeTransitionParameters(effect, *node.overlap, actual);
-      edit.SetTransition(from->second, to->second, {*range, std::move(effect)});
+      controller = *script;
+      if (node.overlap && actual != *node.overlap)
+        RetimeTransitionParameters(controller->parameters, *node.overlap, actual);
+    }
+    if (program || controller) {
+      ProgramTransition transition;
+      transition.script = std::move(controller);
+      if (program) {
+        transition.effect = *program;
+        if (node.overlap && actual != *node.overlap)
+          RetimeTransitionParameters(transition.effect.parameters, *node.overlap, actual);
+      }
+      edit.SetTransition(from->second, to->second, *range, std::move(transition));
     }
   }
   VisitOverlays(source, inputs, catalog, [&](const Node& node, auto overlay) {

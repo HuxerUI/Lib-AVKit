@@ -63,15 +63,19 @@ struct Preset {
   const char* description;
   const char* layout;
   ImageResource image;
+  std::optional<RawResource> manifest;
 };
 
 const std::array kPresets{
+    Preset{"motion-reel", "AVKit 运镜样片 · 红袖", "红绸折叠、三面分镜、旋入镜心。", "16:9  ·  30 秒  ·  内置素材",
+           app::images::workbench_motion_reel, app::raw::motion_reel_template_json},
     Preset{"stage-cut", "舞台快剪", "两段视频依次拼接，每段最多六秒。", "16:9  ·  2 段素材  ·  12 秒", app::images::workbench_stage},
     Preset{"portrait", "竖屏记录", "两段视频排进竖屏画布，每段最多五秒。", "9:16  ·  2 段素材", app::images::workbench_portrait},
     Preset{"picture-in-picture", "双镜头", "两段视频同时播放，保留主镜头音轨。", "画中画  ·  2 段素材", app::images::workbench_dissolve},
     Preset{"pag-dissolve", "双镜渐变", "两份素材进入同一个 PAG 合成，可在剪辑中分别替换。", "PAG 合成  ·  2 份素材", app::images::workbench_dissolve},
     Preset{"stage-scene", "舞台现场", "为一段视频加上星光、美颜和变声。", "16:9  ·  1 段素材", app::images::workbench_stage},
-    Preset{"beat-cut", "卡点快剪", "按配乐拍点安排三段镜头，可以换歌。", "16:9  ·  3 段素材", app::images::workbench_stage},
+    Preset{"beat-cut", "卡点快剪", "按配乐拍点安排三段镜头，可以换歌。", "16:9  ·  3 段素材",
+           app::images::workbench_stage, app::raw::music_beat_cut_template_json},
 };
 
 ThemeSpec WorkbenchTheme() {
@@ -254,29 +258,43 @@ View BeatCutPreview(WorkbenchContext context, std::shared_ptr<const ProjectSnaps
 
 [[huxerui::composable]]
 View Templates(WorkbenchContext context, State<WorkbenchPage> page, State<bool> detail, bool wide) {
+  struct Selection {
+    ResourceRef reference;
+    std::shared_ptr<const SceneTemplate> source;
+    std::string error;
+
+    bool operator==(const Selection&) const = default;
+  };
   const auto& theme = UseTheme();
   const auto which = UseState(std::size_t{});
   const auto inputs = UseState(std::vector<std::optional<AssetSource>>{});
   const auto music = UseState(std::optional<File>{});
   const auto candidate = UseState(std::shared_ptr<const WorkbenchTemplateCandidate>{});
   const auto worker = UseState(std::shared_ptr<WorkerSequence>{});
-  const auto builtin_music = UseRawResource(app::raw::music_beat_cut_m4a);
+  const auto selection = UseState(Selection{});
+  const auto resources = UseService<Resources>();
   const auto templates = context.resources;
   const auto& preset = kPresets[which.Get()];
   const ResourceRef reference{preset.key};
-  std::vector<std::string> names;
-  bool beat_cut = false;
-  std::string template_error;
-  try {
-    if (templates) {
-      const auto source = SceneTemplate::FromResource(*templates, reference);
-      beat_cut = source.beat_cut.has_value();
-      for (const auto& slot : source.media_slots)
-        if (!slot.default_resource) names.push_back(slot.name);
+  Lifecycle([selection, templates, resources, reference, manifest = preset.manifest] {
+    if (!templates) return;
+    try {
+      auto source = manifest ? SceneTemplate::FromJson(resources->GetRawResource(*manifest).ReadString(true))
+                             : SceneTemplate::FromResource(*templates, reference);
+      if (manifest && source.reference != reference) throw std::invalid_argument("模板资源键不匹配");
+      selection = Selection{reference, std::make_shared<const SceneTemplate>(std::move(source)), {}};
+    } catch (const std::exception& error) {
+      selection = Selection{reference, {}, error.what()};
     }
-  } catch (const std::exception& error) {
-    template_error = error.what();
-  }
+  }, resources, templates, reference, preset.manifest);
+  const auto loaded = selection.Get();
+  const auto source = loaded.reference == reference ? loaded.source : nullptr;
+  const auto template_error = loaded.reference == reference ? loaded.error : std::string{};
+  std::vector<std::string> names;
+  const bool beat_cut = source && source->beat_cut.has_value();
+  if (source)
+    for (const auto& slot : source->media_slots)
+      if (!slot.default_resource) names.push_back(slot.name);
   Lifecycle([context, template_error, detail, wide] {
     if ((wide || detail.Get()) && !template_error.empty()) context.ReportError("无法读取模板", template_error);
   }, reference, template_error, detail, wide);
@@ -340,8 +358,8 @@ View Templates(WorkbenchContext context, State<WorkbenchPage> page, State<bool> 
   bound.resize(names.size());
   const auto selected = std::ranges::count_if(bound, [](const auto& asset) { return bool(asset); });
   const auto total = names.size();
-  const auto complete = total && static_cast<std::size_t>(selected) == total;
-  const auto portrait = std::string_view(preset.key) == "portrait";
+  const auto complete = source && static_cast<std::size_t>(selected) == total;
+  const auto portrait = source && source->scene.canvas_size.width < source->scene.canvas_size.height;
   const auto height = wide ? 320.0F : portrait ? 236.0F : 182.0F;
   View artwork = portrait ? View(Row{Cover(preset.image, height).With(
       Frame{.width = height * 9.0F / 16.0F, .height = height})}.With(MainAlign(MainAxisAlignment::Center))) :
@@ -357,7 +375,7 @@ View Templates(WorkbenchContext context, State<WorkbenchPage> page, State<bool> 
          CrossAlign(CrossAxisAlignment::Stretch));
 
   std::vector<View> slots;
-  slots.push_back(Row{
+  if (total) slots.push_back(Row{
     Text("替换素材", TextRole::Title).With(Grow()),
     Text(std::to_string(selected) + " / " + std::to_string(total)).Style(
         TextStyle{.font = Font::Monospace(11.0F),
@@ -431,34 +449,50 @@ View Templates(WorkbenchContext context, State<WorkbenchPage> page, State<bool> 
   }
   if (!has_media) slots.push_back(Text("此构建无法导入视频素材。").With(Foreground(theme.colors.on_surface_variant)));
   View binding = Column(std::move(slots)).With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
-  View apply = WorkbenchControl(Button(beat_cut ? "预览快剪" : "生成并进入剪辑").OnClick(
-      [context, inputs, page, total, templates, reference, title = std::string(preset.title),
-       beat_cut, worker, candidate, builtin_music, music] {
-    RunWorkbenchAction(context, [context, inputs, page, total, templates, reference, title,
-                                 beat_cut, worker, candidate, builtin_music, music]() -> Task<void> {
+  View apply = WorkbenchControl(Button(beat_cut ? "预览快剪" : total ? "生成并进入剪辑" : "打开模板").OnClick(
+      [context, inputs, page, total, templates, resources, source, manifest = preset.manifest,
+       title = std::string(preset.title), beat_cut, worker, candidate, music] {
+    RunWorkbenchAction(context, [context, inputs, page, total, templates, resources, source, manifest, title,
+                                 beat_cut, worker, candidate, music]() -> Task<void> {
+      if (!templates || !source) co_return;
       auto selected = inputs.Get();
-      if (!templates || selected.size() != total ||
+      if (selected.size() != total ||
           !std::ranges::all_of(selected, [](const auto& asset) { return bool(asset); })) co_return;
       std::vector<AssetSource> assets;
       for (auto& asset : selected) assets.push_back(std::move(*asset));
+      auto registered = *templates;
+      if (manifest) {
+        const auto prefix = std::string(manifest->Key().substr(0, manifest->Key().rfind('/') + 1));
+        std::vector<std::pair<std::string, RawAsset>> files;
+        files.reserve(source->resources.size());
+        for (const auto& entry : source->resources) {
+          if (entry.kind == SceneTemplate::Resource::Kind::MaskSequence) continue;
+          files.emplace_back(entry.path, resources->GetRawResource({manifest->Domain(), prefix + entry.path}));
+        }
+        const auto bundle_path = std::string(manifest->Domain()) + "/" + prefix;
+        registered = co_await RunWorker([source, data = context.data, bundle_path, files = std::move(files),
+                                         registered = std::move(registered)]() mutable {
+          return RegisterWorkbenchTemplatePackage(*source, data, bundle_path, files, std::move(registered));
+        });
+      }
       if (beat_cut) {
         if (!worker.Get()) worker = std::make_shared<WorkerSequence>();
-        auto prepared = co_await worker.Get()->Run([assets = std::move(assets), templates, reference, builtin_music,
-                                                     soundtrack = music.Get(), data = context.data](std::stop_token stop) mutable {
-          return PrepareWorkbenchBeatCut(*templates, reference, std::move(assets), data, builtin_music, soundtrack, stop);
+        auto prepared = co_await worker.Get()->Run([assets = std::move(assets), registered = std::move(registered),
+                                                     source, soundtrack = music.Get()](std::stop_token stop) mutable {
+          return PrepareWorkbenchBeatCut(registered, *source, std::move(assets), soundtrack, stop);
         });
         candidate = std::make_shared<const WorkbenchTemplateCandidate>(std::move(prepared));
         co_return;
       }
-      auto document = co_await RunWorker([assets = std::move(assets), templates, reference, title]() mutable {
-        return MakeWorkbenchTemplate(*templates, reference, title, std::move(assets));
+      auto document = co_await RunWorker([assets = std::move(assets), registered = std::move(registered), source, title]() mutable {
+        return MakeWorkbenchTemplate(registered, *source, title, std::move(assets));
       });
       if (const auto current = context.document.Get(); current && current->HasUnsavedChanges())
         co_await SaveWorkbenchDocument(context);
       context.document = std::move(document);
       page = WorkbenchPage::Edit;
     }, "无法生成模板工程");
-  }).With(Enabled(!busy && complete)), theme, WorkbenchActionTone::Primary);
+  }).With(Enabled(!busy && has_media && complete)), theme, WorkbenchActionTone::Primary);
 
   if (wide) {
     return ScrollView(Row{

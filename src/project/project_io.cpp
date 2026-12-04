@@ -1,5 +1,6 @@
 #include "project_internal.h"
 
+#include "project/effect_resources.h"
 #include "project/resource_catalog.h"
 
 #include <iomanip>
@@ -104,6 +105,14 @@ void PutResources(std::ostream& output, const ResourceCatalog& resources, const 
       output << "script_source ";
       Put(output, key);
       output << ' ' << std::quoted(script->source) << '\n';
+    } else if (const auto* shader = dynamic_cast<const ShaderData*>(data.get())) {
+      output << "shader_data ";
+      Put(output, key);
+      output << ' ' << std::quoted(detail::EncodeShader(*shader)) << '\n';
+    } else if (const auto* program = dynamic_cast<const EffectProgramData*>(data.get())) {
+      output << "effect_program ";
+      Put(output, key);
+      output << ' ' << std::quoted(program->ToJson()) << '\n';
     } else if (const auto file = resources.FindLocalFile(key); file && !resources.FindMedia(key)) {
       if (*file == destination) throw std::invalid_argument("A project document cannot replace a resource file");
       const auto* metadata = resources.Find<PagMetadata>(key);
@@ -152,6 +161,10 @@ void ReadResources(std::istream& input, ResourceCatalog& resources) {
       resources.Register(std::move(key), ReadComposition(input));
     } else if (tag == "script_source") {
       resources.Register(std::move(key), ScriptData(Text(input)));
+    } else if (tag == "shader_data") {
+      resources.Register(std::move(key), detail::DecodeShader(Text(input)));
+    } else if (tag == "effect_program") {
+      resources.Register(std::move(key), EffectProgramData::FromJson(Text(input)));
     } else if (tag == "resource_file") {
       resources.Register(std::move(key), File(Text(input)));
     } else if (tag == "pag_file") {
@@ -189,37 +202,94 @@ bool ReadExtension(std::istream& input) {
   return true;
 }
 
-void PutScript(std::ostream& output, const Script& script) {
-  Put(output, script.resource);
-  output << ' ' << script.parameters.size() << '\n';
-  for (const auto& parameter : script.parameters) {
+char InterpolationCode(Interpolation value) {
+  constexpr std::string_view codes = "hliob";
+  return codes.at(static_cast<std::size_t>(value));
+}
+
+Interpolation ReadInterpolation(std::istream& input) {
+  constexpr std::string_view codes = "hliob";
+  const auto kind = codes.find(Read<char>(input));
+  if (kind == codes.npos) throw std::runtime_error("Invalid keyframe interpolation");
+  return static_cast<Interpolation>(kind);
+}
+
+void PutParameters(std::ostream& output, const std::vector<ScalarParameter>& parameters) {
+  output << ' ' << parameters.size() << '\n';
+  for (const auto& parameter : parameters) {
     output << "param " << std::quoted(parameter.name) << ' ' << parameter.value << ' ' << parameter.keys.size() << '\n';
     for (const auto& key : parameter.keys) {
       output << "key ";
       Put(output, key.time);
-      output << ' ' << key.value << ' ' << (key.interpolation == Interpolation::Hold ? 'h' : 'l') << '\n';
+      output << ' ' << key.value << ' ' << InterpolationCode(key.interpolation) << '\n';
     }
   }
 }
 
-Script ReadScript(std::istream& input, ResourceRef resource, ScriptKind kind) {
-  Script script{std::move(resource), kind};
+std::vector<ScalarParameter> ReadParameters(std::istream& input) {
+  std::vector<ScalarParameter> parameters;
   const auto count = Read<std::size_t>(input);
-  if (count > 32) throw std::runtime_error("Too many JavaScript parameters");
+  if (count > 32) throw std::runtime_error("Too many effect parameters");
   for (std::size_t i = 0; i != count; ++i) {
     Tag(input, "param");
-    ScriptParameter parameter{Text(input), Read<float>(input)};
+    ScalarParameter parameter{Text(input), Read<float>(input)};
     for (auto keys = Read<std::size_t>(input); keys; --keys) {
       Tag(input, "key");
       const auto time = ReadTime(input);
       const auto value = Read<float>(input);
-      const auto interpolation = Read<char>(input);
-      if (interpolation != 'h' && interpolation != 'l') throw std::runtime_error("Invalid JavaScript parameter interpolation");
-      parameter.keys.push_back({time, value, interpolation == 'h' ? Interpolation::Hold : Interpolation::Linear});
+      const auto interpolation = ReadInterpolation(input);
+      parameter.keys.push_back({time, value, interpolation});
     }
-    script.parameters.push_back(std::move(parameter));
+    parameters.push_back(std::move(parameter));
   }
-  return script;
+  return parameters;
+}
+
+void PutScript(std::ostream& output, const Script& script) {
+  Put(output, script.resource);
+  PutParameters(output, script.parameters);
+}
+
+Script ReadScript(std::istream& input, ResourceRef resource, ScriptKind kind) {
+  return {std::move(resource), kind, ReadParameters(input)};
+}
+
+void PutEffect(std::ostream& output, const RenderEffect& effect) {
+  Put(output, effect.program);
+  PutParameters(output, effect.parameters);
+}
+
+RenderEffect ReadEffect(std::istream& input, ResourceRef program) {
+  return {std::move(program), ReadParameters(input)};
+}
+
+void PutMotion(std::ostream& output, const TransformAnimation2D& motion) {
+  output << "motion ";
+  Put(output, motion.offset);
+  output << ' ' << motion.scale_anchor.x << ' ' << motion.scale_anchor.y << ' ' << motion.cover_canvas
+         << ' ' << motion.keys.size() << '\n';
+  for (const auto& key : motion.keys) {
+    const auto& value = key.value;
+    output << "pose ";
+    Put(output, key.time);
+    output << ' ' << InterpolationCode(key.interpolation) << ' '
+           << value.translation.x << ' ' << value.translation.y << ' '
+           << value.scale.width << ' ' << value.scale.height << ' ' << value.rotation_degrees << ' '
+           << value.pivot.x << ' ' << value.pivot.y << '\n';
+  }
+}
+
+TransformAnimation2D ReadMotion(std::istream& input) {
+  TransformAnimation2D motion{{}, ReadTime(input), {Read<float>(input), Read<float>(input)}, Read<bool>(input)};
+  for (auto count = Read<std::size_t>(input); count; --count) {
+    Tag(input, "pose");
+    const auto time = ReadTime(input);
+    const auto interpolation = ReadInterpolation(input);
+    const Transform2D value{{Read<float>(input), Read<float>(input)}, {Read<float>(input), Read<float>(input)},
+                            Read<float>(input), {Read<float>(input), Read<float>(input)}};
+    motion.keys.push_back({time, value, interpolation});
+  }
+  return motion;
 }
 
 void PutAnimationOffset(std::ostream& output, media::MediaTimestamp offset) {
@@ -554,6 +624,18 @@ void Project::Save(const File& destination) const {
       }
       if (!clip.name.empty()) output << " name " << std::quoted(clip.name);
       output << '\n';
+      if (!clip.motion.keys.empty()) PutMotion(output, clip.motion);
+      if (!clip.effects.entries.empty()) {
+        output << "effects " << clip.effects.entries.size() << '\n';
+        for (const auto& instance : clip.effects.entries) {
+          output << "effect " << instance.id.value << ' ';
+          Put(output, instance.range);
+          output << ' ';
+          Put(output, instance.offset);
+          output << ' ';
+          PutEffect(output, instance.effect);
+        }
+      }
       clip.stickers.ForEach([&](const auto& sticker) {
         output << "sticker ";
         PutOverlay(output, sticker);
@@ -572,11 +654,18 @@ void Project::Save(const File& destination) const {
       for (const auto& key : mask->feather_keys) {
         output << "feather ";
         Put(output, key.time);
-        output << ' ' << key.value << ' ' << (key.interpolation == Interpolation::Hold ? 'h' : 'l') << '\n';
+        output << ' ' << key.value << ' ' << InterpolationCode(key.interpolation) << '\n';
       }
-    } else if (const auto* script = std::get_if<Script>(&spec.effect)) {
-      output << " s ";
-      PutScript(output, *script);
+    } else if (const auto* program = std::get_if<ProgramTransition>(&spec.effect)) {
+      output << " e ";
+      PutEffect(output, program->effect);
+      output << "controller " << program->script.has_value();
+      if (program->script) {
+        output << ' ';
+        PutScript(output, *program->script);
+      } else {
+        output << '\n';
+      }
     } else {
       output << " p ";
       Put(output, std::get<PagTransition>(spec.effect).resource);
@@ -690,6 +779,20 @@ Project Project::Open(const File& source, const ResourceInputs& inputs) {
         Tag(input, "name");
         clip.name = Text(input);
       }
+      if ((input >> std::ws).peek() == 'm') {
+        Tag(input, "motion");
+        clip.motion = ReadMotion(input);
+      }
+      if ((input >> std::ws).peek() == 'e') {
+        Tag(input, "effects");
+        for (auto count = Read<std::size_t>(input); count; --count) {
+          Tag(input, "effect");
+          const InstanceId id{Read<std::uint64_t>(input)};
+          const auto range = ReadRange(input);
+          const auto offset = ReadTime(input);
+          clip.effects.entries.push_back({id, range, ReadEffect(input, ReadResource(input)), offset});
+        }
+      }
       for (auto stickers = sticker_count; stickers; --stickers) {
         Tag(input, "sticker");
         ReadOverlay(input, clip.stickers);
@@ -704,21 +807,23 @@ Project Project::Open(const File& source, const ResourceInputs& inputs) {
     TransitionInstance transition{{Read<std::uint64_t>(input)}, {Read<std::uint64_t>(input)}, {Read<std::uint64_t>(input)},
                                   {ReadRange(input)}};
     const auto kind = Read<char>(input);
-    if (kind != 'm' && kind != 'p' && kind != 's') throw std::runtime_error("Invalid transition effect");
+    if (kind != 'm' && kind != 'p' && kind != 'e') throw std::runtime_error("Invalid transition effect");
     auto resource = ReadResource(input);
     if (kind == 'p') {
       transition.spec.effect = PagTransition{std::move(resource)};
-    } else if (kind == 's') {
-      transition.spec.effect = ReadScript(input, std::move(resource), ScriptKind::Transition);
+    } else if (kind == 'e') {
+      ProgramTransition program{ReadEffect(input, std::move(resource))};
+      Tag(input, "controller");
+      if (Read<bool>(input)) program.script = ReadScript(input, ReadResource(input), ScriptKind::Transition);
+      transition.spec.effect = std::move(program);
     } else {
       MaskTransition mask{std::move(resource), Read<float>(input), Read<bool>(input)};
       for (auto keys = Read<std::size_t>(input); keys; --keys) {
         Tag(input, "feather");
         const auto at = ReadTime(input);
         const auto value = Read<float>(input);
-        const auto interpolation = Read<char>(input);
-        if (interpolation != 'h' && interpolation != 'l') throw std::runtime_error("Invalid transition interpolation");
-        mask.feather_keys.push_back({at, value, interpolation == 'h' ? Interpolation::Hold : Interpolation::Linear});
+        const auto interpolation = ReadInterpolation(input);
+        mask.feather_keys.push_back({at, value, interpolation});
       }
       transition.spec.effect = std::move(mask);
     }

@@ -40,7 +40,7 @@ Store reusable analyses against the media resource and in source time. Map obser
 | **Template-driven rough cuts** | Use beats, shot boundaries, speech pauses, and subject visibility to propose cuts and highlights. Start with one long-to-short template and keep its selected ranges editable after assembly. |
 | **Dialogue and music tools** | Add voice isolation, dereverberation, and music edits that fit the target duration. Expose beat, pitch, and spectrum observations to effects through the same media clock. |
 
-[Premiere transcript editing](https://helpx.adobe.com/premiere/desktop/edit-projects/edit-video-using-text-based-editing/overview-of-text-based-editing.html) · [CapCut Auto Cut](https://www.capcut.com/help/how-to-use-auto-cut) · [Effect House audio effects](https://effecthouse.tiktok.com/latest/audio-effects)
+[Premiere transcript editing](https://helpx.adobe.com/premiere/desktop/edit-projects/edit-video-using-text-based-editing/overview-of-text-based-editing.html) · [CapCut Auto Cut](https://www.capcut.com/help/how-to-use-auto-cut) · [RenderEffect House audio effects](https://effecthouse.tiktok.com/latest/audio-effects)
 
 ## Motion analysis, restoration, and compositing
 
@@ -63,7 +63,7 @@ The first implementation processes a short clip as a cancellable job outside the
 | **Generative video editing** | Start with masked object removal and temporal background fill. Follow with selected-region replacement, relighting, and clip extension. Check that the result preserves unselected regions where intended and that source timing and audio remain synchronized. |
 | **Generated assets and authoring** | Register generated stills, textures, short animations, sound effects, and voiceovers as ordinary resources. Expose the same assets to PAG, particles, and JS. Add visual authoring when the runtime contracts for effect parameters and event triggers are stable. |
 
-[VToonify research](https://arxiv.org/abs/2209.11224) · [After Effects content-aware fill](https://helpx.adobe.com/in_hi/after-effects/desktop/remove-objects-from-your-videos/content-aware-fill.html) · [Premiere Generative Extend](https://helpx.adobe.com/premiere/desktop/edit-projects/edit-with-generative-ai/generative-extend-overview.html) · [Effect House AI Editor](https://effecthouse.tiktok.com/learn/guides/ai-capabilities/ai-editor/)
+[VToonify research](https://arxiv.org/abs/2209.11224) · [After Effects content-aware fill](https://helpx.adobe.com/in_hi/after-effects/desktop/remove-objects-from-your-videos/content-aware-fill.html) · [Premiere Generative Extend](https://helpx.adobe.com/premiere/desktop/edit-projects/edit-with-generative-ai/generative-extend-overview.html) · [RenderEffect House AI Editor](https://effecthouse.tiktok.com/learn/guides/ai-capabilities/ai-editor/)
 
 ## Interactive and spatial effects
 

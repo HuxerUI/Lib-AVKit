@@ -227,7 +227,7 @@ struct BackgroundReplacementSpec {
   bool operator==(const BackgroundReplacementSpec&) const = default;
 };
 
-/// @brief Clip placement, normalized canvas bounds, and clip-local stickers.
+/// @brief Clip placement, picture effects, audio settings, and clip-local overlays.
 struct TimelineClip {
   /// Stable identifier for edits and runtime projection.
   ClipId id;
@@ -255,6 +255,9 @@ struct TimelineClip {
   FaceBeauty beauty;
   /// Optional Entity name in the owner's script scope.
   std::string name;
+  /// Post-layout animation and ordered effects on this clip's picture.
+  TransformAnimation2D motion;
+  EffectStack effects;
 
   bool operator==(const TimelineClip&) const = default;
 };
@@ -518,11 +521,37 @@ public:
   /// @brief Creates or updates a transition on one visual track.
   /// @param from Outgoing clip.
   /// @param to Adjacent incoming clip on the same track.
-  /// @param spec Project-time overlap and the mask or PAG effect to use.
+  /// @param spec Project-time overlap and the effect to evaluate in it.
   /// @return The stable new or existing transition ID.
   InstanceId SetTransition(ClipId from, ClipId to, TransitionSpec spec);
 
-  /// @brief Changes the overlap and scales mask key times if the duration changes.
+  /// @brief Creates or updates a programmable transition between adjacent video clips.
+  /// @param from Outgoing video clip.
+  /// @param to Incoming video clip.
+  /// @param range Half-open overlap on the project clock, contained in both clips.
+  /// @param program Effect with from and to inputs and its optional script controller.
+  /// @return The stable new or existing transition ID.
+  InstanceId SetTransition(ClipId from, ClipId to, TimeRange range, ProgramTransition program);
+
+  /// @brief Appends a single-input effect to a visual clip. Effects run in insertion order before attached overlays.
+  /// @param clip Owning video or still-image clip.
+  /// @param range Half-open clip-local interval. The default-constructed range follows the whole clip.
+  /// @param effect Program with a source input and this instance's parameter overrides.
+  /// @return Stable ID used to edit the effect instance.
+  InstanceId AddEffect(ClipId clip, TimeRange range, RenderEffect effect);
+
+  /// @brief Replaces all scalar overrides on a clip effect or a programmable transition.
+  /// @param id Stable instance identifier returned when the effect was created.
+  /// @param parameters Values and local curves keyed by program parameter name. Omitted values use program defaults.
+  /// @throws std::invalid_argument If the instance is unknown or the overrides are invalid.
+  void SetEffectParameters(InstanceId id, std::vector<ScalarParameter> parameters);
+
+  /// @brief Replaces the animation applied after the clip's base layout.
+  /// @param clip Owning video clip.
+  /// @param motion Clip-local transforms, interpolation, and framing options. Empty keys remove motion.
+  void SetTransformAnimation(ClipId clip, TransformAnimation2D motion);
+
+  /// @brief Changes the overlap and scales parameter key times if the duration changes.
   /// Moving the interval without resizing it keeps the existing local key times.
   /// @param instance Stable transition ID.
   /// @param range New half-open overlap on the project clock.
@@ -565,6 +594,8 @@ private:
   ProjectEdit(ProjectSnapshot& draft, std::uint64_t& next_id) : draft_(draft), next_id_(next_id) {}
 
   ResourceRef AddComposition(CompositionData composition);
+
+  InstanceId AppendEffect(ClipId clip, EffectInstance effect);
 
   std::uint64_t AllocateId();
   TimelineClip& Clip(ClipId clip);

@@ -35,9 +35,22 @@ struct ResolvedLayer {
 
 constexpr Rect kUnitRect{0, 0, 1, 1};
 
+Affine2D CoverCanvas(const Affine2D& picture) {
+  const auto required = TransformBounds(kUnitRect, InverseAffine(picture));
+  if (required.x >= 0 && required.y >= 0 && (required.x + required.width) <= 1 && (required.y + required.height) <= 1) return picture;
+  const auto extent = std::max({1.0F, required.width, required.height});
+  const auto origin = [extent](float start, float end) {
+    return std::clamp((1 - extent) / 2, std::min(start, end - extent), start);
+  };
+  // Find the nearest enlarged picture that contains all four canvas corners in picture coordinates.
+  return Compose(picture, UvRect({origin(required.x, (required.x + required.width)), origin(required.y, (required.y + required.height)),
+                                  extent, extent}));
+}
+
 struct SpatialResolver {
   entityx::EntityManager& entities;
   std::span<const entityx::Entity> transition_roots;
+  media::MediaTimestamp time;
   std::vector<entityx::Entity> ancestry;
 
   bool Owns(entityx::Entity entity) {
@@ -63,15 +76,27 @@ struct SpatialResolver {
         result.group = entity;
         break;
       }
+      Affine2D base;
       if (const auto matrix = entity.component<Affine2D>()) {
-        transform = Compose(*matrix, transform);
+        base = *matrix;
       } else if (const auto fitted = entity.component<FittedTransform2D>()) {
         if (!(fitted->value.scale.width > 0 && fitted->value.scale.height > 0)) return std::nullopt;
-        transform = Compose(LocalMatrix(fitted->value, canvas), transform);
+        base = LocalMatrix(fitted->value, canvas);
       } else if (const auto local = entity.component<Transform2D>()) {
         if (!(local->scale.width > 0 && local->scale.height > 0)) return std::nullopt;
-        transform = Compose(LocalMatrix(*local, canvas), transform);
+        base = LocalMatrix(*local, canvas);
       }
+      if (const auto motion = entity.component<const TransformAnimation2D>(); motion && !motion->keys.empty()) {
+        auto local = time;
+        if (const auto interval = entity.component<const TimeRange>()) local = Difference(time, interval->start);
+        auto placement = motion->Sample(local);
+        if (!placement.Validate()) return std::nullopt;
+        placement.translation.x += motion->scale_anchor.x * (1 - placement.scale.width);
+        placement.translation.y += motion->scale_anchor.y * (1 - placement.scale.height);
+        base = Compose(LocalMatrix(placement, canvas), base);
+        if (motion->cover_canvas && IsInvertible(base)) base = CoverCanvas(base);
+      }
+      transform = Compose(base, transform);
     }
     if (apply_delta) transform = Compose(request.delta, transform);
     const auto determinant = double(transform.m11) * transform.m22 - double(transform.m21) * transform.m12;
@@ -193,11 +218,22 @@ void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManag
     side_roots.push_back(link.from_root);
     side_roots.push_back(link.to_root);
   }
-  SpatialResolver state{entities, side_roots, {}};
+  SpatialResolver state{entities, side_roots, root.component<const SceneFrameContext>()->time, {}};
+  const auto apply_effects = [](entityx::Entity entity, std::unique_ptr<const render::RenderNode> node) {
+    const auto stack = entity.component<const SampledEffectStack>();
+    if (!stack) return node;
+    for (const auto& effect : stack->entries) {
+      auto result = std::make_unique<render::EffectNode>();
+      result->sample = effect;
+      result->inputs.push_back({"source", std::move(node)});
+      node = std::move(result);
+    }
+    return node;
+  };
   std::vector<OrderedNode> ordered;
   for (auto entity : entities.entities_with_components<LayerCompositing>()) {
     if (!IsLayerEnabled(entity) || entity.has_component<HiddenLayer>()) continue;
-    const auto tracking = entity.component<LandmarkAttachment>();
+    const auto tracking = entity.component<FollowLandmarks>();
     if (tracking && (!state.Owns(tracking->anchor) || !IsEnabled(tracking->anchor) ||
                      !tracking->anchor.has_component<Affine2D>())) continue;
     const auto depth = entity.component<DepthOcclusionSample>();
@@ -220,7 +256,7 @@ void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManag
     if (request->layouts) {
       if (const auto target = FindEditTarget(entity)) layouts.push_back({*target, {matrix}});
     }
-    ordered.push_back({style.order, resolved.group, std::move(node), std::move(layouts)});
+    ordered.push_back({style.order, resolved.group, apply_effects(entity, std::move(node)), std::move(layouts)});
   }
 
   const auto order = [](const OrderedNode& node) { return std::pair{node.group.id().id(), node.order}; };
@@ -246,8 +282,8 @@ void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManag
     if (!IsTransitionEnabled(entity, link)) continue;
     const auto mask = entity.component<render::MaskTransitionSample>();
     const auto pag = entity.component<render::PagTransitionSample>();
-    const auto script = entity.component<const render::ScriptTransitionSample>();
-    if (!mask && !pag && !script) continue;
+    const auto effect_sample = entity.component<const render::EffectSample>();
+    if (!mask && !pag && !effect_sample) continue;
     if (!state.Owns(link.from_root) || !state.Owns(link.to_root) || link.from_root == link.to_root)
       throw std::invalid_argument("A transition needs two distinct live scene roots");
     const auto resolved = state.Resolve(entity, target.size, *request);
@@ -263,7 +299,7 @@ void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManag
       if (group.empty()) continue;
       sides[index] = std::move(group.mapped().composition);
       for (auto& item : group.mapped().layouts) {
-        const auto local = script ? Compose(UvRect(script->sides[index]), item.layout.transform)
+        const auto local = effect_sample ? Compose(effect_sample->sides[index].transform, item.layout.transform)
                                   : item.layout.transform;
         item.layout.transform = Compose(placement.local_to_target, local);
         layouts.push_back(std::move(item));
@@ -273,7 +309,14 @@ void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManag
     std::unique_ptr<const render::RenderNode> node;
     if (mask) node = std::make_unique<render::MaskTransitionNode>(std::move(sides), *mask, placement);
     else if (pag) node = std::make_unique<render::PagTransitionNode>(std::move(sides), *pag, placement);
-    else node = std::make_unique<render::ScriptTransitionNode>(std::move(sides), *script, placement);
+    else {
+      auto effect = std::make_unique<render::EffectNode>();
+      effect->sample = *effect_sample;
+      effect->placement = placement;
+      effect->inputs.push_back({"from", std::make_unique<render::CompositeNode>(std::move(sides[0]))});
+      effect->inputs.push_back({"to", std::make_unique<render::CompositeNode>(std::move(sides[1]))});
+      node = std::move(effect);
+    }
     roots.push_back({style.order, {}, std::move(node), std::move(layouts)});
   }
   if (!groups.empty()) throw std::invalid_argument("Visible instance references an unevaluated transition side");
@@ -288,6 +331,10 @@ void SpatialSystem::update(entityx::EntityManager& entities, entityx::EventManag
     if (request->layouts) {
       for (auto& item : entry.layouts) request->layouts->push_back(std::move(item));
     }
+  }
+  if (root.has_component<SampledEffectStack>()) {
+    auto canvas = std::make_unique<render::CompositeNode>(std::move(plan->root));
+    plan->root.children.push_back(apply_effects(root, std::move(canvas)));
   }
   request->plan = std::move(plan);
 }

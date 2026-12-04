@@ -1,0 +1,13 @@
+{
+  "inputs": ["from", "to"],
+  "parameters": {"mode": 0, "direction": 1, "focusX": 0.5, "focusY": 0.5, "strength": 1},
+  "passes": [
+    {
+      "id": "picture",
+      "shader": "motion-reel/shader",
+      "inputs": {"from": "from", "to": "to"},
+      "parameters": {"mode": "mode", "direction": "direction", "focusX": "focusX", "focusY": "focusY", "strength": "strength"}
+    }
+  ],
+  "output": "picture"
+}

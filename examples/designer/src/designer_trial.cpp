@@ -2,6 +2,7 @@
 
 #include "designer_package.h"
 
+#include <huxerui/avkit/asset_analysis.h>
 #include <huxerui/avkit/asset_sampling.h>
 
 #include <algorithm>
@@ -71,7 +72,7 @@ Task<TrialPreview> BuildTrial(Studio studio, StagedPackage stage, const Resource
     Project project(source.scene.canvas_size, stage.resources);
     TemplateInputs inputs;
     std::optional<MusicBeats> beat_grid = source.beat_cut ? source.beat_cut->preset : std::nullopt;
-    AssetSampler sampler({}, CodecPolicy::Auto);
+    AssetAnalyzer analyzer;
     for (const auto& binding : bindings) {
       auto asset = binding.kind == media::TrackKind::Audio ? InspectTimelineAudio(binding.path)
                                                           : InspectTimelineVisual(binding.path, {4, 1});
@@ -80,7 +81,7 @@ Task<TrialPreview> BuildTrial(Studio studio, StagedPackage stage, const Resource
         ResourceRef reference;
         const auto revision = project.Edit([&](ProjectEdit& edit) { reference = edit.Import(std::move(asset)); });
         inputs.SetMedia(binding.slot, reference);
-        beat_grid = MusicBeats{reference, track, sampler.ReadBeats(*revision, reference, track)};
+        beat_grid = MusicBeats{reference, track, analyzer.AnalyzeBeats(*revision, reference, track)};
         inputs.SetMusicBeats(*beat_grid);
       } else {
         inputs.SetMedia(binding.slot, std::move(asset));
@@ -103,6 +104,7 @@ Task<TrialPreview> BuildTrial(Studio studio, StagedPackage stage, const Resource
         if (marker.Compare(range.start) >= 0 && marker.Compare(range.end) <= 0) result.markers.push_back(Seconds(marker) - origin);
       }
       try {
+        AssetSampler sampler({}, CodecPolicy::Auto);
         const auto grid = sampler.ReadWaveform(*result.revision, {beat_grid->source, beat_grid->track, range, {1, 30}});
         for (std::size_t at = 0; grid.channels && at < grid.peaks.size(); at += grid.channels) {
           float height{};

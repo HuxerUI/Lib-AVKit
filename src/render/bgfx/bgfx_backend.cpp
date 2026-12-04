@@ -19,6 +19,11 @@
 #include "avkit_fs_composite.h"
 #include "avkit_fs_masked_blend.h"
 #include "avkit_vs_composite.h"
+#include "avkit_fs_effect.h"
+#include "avkit_vs_effect.h"
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 namespace huxerui::avkit::render {
 
@@ -37,7 +42,29 @@ static_assert(BGFX_CONFIG_MULTITHREADED == 0, "The bgfx compositor requires inli
 constexpr std::uint64_t kSamplerFlags =
     BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP | BGFX_SAMPLER_POINT;
 constexpr std::uint32_t kCoverageSamplerFlags = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
-const detail::CompositeShaders kCompositeShaders{avkit_vs_composite, avkit_fs_composite, avkit_fs_masked_blend};
+const detail::CompositeShaders kCompositeShaders{avkit_vs_composite, avkit_fs_composite, avkit_fs_masked_blend,
+                                                  avkit_vs_effect, avkit_fs_effect};
+
+std::optional<ShaderTarget> ActiveShaderProfile() {
+  switch (bgfx::getRendererType()) {
+    case bgfx::RendererType::Metal:
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+      return ShaderTarget::MetalIOS;
+#else
+      return ShaderTarget::MetalMacOS;
+#endif
+    case bgfx::RendererType::OpenGLES:
+#if defined(__EMSCRIPTEN__)
+      return ShaderTarget::WebGL;
+#else
+      return ShaderTarget::GLESAndroid;
+#endif
+    case bgfx::RendererType::Direct3D11: return ShaderTarget::D3D11;
+    case bgfx::RendererType::Vulkan: return ShaderTarget::Vulkan;
+    case bgfx::RendererType::OpenGL: return ShaderTarget::OpenGL;
+    default: return std::nullopt;
+  }
+}
 class BgfxContext {
 public:
   explicit BgfxContext(const bgfx::Init& init) {
@@ -180,6 +207,18 @@ public:
     Destroy(vertex);
     Destroy(fragment);
     Destroy(masked_fragment);
+    effect_vertex_ = load(shaders.effect_vertex);
+    auto effect_fragment = load(shaders.effect_fragment);
+    if (bgfx::isValid(effect_vertex_) && bgfx::isValid(effect_fragment))
+      builtin_effect_ = bgfx::createProgram(effect_vertex_, effect_fragment);
+    Destroy(effect_fragment);
+    for (std::size_t slot = 0; slot < effect_samplers_.size(); ++slot)
+      effect_samplers_[slot] = bgfx::createUniform(("s_effect" + std::to_string(slot)).c_str(), bgfx::UniformType::Sampler);
+    effect_frame_ = bgfx::createUniform("u_effect_frame", bgfx::UniformType::Vec4);
+    effect_size_ = bgfx::createUniform("u_effect_size", bgfx::UniformType::Vec4);
+    effect_params_ = bgfx::createUniform("u_effect_params", bgfx::UniformType::Vec4, 4);
+    effect_color_ = bgfx::createUniform("u_effect_color", bgfx::UniformType::Vec4, 4);
+    effect_uv_ = bgfx::createUniform("u_effect_uv", bgfx::UniformType::Vec4, 8);
     sampler_ = bgfx::createUniform("s_source", bgfx::UniformType::Sampler);
     incoming_sampler_ = bgfx::createUniform("s_incoming", bgfx::UniformType::Sampler);
     mask_sampler_ = bgfx::createUniform("s_mask", bgfx::UniformType::Sampler);
@@ -189,7 +228,6 @@ public:
     input_color_ = bgfx::createUniform("u_input_color", bgfx::UniformType::Vec4);
     mask_parameters_ = bgfx::createUniform("u_mask_parameters", bgfx::UniformType::Vec4);
     mask_region_ = bgfx::createUniform("u_mask_region", bgfx::UniformType::Vec4);
-    script_transition_ = bgfx::createUniform("u_script_transition", bgfx::UniformType::Vec4, 3);
     sampling_ = bgfx::createUniform("u_sampling", bgfx::UniformType::Vec4, 6);
     occlusion_ = bgfx::createUniform("u_occlusion", bgfx::UniformType::Vec4, 5);
     beauty_ = bgfx::createUniform("u_face_beauty", bgfx::UniformType::Vec4, 8);
@@ -202,11 +240,13 @@ public:
     destination_ = bgfx::createUniform("u_destination", bgfx::UniformType::Vec4);
     off_diagonal_ = bgfx::createUniform("u_off_diagonal", bgfx::UniformType::Vec4);
     top_left_ = CreateQuad();
-    if (!bgfx::isValid(program_) || !bgfx::isValid(masked_program_) || !bgfx::isValid(sampler_) ||
+    if (!bgfx::isValid(builtin_effect_) || !bgfx::isValid(effect_frame_) || !bgfx::isValid(effect_size_) ||
+        !bgfx::isValid(effect_params_) || !bgfx::isValid(effect_color_) || !bgfx::isValid(effect_uv_) ||
+        !std::ranges::all_of(effect_samplers_, [](auto handle) { return bgfx::isValid(handle); }) ||
+        !bgfx::isValid(program_) || !bgfx::isValid(masked_program_) || !bgfx::isValid(sampler_) ||
         !bgfx::isValid(incoming_sampler_) || !bgfx::isValid(mask_sampler_) || !bgfx::isValid(input_flips_) ||
         !bgfx::isValid(input_color_) || !bgfx::isValid(mask_parameters_) || !bgfx::isValid(mask_region_) || !bgfx::isValid(destination_) ||
         !bgfx::isValid(off_diagonal_) || !bgfx::isValid(top_left_) || !bgfx::isValid(sampling_) ||
-        !bgfx::isValid(script_transition_) ||
         !bgfx::isValid(depth_sampler_) || !bgfx::isValid(occlusion_) || !bgfx::isValid(beauty_) ||
         !bgfx::isValid(face_sampler_) || !bgfx::isValid(face_reference_) || !bgfx::isValid(skin_brightening_) ||
         !bgfx::isValid(eye_warp_) || !bgfx::isValid(eye_reference_) ||
@@ -223,6 +263,33 @@ public:
       if (!bgfx::isValid(completion_)) throw std::runtime_error("Could not allocate the completion texture");
     }
     for (auto& target : targets_) InitializeOutput(target);
+  }
+
+  bool PrepareEffectShader(const std::shared_ptr<const ShaderData>& shader) {
+    for (auto it = custom_shaders_.begin(); it != custom_shaders_.end();) {
+      if (it->second.source.expired()) {
+        Destroy(it->second.program);
+        it = custom_shaders_.erase(it);
+      } else ++it;
+    }
+    if (const auto found = custom_shaders_.find(shader.get()); found != custom_shaders_.end())
+      return bgfx::isValid(found->second.program);
+    if (custom_shaders_.size() >= 32 || shader->inputs.size() > bgfx::getCaps()->limits.maxTextureSamplers) return false;
+    const auto profile = ActiveShaderProfile();
+    const auto binary = std::ranges::find_if(shader->binaries, [&](const auto& candidate) { return candidate.profile == profile; });
+    auto handle = bgfx::ProgramHandle{bgfx::kInvalidHandle};
+    if (binary != shader->binaries.end()) {
+      const auto load = [](const Bytes& bytes) {
+        return bgfx::createShader(bgfx::copy(bytes.data(), static_cast<std::uint32_t>(bytes.size())));
+      };
+      const auto vertex = binary->vertex.empty() ? effect_vertex_ : load(binary->vertex);
+      const auto fragment = load(binary->fragment);
+      if (bgfx::isValid(vertex) && bgfx::isValid(fragment)) handle = bgfx::createProgram(vertex, fragment);
+      Destroy(fragment);
+      if (!binary->vertex.empty()) Destroy(vertex);
+    }
+    custom_shaders_.emplace(shader.get(), CustomShader{shader, handle});
+    return bgfx::isValid(handle);
   }
 
   void ReserveOutputSlots(PixelSize size, std::size_t count) {
@@ -257,7 +324,6 @@ public:
     Destroy(input_color_);
     Destroy(mask_parameters_);
     Destroy(mask_region_);
-    Destroy(script_transition_);
     Destroy(sampling_);
     Destroy(occlusion_);
     Destroy(beauty_);
@@ -270,6 +336,15 @@ public:
     Destroy(destination_);
     Destroy(off_diagonal_);
     Destroy(masked_program_);
+    for (const auto& [key, shader] : custom_shaders_) Destroy(shader.program);
+    Destroy(builtin_effect_);
+    Destroy(effect_vertex_);
+    for (auto handle : effect_samplers_) Destroy(handle);
+    Destroy(effect_frame_);
+    Destroy(effect_size_);
+    Destroy(effect_params_);
+    Destroy(effect_color_);
+    Destroy(effect_uv_);
     Destroy(program_);
     if (bridge_) {
       bgfx::frame(BGFX_FRAME_FLUSH);
@@ -679,6 +754,20 @@ private:
         const auto quad = Destination(draw);
         const auto finite = [](float value) { return std::isfinite(value); };
         if (!std::ranges::all_of(quad.destination, finite) || !std::ranges::all_of(quad.off_diagonal, finite)) return false;
+        if (draw.effect) {
+          const auto& effect = *draw.effect;
+          return effect.inputs.size() <= effect_samplers_.size() && !effect.inputs.empty() &&
+              effect.inputs.size() <= limits.maxTextureSamplers && finite(effect.progress) && finite(effect.linear_progress) &&
+              std::ranges::all_of(effect.parameters, finite) &&
+              std::ranges::all_of(effect.sides, [](const auto& side) {
+                return avkit::detail::IsInvertible(side.transform) && side.opacity >= 0 && side.opacity <= 1;
+              }) &&
+              std::ranges::all_of(effect.inputs, [&](const auto& input) {
+                return input.side >= -1 && input.side < 2 &&
+                    (input.image ? has_color(*input.image) : is_data(input.data, PixelFormat::R8Unorm));
+              }) && (!effect.shader || (custom_shaders_.contains(effect.shader.get()) &&
+                   bgfx::isValid(custom_shaders_.at(effect.shader.get()).program)));
+        }
         if (draw.source_sampling && (draw.masked_blend ||
             !avkit::detail::IsFinite(draw.source_sampling->draw_to_source_uv))) return false;
         if (draw.face_beauty) {
@@ -728,11 +817,6 @@ private:
         if (!draw.masked_blend) return true;
         const auto& mask = *draw.masked_blend;
         if (!has_color(mask.incoming_image_slot)) return false;
-        if (mask.script) {
-          const auto& sample = *mask.script;
-          return sample.progress >= 0 && sample.progress <= 1 && sample.softness >= 0 && sample.softness <= 1 &&
-                 finite(sample.direction.x) && finite(sample.direction.y) && std::ranges::all_of(sample.sides, finite_rect);
-        }
         const auto& region = mask.mask_region;
         return is_data(mask.mask_slot, PixelFormat::R8Unorm) &&
                std::isfinite(mask.feather) && mask.feather >= 0 && mask.feather <= 1 && finite_rect(region);
@@ -870,6 +954,47 @@ private:
       const auto quad = Destination(draw);
       bgfx::setUniform(destination_, quad.destination.data());
       bgfx::setUniform(off_diagonal_, quad.off_diagonal.data());
+      if (draw.effect) {
+        const auto& effect = *draw.effect;
+        const auto flip = [](RowOrigin origin) { return origin == RowOrigin::BottomLeft ? 1.F : 0.F; };
+        std::array<std::array<float, 4>, 4> color_modes{};
+        std::array<std::array<float, 4>, 8> transforms{};
+        for (std::size_t index = 0; index < effect_samplers_.size(); ++index) {
+          auto texture = color(draw.image_slot);
+          Affine2D inverse;
+          float opacity = 1;
+          if (index < effect.inputs.size()) {
+            const auto& input = effect.inputs[index];
+            if (input.image) {
+              texture = color(*input.image);
+              color_modes[index] = {flip(origin(*input.image)), alpha(*input.image), transfer(*input.image), 0};
+            } else {
+              texture = handles[image_input_count + input.data];
+              color_modes[index][0] = flip(request.data_inputs[input.data].Origin());
+            }
+            if (input.side >= 0) {
+              const auto& side = effect.sides[static_cast<std::size_t>(input.side)];
+              inverse = avkit::detail::InverseAffine(side.transform);
+              opacity = side.opacity;
+            }
+          }
+          transforms[index * 2] = {inverse.m11, inverse.m21, inverse.translate_x, opacity};
+          transforms[index * 2 + 1] = {inverse.m12, inverse.m22, inverse.translate_y, 0};
+          if (index < bgfx::getCaps()->limits.maxTextureSamplers)
+            bgfx::setTexture(static_cast<std::uint8_t>(index), effect_samplers_[index], texture, kCoverageSamplerFlags);
+        }
+        const std::array frame{effect.progress, effect.linear_progress, static_cast<float>(effect.builtin), draw.opacity};
+        const std::array extent{1.F / size.width, 1.F / size.height, float(size.width), float(size.height)};
+        bgfx::setUniform(effect_frame_, frame.data());
+        bgfx::setUniform(effect_size_, extent.data());
+        bgfx::setUniform(effect_params_, effect.parameters.data(), 4);
+        bgfx::setUniform(effect_color_, color_modes.data(), 4);
+        bgfx::setUniform(effect_uv_, transforms.data(), 8);
+        bgfx::setVertexBuffer(0, top_left_);
+        bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_PT_TRISTRIP);
+        bgfx::submit(view, effect.shader ? custom_shaders_.at(effect.shader.get()).program : builtin_effect_);
+        continue;
+      }
       bgfx::setTexture(0, sampler_, color(draw.image_slot));
       if (draw.face_beauty) bgfx::setTexture(4, face_sampler_, color(draw.image_slot), kCoverageSamplerFlags);
       const std::array modes{alpha(draw.image_slot), draw.masked_blend ? alpha(draw.masked_blend->incoming_image_slot) : 0.0F,
@@ -917,27 +1042,15 @@ private:
       if (draw.masked_blend) {
         const auto& blend = *draw.masked_blend;
         const std::array flips{flip(origin(draw.image_slot)), flip(origin(blend.incoming_image_slot)),
-                               blend.script ? 0.0F : flip(request.data_inputs[blend.mask_slot].Origin()), draw.opacity};
-        const std::array parameters{blend.feather, blend.inverted ? 1.0F : 0.0F, blend.script ? 1.0F : 0.0F, 0.0F};
+                               flip(request.data_inputs[blend.mask_slot].Origin()), draw.opacity};
+        const std::array parameters{blend.feather, blend.inverted ? 1.0F : 0.0F, 0.0F, 0.0F};
         const auto& rect = blend.mask_region;
         const std::array region{rect.x, rect.y, rect.width, rect.height};
         bgfx::setUniform(input_flips_, flips.data());
         bgfx::setUniform(mask_parameters_, parameters.data());
         bgfx::setUniform(mask_region_, region.data());
         bgfx::setTexture(1, incoming_sampler_, color(blend.incoming_image_slot));
-        if (const auto& script = blend.script) {
-          const auto& from = script->sides[0];
-          const auto& to = script->sides[1];
-          const std::array<std::array<float, 4>, 3> values{{
-              {script->direction.x, script->direction.y, script->progress, script->softness},
-              {from.x, from.y, from.width, from.height},
-              {to.x, to.y, to.width, to.height},
-          }};
-          bgfx::setUniform(script_transition_, values.data(), values.size());
-          bgfx::setTexture(2, mask_sampler_, color(draw.image_slot));
-        } else {
-          bgfx::setTexture(2, mask_sampler_, handles[image_input_count + blend.mask_slot]);
-        }
+        bgfx::setTexture(2, mask_sampler_, handles[image_input_count + blend.mask_slot]);
         program = masked_program_;
       } else {
         const auto sampling = draw.source_sampling.value_or(SourceSampling{});
@@ -1082,6 +1195,14 @@ private:
   std::uint64_t next_ticket_{1};
   bgfx::ProgramHandle program_ = BGFX_INVALID_HANDLE;
   bgfx::ProgramHandle masked_program_ = BGFX_INVALID_HANDLE;
+  bgfx::ShaderHandle effect_vertex_ = BGFX_INVALID_HANDLE;
+  bgfx::ProgramHandle builtin_effect_ = BGFX_INVALID_HANDLE;
+  struct CustomShader { std::weak_ptr<const ShaderData> source; bgfx::ProgramHandle program; };
+  std::map<const ShaderData*, CustomShader> custom_shaders_;
+  std::array<bgfx::UniformHandle, 4> effect_samplers_{{BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
+                                                       BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE}};
+  bgfx::UniformHandle effect_frame_ = BGFX_INVALID_HANDLE, effect_size_ = BGFX_INVALID_HANDLE;
+  bgfx::UniformHandle effect_params_ = BGFX_INVALID_HANDLE, effect_color_ = BGFX_INVALID_HANDLE, effect_uv_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle sampler_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle incoming_sampler_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle mask_sampler_ = BGFX_INVALID_HANDLE;
@@ -1090,7 +1211,6 @@ private:
   bgfx::UniformHandle input_flips_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle input_color_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle mask_parameters_ = BGFX_INVALID_HANDLE;
-  bgfx::UniformHandle script_transition_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle mask_region_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle sampling_ = BGFX_INVALID_HANDLE;
   bgfx::UniformHandle occlusion_ = BGFX_INVALID_HANDLE;
@@ -1112,6 +1232,10 @@ private:
 
 SubmitResult detail::SubmitBgfxPasses(RenderBackend& backend, const PassRequest& request) {
   return dynamic_cast<BgfxBackend&>(backend).SubmitPasses(request);
+}
+
+bool detail::PrepareBgfxEffectShader(RenderBackend& backend, const std::shared_ptr<const ShaderData>& shader) {
+  return dynamic_cast<BgfxBackend&>(backend).PrepareEffectShader(shader);
 }
 
 std::shared_ptr<detail::PendingAnalysisImage> detail::QueueBgfxAnalysis(RenderBackend& backend, const Texture& texture,

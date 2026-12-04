@@ -10,6 +10,7 @@ target_sources(huxerui_avkit PRIVATE
         src/ecs/system/tracking_system.cpp
         src/ecs/system/transition_system.cpp
         src/ecs/system/video_source_system.cpp
+        src/media/asset_analysis.cpp
         src/media/asset_sampling.cpp
         src/media/audio_beats.cpp
         src/media/codec/ffmpeg_codec.cpp
@@ -17,6 +18,7 @@ target_sources(huxerui_avkit PRIVATE
         src/media/file_movie.cpp
         src/media/image_asset.cpp
         src/media/timeline.cpp
+        src/media/person_motion.cpp
         src/media/timeline_playback.cpp
         src/media/timeline_audio_source.cpp
         src/media/timeline_video_source.cpp

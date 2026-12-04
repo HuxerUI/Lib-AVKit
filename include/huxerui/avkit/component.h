@@ -127,7 +127,13 @@ struct AnimatedMask {
 };
 
 /// @brief How a key approaches the next value.
-enum class Interpolation { Hold, Linear };
+enum class Interpolation {
+  Hold,      ///< Keeps the current key value until the next key.
+  Linear,    ///< Changes at a constant rate between keys.
+  EaseIn,    ///< Starts slowly and accelerates.
+  EaseOut,   ///< Starts quickly and decelerates.
+  EaseInOut, ///< Starts and ends slowly.
+};
 
 /// @brief Parameter value and interpolation at a local media time.
 template<class T> struct Keyframe {
@@ -165,14 +171,16 @@ struct PagTransition {
 /// @brief Selects the JavaScript entry point and its output contract.
 enum class ScriptKind { Frame, Transition };
 
-/// @brief One scalar input to a JavaScript entry point.
-struct ScriptParameter {
+/// @brief One scalar parameter for a script or GPU effect.
+struct ScalarParameter {
+  /// Script input name or scalar control declared by the effect program.
   std::string name;
+  /// Finite constant value used when keys is empty.
   float value{};
-  /// Optional curve on the entry's local media clock.
+  /// Optional curve in strictly increasing local time. The first and last values hold outside the curve.
   std::vector<Keyframe<float>> keys;
 
-  bool operator==(const ScriptParameter&) const = default;
+  bool operator==(const ScalarParameter&) const = default;
 };
 
 /// @brief Caller-authored component referencing a registered JavaScript module.
@@ -183,17 +191,62 @@ struct Script {
   /// Transition calls onTransition on an active TransitionLink.
   ScriptKind kind{ScriptKind::Frame};
   /// Values exposed under ctx.params after sampling their local curves.
-  std::vector<ScriptParameter> parameters;
+  std::vector<ScalarParameter> parameters;
 
   bool operator==(const Script&) const = default;
+};
+
+/// @brief Caller-authored reference to a GPU effect program with per-instance scalar overrides.
+/// Use it in an EffectStack for a drawable or with TransitionLink for a two-picture transition.
+struct RenderEffect {
+  /// Built-in program key such as builtin/color, or a key registered with EffectProgramData.
+  /// See "Built-in programs and passes" in docs/architecture.md for inputs and defaults.
+  ResourceRef program;
+  /// Overrides by program parameter name. Omitted parameters keep the program defaults.
+  /// Keyframe time is measured from the effect interval or transition overlap start.
+  std::vector<ScalarParameter> parameters;
+
+  bool operator==(const RenderEffect&) const = default;
+};
+
+/// @brief A single-input effect instance within its owning drawable's effect stack.
+struct EffectInstance {
+  /// Stable project identity. Leave zero for direct scene use or in reusable templates.
+  InstanceId id{};
+  /// Half-open interval on the owning drawable's local clock. Empty follows its authored interval.
+  TimeRange range{};
+  /// Program reference and per-instance parameter values or keyframes.
+  RenderEffect effect;
+  /// Added to the elapsed effect time before sampling parameters, preserving curve phase after a split.
+  media::MediaTimestamp offset{};
+
+  bool operator==(const EffectInstance&) const = default;
+};
+
+/// @brief Caller-authored single-input effects on a drawable entity or the scene root.
+struct EffectStack {
+  /// Effects run in list order. Each effect receives the preceding output as its source.
+  std::vector<EffectInstance> entries;
+
+  bool operator==(const EffectStack&) const = default;
+};
+
+/// @brief GPU transition with an optional script controller.
+struct ProgramTransition {
+  /// The built-in crossfade also serves as the default for a script-only transition.
+  RenderEffect effect{{"builtin/crossfade"}};
+  /// Runs onTransition to adjust sampled progress, side placement, opacity and shader parameters.
+  std::optional<Script> script;
+
+  bool operator==(const ProgramTransition&) const = default;
 };
 
 /// @brief Authored transition over a project-time overlap.
 struct TransitionSpec {
   /// Half-open overlap on the project clock.
   TimeRange range;
-  /// The effect evaluated across the overlap.
-  std::variant<MaskTransition, PagTransition, Script> effect;
+  /// Chooses one transition implementation for the full overlap.
+  std::variant<MaskTransition, PagTransition, ProgramTransition> effect;
 
   bool operator==(const TransitionSpec&) const = default;
 };
@@ -243,6 +296,25 @@ struct Transform2D {
   }
 
   bool operator==(const Transform2D&) const = default;
+};
+
+/// @brief Animated placement applied after the base layout, on the entity's local project clock.
+struct TransformAnimation2D {
+  /// Increasing local key times. The first and last values hold outside the keyed interval.
+  std::vector<Keyframe<Transform2D>> keys;
+  /// Retains the original curve phase on the right side of a split.
+  media::MediaTimestamp offset{};
+  /// Scaling anchor in normalized canvas coordinates. The origin preserves top-left scaling.
+  Point scale_anchor{};
+  /// Adjusts the affine result as needed to keep the canvas covered by this picture.
+  bool cover_canvas{};
+
+  /// @brief Samples the animated transform before applying its scaling anchor and canvas coverage.
+  /// @param local Time on the clip's local project clock. The curve offset is applied internally.
+  /// @return Interpolated transform, or the identity when there are no keys.
+  Transform2D Sample(media::MediaTimestamp local) const;
+
+  bool operator==(const TransformAnimation2D&) const = default;
 };
 
 /// @brief Editable 3D placement in parent coordinates, with an XYZW unit quaternion.
@@ -390,8 +462,9 @@ struct ClipAttachment {
   entityx::Entity clip;
 };
 
-/// @brief Attachment of a layer to a tracked landmark and its spatial anchor entity.
-struct LandmarkAttachment {
+/// @brief Places a drawable layer relative to landmarks tracked on its source clip.
+/// Attach to a layer with ClipAttachment. The layer's local transform is relative to the resolved anchor.
+struct FollowLandmarks {
   /// Spatial entity whose transform is resolved from the current observation.
   entityx::Entity anchor;
   /// Body part and landmarks used to place the anchor.
@@ -580,6 +653,12 @@ class TimelineVideoSource;
 /// @name Internal layer components
 /// Project projection and AVKit systems maintain these components for evaluation and render tree compilation.
 /// @{
+
+/// @brief Frame-local GPU effect parameters in the owning stack's execution order.
+struct SampledEffectStack {
+  /// Active entries sampled after frame scripts have run.
+  std::vector<render::EffectSample> entries;
+};
 
 /// @brief Restricts name and component queries to the entities created by one template application.
 struct ScriptScope {
