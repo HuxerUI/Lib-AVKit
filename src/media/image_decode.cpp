@@ -1,5 +1,7 @@
 #include "media/image_asset.h"
 
+#include <huxerui/avkit/resources.h>
+
 #include "project/resource_internal.h"
 
 #include <cstring>
@@ -10,24 +12,35 @@
 
 #include <bimg/decode.h>
 #include <bx/allocator.h>
+#include <bx/error.h>
 
 namespace huxerui::avkit::render::detail {
 namespace {
 
-ImagePixels DecodeImage(std::span<const std::byte> bytes, std::optional<MaskChannel> mask = {}) {
+using DecodedImage = std::unique_ptr<bimg::ImageContainer, decltype(&bimg::imageFree)>;
+
+DecodedImage ParseImage(std::span<const std::byte> bytes, bx::DefaultAllocator& allocator) {
   if (bytes.empty() || bytes.size() > std::numeric_limits<std::uint32_t>::max())
     throw std::invalid_argument("Invalid image resource size");
+  bx::Error error;
+  DecodedImage image(
+      bimg::imageParse(&allocator, bytes.data(), static_cast<std::uint32_t>(bytes.size()), bimg::TextureFormat::Count, &error),
+      bimg::imageFree);
+  if (!image || image->m_cubeMap || image->m_numLayers != 1 || image->m_depth > 1 ||
+      !image->m_width || !image->m_height || image->m_width > 8192 || image->m_height > 8192)
+    throw std::invalid_argument("Cannot decode the requested color image or mask channel");
+  return image;
+}
+
+ImagePixels DecodeImage(std::span<const std::byte> bytes, std::optional<MaskChannel> mask = {}) {
   if (mask && *mask != MaskChannel::Grayscale && *mask != MaskChannel::Alpha)
     throw std::invalid_argument("Invalid mask channel");
 
   const bool coverage = mask.has_value();
   const bool gray = mask == MaskChannel::Grayscale;
   bx::DefaultAllocator allocator;
-  std::unique_ptr<bimg::ImageContainer, decltype(&bimg::imageFree)> image(
-      bimg::imageParse(&allocator, bytes.data(), static_cast<std::uint32_t>(bytes.size())), bimg::imageFree);
-  if (!image || image->m_cubeMap || image->m_numLayers != 1 || image->m_depth > 1 ||
-      !image->m_width || !image->m_height || image->m_width > 8192 || image->m_height > 8192 ||
-      (coverage && image->m_parser != bimg::ImageParser::Png) ||
+  auto image = ParseImage(bytes, allocator);
+  if ((coverage && image->m_parser != bimg::ImageParser::Png) ||
       (gray && (image->m_format != bimg::TextureFormat::R8 || image->m_hasAlpha)))
     throw std::invalid_argument("Cannot decode the requested color image or mask channel");
 
@@ -79,6 +92,15 @@ ImagePixels DecodeImage(std::span<const std::byte> bytes, std::optional<MaskChan
           RowOrigin::TopLeft, coverage ? std::nullopt : std::optional{AlphaMode::Straight}};
 }
 
+MaskChannel DetectMaskChannel(const ResourceCatalog& catalog, const ResourceRef& reference) {
+  const auto bytes = avkit::detail::ReadResourceBytes(catalog, reference);
+  bx::DefaultAllocator allocator;
+  const auto image = ParseImage(bytes, allocator);
+  if (image->m_parser != bimg::ImageParser::Png || (!image->m_hasAlpha && image->m_format != bimg::TextureFormat::R8))
+    throw std::invalid_argument("A mask frame requires an 8-bit grayscale or alpha PNG");
+  return image->m_hasAlpha ? MaskChannel::Alpha : MaskChannel::Grayscale;
+}
+
 } // namespace
 
 ImagePixels DecodeResourceImage(const File& file) {
@@ -98,4 +120,13 @@ ImagePixels DecodeMaskImage(const ResourceCatalog& catalog, const MaskImage& mas
 }
 
 } // namespace huxerui::avkit::render::detail
+
+namespace huxerui::avkit {
+
+MaskImage ResourceInputs::InspectMaskImage(const ResourceRef& reference) const {
+  if (!resources_) throw std::invalid_argument("Unknown mask resource: " + reference.key);
+  return {reference, render::detail::DetectMaskChannel(*resources_, reference)};
+}
+
+} // namespace huxerui::avkit
 

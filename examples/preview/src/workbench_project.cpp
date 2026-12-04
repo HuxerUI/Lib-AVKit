@@ -1,8 +1,9 @@
 #include "workbench_project.h"
 
+#include <huxerui/avkit/asset_sampling.h>
 #include <huxerui/avkit/resources.h>
-
 #include <huxerui/avkit/template.h>
+#include <huxerui/avkit/timeline.h>
 
 #include <algorithm>
 #include <atomic>
@@ -360,8 +361,43 @@ WorkbenchDocument MakeWorkbenchTemplate(const ResourceInputs& resources, const R
                                         std::string title, std::vector<AssetSource> assets) {
   TemplateInputs inputs;
   for (auto& asset : assets) inputs.AddMedia(std::move(asset));
-  auto project = std::make_shared<Project>(CreateTemplateProject(resources, OpenSceneTemplate(resources, reference), inputs));
+  const auto source = SceneTemplate::FromResource(resources, reference);
+  auto project = std::make_shared<Project>(source.CreateProject(resources, inputs));
   return {project, project->Snapshot(), {}, std::move(title)};
+}
+
+WorkbenchTemplateCandidate PrepareWorkbenchBeatCut(ResourceInputs resources, const ResourceRef& reference,
+    std::vector<AssetSource> assets, const File& data, const RawAsset& builtin_music, const std::optional<File>& music,
+    std::stop_token stop) {
+  const auto source = SceneTemplate::FromResource(resources, reference);
+  if (!source.beat_cut || !source.beat_cut->preset) throw std::invalid_argument("卡点模板没有内置配乐");
+  if (!music) {
+    const File file(WorkbenchDirectory(data, "TemplateMedia"), "beat-cut-v1.m4a");
+    if (!file.IsFile()) {
+      const auto bytes = builtin_music.ReadBytes();
+      if (bytes.empty()) throw std::runtime_error("找不到内置配乐");
+      const auto pending = WorkbenchOutput(data, "TemplateMedia", "beat-cut.m4a");
+      const auto stored = pending.WriteBytes(bytes) && pending.MoveTo(file);
+      if (!stored) (void)pending.Delete();
+      if (const auto parent = pending.Parent()) (void)parent->Delete();
+      if (!stored && !file.IsFile()) throw std::runtime_error("无法保存内置配乐");
+    }
+    resources.RegisterResource(source.beat_cut->preset->source, file);
+  }
+
+  auto project = std::make_shared<Project>(source.scene.canvas_size, resources);
+  TemplateInputs inputs;
+  for (auto& asset : assets) inputs.AddMedia(std::move(asset));
+  if (music) {
+    auto audio = InspectTimelineAudio(*music);
+    const auto track = audio.tracks.front().id;
+    ResourceRef key;
+    const auto media = project->Edit([&](ProjectEdit& edit) { key = edit.Import(std::move(audio)); });
+    AssetSampler sampler({}, CodecPolicy::Auto);
+    inputs.SetMedia(source.beat_cut->music_slot, key);
+    inputs.SetMusicBeats({key, track, sampler.ReadBeats(*media, key, track, stop)});
+  }
+  return {project, source.PrepareEdit(*project, inputs)};
 }
 
 } // namespace avkit_preview

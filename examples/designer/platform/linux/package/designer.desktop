@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=AVKit Designer
+Exec=designer
+Icon=designer
+Categories=Utility;
+Terminal=false

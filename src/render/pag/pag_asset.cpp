@@ -54,6 +54,29 @@ std::shared_ptr<pag::PAGFile> detail::LoadPagFile(const ResourceCatalog& catalog
   return pag::PAGFile::Load(bytes.data(), bytes.size());
 }
 
+std::vector<PagEditableSlot> ResourceInputs::InspectPagImageSlots(const ResourceRef& reference) const {
+  if (!resources_ || !resources_->Find<PagMetadata>(reference))
+    throw std::invalid_argument("Unknown PAG resource: " + reference.key);
+  auto file = OpenComposition(*resources_, reference);
+  auto indices = file->getEditableIndices(pag::LayerType::Image);
+  std::ranges::sort(indices);
+  indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+  std::vector<PagEditableSlot> slots;
+  slots.reserve(indices.size());
+  for (int index : indices) {
+    const auto layers = file->getLayersByEditableIndex(index, pag::LayerType::Image);
+    std::string name;
+    for (const auto& layer : layers) {
+      if (!layer) continue;
+      name = layer->layerName();
+      if (!name.empty()) break;
+    }
+    if (name.empty()) name = "Image";
+    slots.push_back({name + " [" + std::to_string(index) + "]", index});
+  }
+  return slots;
+}
+
 detail::PagFont::PagFont(const ResourceCatalog& catalog, const ResourceRef& source) {
   static std::atomic_uint64_t next_alias{1};
   family_ = "AVKit PAG " + std::to_string(next_alias.fetch_add(1, std::memory_order_relaxed));

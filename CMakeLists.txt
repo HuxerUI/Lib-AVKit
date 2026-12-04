@@ -44,12 +44,23 @@ else ()
 endif ()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR ANDROID OR HUXERUI_LIBRARY_GRAPH_ONLY)
-    set(AVKIT_LIB_CAMERA_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Lib-Camera"
-            CACHE PATH "Lib-Camera source checkout")
+    if (TARGET HuxerUI::AudioCapture)
+        huxerui_use_library(huxerui_avkit PUBLIC TARGET HuxerUI::AudioCapture)
+    else ()
+        huxerui_use_library(huxerui_avkit PUBLIC
+                TARGET HuxerUI::AudioCapture
+                URL "https://github.com/HuxerUI/Lib-AudioCapture.git"
+                COMMIT "94a5962c56ba1adbb6bebb1ab4bceb1e090627bc"
+        )
+    endif ()
     if (TARGET HuxerUI::Camera)
         huxerui_use_library(huxerui_avkit PUBLIC TARGET HuxerUI::Camera)
     else ()
-        huxerui_use_library(huxerui_avkit PUBLIC TARGET HuxerUI::Camera PATH "${AVKIT_LIB_CAMERA_SOURCE_DIR}")
+        huxerui_use_library(huxerui_avkit PUBLIC
+                TARGET HuxerUI::Camera
+                URL "https://github.com/HuxerUI/Lib-Camera.git"
+                COMMIT "e20e2fa7a26fdc59ff31f1c50fce641427cbc233"
+        )
     endif ()
 endif ()
 
@@ -75,6 +86,7 @@ target_sources(huxerui_avkit PRIVATE
         src/project/project_io.cpp
         src/project/resource_catalog.cpp
         src/project/scene_template.cpp
+        src/project/template_json.cpp
         src/media/image_decode.cpp
         src/render/image_pixels.cpp
         src/render/thumbnail_source.cpp
@@ -103,6 +115,18 @@ include(cmake/AVKitMedia.cmake)
 include(cmake/AVKitNCNN.cmake)
 include(cmake/AVKitPAG.cmake)
 include(cmake/AVKitQuickJS.cmake)
+
+include(FetchContent)
+if (POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif ()
+FetchContent_Declare(avkit_template_json
+    URL "https://codeload.github.com/nlohmann/json/tar.gz/65ee68451d8eb2b5f3a30b410476ab83deb3289b"
+    URL_HASH SHA256=13ef31d691947940a08909f8e0772f1d7d68e5da1678ee812a49c4bb0c996b2f
+    SOURCE_SUBDIR single_include
+)
+FetchContent_MakeAvailable(avkit_template_json)
+target_include_directories(huxerui_avkit SYSTEM PRIVATE "${avkit_template_json_SOURCE_DIR}/single_include")
 
 if (IOS)
     # The HuxerUI iOS archive force-loads AVKit. Xcode links its third-party archives normally.

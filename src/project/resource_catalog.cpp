@@ -12,7 +12,21 @@
 namespace huxerui::avkit {
 namespace {
 
-void ValidateRelativePath(std::string_view path) {
+namespace fs = std::filesystem;
+
+fs::path Utf8Path(std::string_view path) {
+  return fs::path(std::u8string(path.begin(), path.end()));
+}
+
+void ValidatePagMetadata(const PagMetadata& metadata) {
+  if (metadata.font && metadata.font->key.empty()) throw std::invalid_argument("A PAG font needs a resource key");
+  if (metadata.fit_text_to_canvas && metadata.text_slots.size() != 1)
+    throw std::invalid_argument("Canvas-fitted PAG text needs one editable text slot");
+}
+
+} // namespace
+
+void detail::ValidatePackPath(std::string_view path) {
   if (path.empty() || path.find_first_of("\\:") != path.npos || path.find('\0') != path.npos)
     throw std::invalid_argument("Invalid pack resource path");
   for (;;) {
@@ -25,14 +39,8 @@ void ValidateRelativePath(std::string_view path) {
   }
 }
 
-namespace fs = std::filesystem;
-
-fs::path Utf8Path(std::string_view path) {
-  return fs::path(std::u8string(path.begin(), path.end()));
-}
-
-File ResolvePackFile(const File& root, std::string_view path) {
-  ValidateRelativePath(path);
+File detail::ResolvePackFile(const File& root, std::string_view path) {
+  ValidatePackPath(path);
   std::error_code error;
   const auto directory = fs::canonical(Utf8Path(root.Path()), error);
   if (error || !fs::is_directory(directory, error))
@@ -43,14 +51,6 @@ File ResolvePackFile(const File& root, std::string_view path) {
     throw std::invalid_argument("Resource is not a file inside the pack: " + std::string(path));
   return File(resolved.generic_u8string());
 }
-
-void ValidatePagMetadata(const PagMetadata& metadata) {
-  if (metadata.font && metadata.font->key.empty()) throw std::invalid_argument("A PAG font needs a resource key");
-  if (metadata.fit_text_to_canvas && metadata.text_slots.size() != 1)
-    throw std::invalid_argument("Canvas-fitted PAG text needs one editable text slot");
-}
-
-} // namespace
 
 int detail::PagEditableIndex(std::span<const PagEditableSlot> slots, std::string_view name) {
   const auto slot = std::ranges::find(slots, name, &PagEditableSlot::name);
@@ -238,6 +238,7 @@ void ResourceCatalog::Register(ResourceRef reference, MaskSequenceData sequence)
 }
 
 void ResourceCatalog::Register(ResourceRef reference, SceneTemplate source) {
+  source.reference = reference;
   Insert(std::move(reference), std::make_shared<SceneTemplateData>(std::move(source)));
 }
 
@@ -325,12 +326,12 @@ void ResourceInputs::RegisterResource(ResourceRef reference, RawAsset asset, Pag
 }
 
 void ResourceInputs::RegisterResource(ResourceRef reference, const File& root, std::string_view relative_path) {
-  RegisterResource(std::move(reference), ResolvePackFile(root, relative_path));
+  RegisterResource(std::move(reference), detail::ResolvePackFile(root, relative_path));
 }
 
 void ResourceInputs::RegisterResource(ResourceRef reference, const File& root, std::string_view relative_path,
                                       PagMetadata metadata) {
-  RegisterResource(std::move(reference), ResolvePackFile(root, relative_path), std::move(metadata));
+  RegisterResource(std::move(reference), detail::ResolvePackFile(root, relative_path), std::move(metadata));
 }
 
 void ResourceInputs::RegisterResource(ResourceRef reference, MaskSequenceData sequence) {

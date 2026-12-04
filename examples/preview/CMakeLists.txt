@@ -56,10 +56,15 @@ huxerui_use_library(example_av_kit
         PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.."
 )
 
-huxerui_use_library(example_av_kit
-        TARGET HuxerUI::Haptics
-        PATH "${CMAKE_CURRENT_SOURCE_DIR}/../../../Lib-Haptics"
-)
+if (TARGET HuxerUI::Haptics)
+    huxerui_use_library(example_av_kit TARGET HuxerUI::Haptics)
+else ()
+    huxerui_use_library(example_av_kit
+            TARGET HuxerUI::Haptics
+            URL "https://github.com/HuxerUI/Lib-Haptics.git"
+            COMMIT "5cd36c12e77bc6ee890bf759c213322e2a5158d0"
+    )
+endif ()
 
 if (HUXERUI_LIBRARY_GRAPH_ONLY)
     return()

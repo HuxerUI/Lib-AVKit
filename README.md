@@ -57,9 +57,9 @@ On Android, CMake supplies the PAG native libraries and Gradle supplies the matc
 
 ### Preview workbench
 
-The workbench requires HuxerUI SDK 0.5.5 or a matching source checkout.
+The workbench requires HuxerUI SDK 0.5.5 or a matching source checkout. CMake fetches Lib-Haptics at the revision pinned in `examples/preview/CMakeLists.txt` for editor feedback.
 
-Capture on macOS and Android requires Lib-Camera and Lib-AudioCapture. Place the source checkouts next to Lib-AVKit or set `AVKIT_LIB_CAMERA_SOURCE_DIR` to the Camera checkout. The recording page supports JPEG photos, microphone audio, live voice processing, pause and resume, and saving a copy. AVKit's bgfx compositor applies the sticker and Camera records the result.
+For capture on macOS and Android, CMake fetches Lib-AudioCapture and Lib-Camera at the revisions pinned in `CMakeLists.txt`, or reuses their existing HuxerUI targets. The recording page supports JPEG photos, microphone audio, live voice processing, pause and resume, and saving a copy. AVKit's bgfx compositor applies the sticker and Camera records the result.
 
 The macOS workbench supports file editing, export, PAG, and ncnn. [File workflow](docs/architecture.md#macos-file-media-milestone)
 
@@ -83,7 +83,7 @@ Open a `TimelinePreviewSession` with the initial project, physical texture size,
 
 For independent processing, sample a `TimelineSampler`, evaluate a `RenderScene`, or construct a `RenderPlan` directly. Use `TimelineSampler::Open` to bind timeline sampling to the GPU device, or call `ImportTexture` for an external GPU texture. Pass the resulting plan to `Draw`. It uploads retained CPU pixels as needed and produces a retained GPU result. Publish that image through a reusable `PreviewTexture` or transfer it to the selected encoder with `EncoderFrame`. Platform decoder textures that cannot be shared can be retried through FFmpeg at the same source timestamp. [ECS API](include/huxerui/avkit/scene.h) · [Sampling API](include/huxerui/avkit/timeline.h) · [Compositor API](include/huxerui/avkit/render.h)
 
-`ProjectEdit::Import` inspects and registers local movies, PNG or JPEG stills, and audio files. `ProjectEdit::InsertImage` defaults to three seconds and accepts a duration override. The image remains a still in the project. `SceneTemplate` declares shared capture effects, overlays, and timed editorial scenes. `TemplateInputs` supplies media and text. `PrepareTemplateEdit` returns the same `PreparedEdit` used by project transactions. [Project API](include/huxerui/avkit/project.h) · [Template API](include/huxerui/avkit/template.h)
+`ProjectEdit::Import` inspects and registers local movies, PNG or JPEG stills, and audio files. `ProjectEdit::InsertImage` defaults to three seconds and accepts a duration override. The image remains a still in the project. `SceneTemplate` declares shared capture effects, overlays, and timed editorial scenes. `TemplateInputs` supplies media and text. `SceneTemplate::PrepareEdit` returns the same `PreparedEdit` used by project transactions. [Project API](include/huxerui/avkit/project.h) · [Template API](include/huxerui/avkit/template.h)
 
 On macOS and Android, `CaptureEffects` supplies a Camera frame processor factory and an AudioCapture PCM processor factory. Update canvas overlays and voice settings on the same handle during capture. AVKit evaluates and composites the camera scene and applies duration-preserving voice processing. Camera synchronizes the processed audio and video and writes the MP4. The application owns permissions, device selection, preview layout, destination selection, and saving a composed still. [Capture API](include/huxerui/avkit/capture.h) · [Capture example](examples/preview/src/capture_avkit_device.cpp)
 

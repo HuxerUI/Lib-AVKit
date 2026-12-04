@@ -71,6 +71,7 @@ const std::array kPresets{
     Preset{"picture-in-picture", "双镜头", "两段视频同时播放，保留主镜头音轨。", "画中画  ·  2 段素材", app::images::workbench_dissolve},
     Preset{"pag-dissolve", "双镜渐变", "两份素材进入同一个 PAG 合成，可在剪辑中分别替换。", "PAG 合成  ·  2 份素材", app::images::workbench_dissolve},
     Preset{"stage-scene", "舞台现场", "为一段视频加上星光、美颜和变声。", "16:9  ·  1 段素材", app::images::workbench_stage},
+    Preset{"beat-cut", "卡点快剪", "按配乐拍点安排三段镜头，可以换歌。", "16:9  ·  3 段素材", app::images::workbench_stage},
 };
 
 ThemeSpec WorkbenchTheme() {
@@ -230,18 +231,46 @@ View Home(WorkbenchContext context, State<WorkbenchPage> page, bool wide) {
 }
 
 [[huxerui::composable]]
+View BeatCutPreview(WorkbenchContext context, std::shared_ptr<const ProjectSnapshot> revision, bool wide,
+                    std::function<void()> change, std::function<void()> accept) {
+  const auto& theme = UseTheme();
+  const EditorTransport transport{UseState(0.0), UseState(std::optional<double>{}), UseState(false)};
+  const auto presented = UseState(std::optional<WorkbenchFrame>{});
+  EditorMonitorViews monitor;
+  monitor.strip_preview = UseState(std::shared_ptr<TimelinePreviewSession>{});
+  monitor.preview_only = true;
+  const auto enabled = !context.busy.Get();
+  return Column {
+    EditorMonitor(context, std::move(revision), transport, wide, {}, {}, std::move(monitor), presented, {}).With(Grow()),
+    Divider(),
+    Row {
+      WorkbenchControl(Button("返回选材").OnClick(std::move(change)).With(Enabled(enabled)), theme),
+      Spacer(),
+      WorkbenchControl(Button("应用并进入剪辑").OnClick(std::move(accept)).With(Enabled(enabled)),
+                       theme, WorkbenchActionTone::Primary),
+    }.With(Padding(12.0F), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+  }.With(CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+[[huxerui::composable]]
 View Templates(WorkbenchContext context, State<WorkbenchPage> page, State<bool> detail, bool wide) {
   const auto& theme = UseTheme();
   const auto which = UseState(std::size_t{});
   const auto inputs = UseState(std::vector<std::optional<AssetSource>>{});
+  const auto music = UseState(std::optional<File>{});
+  const auto candidate = UseState(std::shared_ptr<const WorkbenchTemplateCandidate>{});
+  const auto worker = UseState(std::shared_ptr<WorkerSequence>{});
+  const auto builtin_music = UseRawResource(app::raw::music_beat_cut_m4a);
   const auto templates = context.resources;
   const auto& preset = kPresets[which.Get()];
   const ResourceRef reference{preset.key};
   std::vector<std::string> names;
+  bool beat_cut = false;
   std::string template_error;
   try {
     if (templates) {
-      const auto source = OpenSceneTemplate(*templates, reference);
+      const auto source = SceneTemplate::FromResource(*templates, reference);
+      beat_cut = source.beat_cut.has_value();
       for (const auto& slot : source.media_slots)
         if (!slot.default_resource) names.push_back(slot.name);
     }
@@ -251,6 +280,21 @@ View Templates(WorkbenchContext context, State<WorkbenchPage> page, State<bool> 
   Lifecycle([context, template_error, detail, wide] {
     if ((wide || detail.Get()) && !template_error.empty()) context.ReportError("无法读取模板", template_error);
   }, reference, template_error, detail, wide);
+  Lifecycle([candidate, detail, wide] {
+    if (!wide && !detail.Get()) candidate = nullptr;
+  }, detail, wide);
+  if (const auto prepared = candidate.Get(); prepared && (wide || detail.Get())) {
+    const auto accept = [context, page, prepared, title = std::string(preset.title)] {
+      RunWorkbenchAction(context, [context, page, prepared, title]() -> Task<void> {
+        if (const auto current = context.document.Get(); current && current->HasUnsavedChanges())
+          co_await SaveWorkbenchDocument(context);
+        const auto revision = prepared->project->CommitEdit(prepared->edit);
+        context.document = WorkbenchDocument{prepared->project, revision, {}, title};
+        page = WorkbenchPage::Edit;
+      }, "无法应用模板");
+    };
+    return BeatCutPreview(context, prepared->edit.Snapshot(), wide, [candidate] { candidate = nullptr; }, accept);
+  }
   const bool busy = context.busy.Get();
   const auto card = [&](std::size_t index, float height) {
     const auto& item = kPresets[index];
@@ -270,8 +314,11 @@ View Templates(WorkbenchContext context, State<WorkbenchPage> page, State<bool> 
     }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(theme.colors.surface_container_low),
         CornerRadius(theme.shapes.medium), Border{selected ? theme.colors.primary : theme.colors.outline, 1.0F},
         ClipChildren{}, Enabled(!busy), Semantics{.role = SemanticRole::Button, .label = item.title, .selected = selected}))
-        .OnClick([which, detail, inputs, index] {
-          if (which.Get() != index) inputs = std::vector<std::optional<AssetSource>>{};
+        .OnClick([which, detail, inputs, music, index] {
+          if (which.Get() != index) {
+            inputs = std::vector<std::optional<AssetSource>>{};
+            music = std::nullopt;
+          }
           which = index;
           detail = true;
         });
@@ -362,16 +409,47 @@ View Templates(WorkbenchContext context, State<WorkbenchPage> page, State<bool> 
       }});
     }).With(Enabled(!busy)), theme));
   }
+  if (has_media && beat_cut) {
+    const auto chosen = music.Get();
+    const auto select_music = [context, music] {
+      RunWorkbenchAction(context, [context, music]() -> Task<void> {
+        if (auto file = co_await PickWorkbenchFile(context, WorkbenchAudioFilter(), "AudioImports", "audio.m4a"))
+          music = std::move(file);
+      }, "无法选择配乐");
+    };
+    slots.push_back(WorkbenchPanel(Column {
+      Text("配乐", TextRole::Label),
+      Text(chosen ? chosen->Name() : "内置节奏").LineLimit(1).Overflow(TextOverflow::Ellipsis)
+          .With(Foreground(theme.colors.on_surface_variant)),
+      Row {
+        WorkbenchControl(Button("更换配乐").OnClick(select_music)
+            .With(Enabled(!busy && context.picker->CanOpenFiles())), theme),
+        chosen ? WorkbenchControl(Button("恢复内置").OnClick([music] { music = std::nullopt; })
+            .With(Enabled(!busy)), theme) : View{},
+      }.With(Spacing(6.0F)),
+    }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch)), theme));
+  }
   if (!has_media) slots.push_back(Text("此构建无法导入视频素材。").With(Foreground(theme.colors.on_surface_variant)));
   View binding = Column(std::move(slots)).With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
-  View apply = WorkbenchControl(Button("生成并进入剪辑").OnClick([context, inputs, page, total, templates,
-                                                              reference, title = std::string(preset.title)] {
-    RunWorkbenchAction(context, [context, inputs, page, total, templates, reference, title]() -> Task<void> {
+  View apply = WorkbenchControl(Button(beat_cut ? "预览快剪" : "生成并进入剪辑").OnClick(
+      [context, inputs, page, total, templates, reference, title = std::string(preset.title),
+       beat_cut, worker, candidate, builtin_music, music] {
+    RunWorkbenchAction(context, [context, inputs, page, total, templates, reference, title,
+                                 beat_cut, worker, candidate, builtin_music, music]() -> Task<void> {
       auto selected = inputs.Get();
       if (!templates || selected.size() != total ||
           !std::ranges::all_of(selected, [](const auto& asset) { return bool(asset); })) co_return;
       std::vector<AssetSource> assets;
       for (auto& asset : selected) assets.push_back(std::move(*asset));
+      if (beat_cut) {
+        if (!worker.Get()) worker = std::make_shared<WorkerSequence>();
+        auto prepared = co_await worker.Get()->Run([assets = std::move(assets), templates, reference, builtin_music,
+                                                     soundtrack = music.Get(), data = context.data](std::stop_token stop) mutable {
+          return PrepareWorkbenchBeatCut(*templates, reference, std::move(assets), data, builtin_music, soundtrack, stop);
+        });
+        candidate = std::make_shared<const WorkbenchTemplateCandidate>(std::move(prepared));
+        co_return;
+      }
       auto document = co_await RunWorker([assets = std::move(assets), templates, reference, title]() mutable {
         return MakeWorkbenchTemplate(*templates, reference, title, std::move(assets));
       });

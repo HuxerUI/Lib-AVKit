@@ -124,6 +124,21 @@ public:
   /// @param metadata Editable slots and default font key.
   void RegisterResource(ResourceRef reference, RawAsset asset, PagMetadata metadata);
 
+  /// @brief Reads the editable image indices authored in a registered PAG composition.
+  /// @param reference Key of a local or bundled PAG resource in this input set.
+  /// @return Slots ordered by index, with unique suggested names derived from the authored layer names.
+  /// Layers sharing an index are replaced together. An empty list means there are no editable image layers.
+  /// @throws std::invalid_argument If the key is not a PAG resource or the composition cannot be loaded.
+  /// @note Opens and parses the PAG content synchronously.
+  std::vector<PagEditableSlot> InspectPagImageSlots(const ResourceRef& reference) const;
+
+  /// @brief Reads a registered PNG and determines its usable mask channel.
+  /// @param reference Key of the readable PNG resource in this input set.
+  /// @return The resource key with its alpha channel or its 8-bit grayscale channel.
+  /// @throws std::invalid_argument If the PNG has neither a supported grayscale channel nor alpha.
+  /// @note Decodes the PNG synchronously. Use a worker for import and authoring tools.
+  MaskImage InspectMaskImage(const ResourceRef& reference) const;
+
   /// @brief Registers a file relative to an extracted pack directory.
   /// @param reference Nonempty, unique resource key.
   /// @param root Directory containing the pack.
@@ -143,17 +158,15 @@ public:
   void RegisterResource(ResourceRef reference, MaskSequenceData sequence);
 
   /// @brief Registers a shared scene template.
-  /// @param reference Unique catalog key for the template.
-  /// @param source Authored scene and its exposed inputs.
+  /// @param reference Unique catalog key, also recorded on the stored template.
+  /// @param source Complete template. Register any referenced dependencies separately or use SceneTemplate::Register.
   void RegisterResource(ResourceRef reference, SceneTemplate source);
 
-  /// @brief Configures a named model from registered, trusted ncnn .param and .bin resources.
-  /// The runtime opens the model when a matching effect is sampled. Person and coverage analysis use
-  /// SDR I420 CPU video. Face beauty samples a small RGBA image from the source texture or pixels.
-  /// @param reference Stable model key. Portrait effects can select it by name.
-  /// @param kind Required graph contract and preprocessing.
-  /// @param parameters Key of a readable .param file or bundled payload.
-  /// @param weights Key of the corresponding .bin file or bundled payload.
+  /// @brief Registers the analysis contract for a model whose files are in the same input set.
+  /// @param reference Logical key used to select the model.
+  /// @param kind Supported ncnn input and output contract.
+  /// @param parameters Registered key of the model parameter file.
+  /// @param weights Registered key of the model weights file.
   void ConfigureModel(ResourceRef reference, NcnnModelKind kind, ResourceRef parameters, ResourceRef weights);
 
 private:

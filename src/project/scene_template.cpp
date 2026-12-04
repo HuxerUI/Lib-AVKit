@@ -9,11 +9,25 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <stdexcept>
 
 #include <huxerui/avkit/timeline.h>
 
 namespace huxerui::avkit {
+namespace {
+
+void RetimeTransitionKeys(std::vector<Keyframe<float>>& keys, media::MediaTimestamp before,
+                          media::MediaTimestamp after) {
+  for (auto& key : keys) key.time = detail::Retime(key.time, before, after);
+}
+
+void RetimeTransitionParameters(Script& script, media::MediaTimestamp before, media::MediaTimestamp after) {
+  for (auto& parameter : script.parameters)
+    RetimeTransitionKeys(parameter.keys, before, after);
+}
+
+} // namespace
 
 void SceneDefinition::AddEntity(std::string key, std::string parent) {
   if (key.empty() || key.size() > 80 || key.find('\0') != std::string::npos || FindNode(key))
@@ -22,12 +36,101 @@ void SceneDefinition::AddEntity(std::string key, std::string parent) {
   nodes_.push_back({std::move(key), std::move(parent), {}});
 }
 
-void SceneDefinition::SetTransition(std::string_view key, std::string from, std::string to) {
+bool SceneDefinition::ContainsEntity(std::string_view key) const noexcept { return FindNode(key) != nullptr; }
+
+std::string_view SceneDefinition::EntityLabel(std::string_view key) const {
+  const auto* node = FindNode(key);
+  if (!node) throw std::invalid_argument("Unknown scene entity: " + std::string(key));
+  return node->label.empty() ? node->key : node->label;
+}
+
+void SceneDefinition::SetEntityLabel(std::string_view key, std::string label) {
+  if (label.size() > 256 || label.find('\0') != label.npos)
+    throw std::invalid_argument("Invalid scene entity label");
+  RequireNode(key).label = std::move(label);
+}
+
+std::string_view SceneDefinition::ParentKey(std::string_view key) const {
+  const auto* node = FindNode(key);
+  if (!node) throw std::invalid_argument("Unknown scene entity: " + std::string(key));
+  return node->parent;
+}
+
+void SceneDefinition::ReparentEntity(std::string_view key, std::string parent) {
+  auto& node = RequireNode(key);
+  if (node.parent == parent) return;
+  for (auto ancestor = std::string_view(parent); !ancestor.empty(); ancestor = ParentKey(ancestor))
+    if (ancestor == key) throw std::invalid_argument("A scene entity cannot contain itself");
+
+  const auto index = static_cast<std::size_t>(&node - nodes_.data());
+  const auto target = parent.empty() ? nodes_.begin() : std::ranges::find(nodes_, parent, &Node::key) + 1;
+  if (target > nodes_.begin() + index) {
+    // A parent must precede its descendants when the definition is written.
+    std::set<std::string_view> subtree{node.key};
+    for (auto it = nodes_.begin() + index + 1; it != nodes_.end(); ++it)
+      if (subtree.contains(it->parent)) subtree.insert(it->key);
+    std::vector<Node> ordered;
+    ordered.reserve(nodes_.size());
+    for (const auto& item : nodes_) if (!subtree.contains(item.key)) ordered.push_back(item);
+    auto moved = node;
+    moved.parent = std::move(parent);
+    ordered.push_back(std::move(moved));
+    for (auto it = nodes_.begin() + index + 1; it != nodes_.end(); ++it)
+      if (subtree.contains(it->key)) ordered.push_back(*it);
+    nodes_.swap(ordered);
+  } else {
+    node.parent = std::move(parent);
+  }
+}
+
+std::vector<std::string> SceneDefinition::RemoveEntity(std::string_view key) {
+  if (!ContainsEntity(key)) return {};
+  std::set<std::string, std::less<>> removed{std::string(key)};
+  std::size_t previous_size{};
+  do {
+    previous_size = removed.size();
+    for (const auto& node : nodes_)
+      if (removed.contains(node.parent) || removed.contains(node.from) || removed.contains(node.to)) removed.insert(node.key);
+  } while (removed.size() != previous_size);
+  std::vector<std::string> ordered;
+  ordered.reserve(removed.size());
+  for (const auto& node : nodes_) if (removed.contains(node.key)) ordered.push_back(node.key);
+  std::erase_if(nodes_, [&](const auto& node) { return removed.contains(node.key); });
+  return ordered;
+}
+
+void SceneDefinition::SetTransition(std::string_view key, std::string from, std::string to,
+                                    std::optional<media::MediaTimestamp> overlap) {
   if (from == to || from == key || to == key || !FindNode(from) || !FindNode(to))
     throw std::invalid_argument("A scene transition needs two distinct source entities");
+  if (overlap && (!overlap->timescale || overlap->ticks <= 0))
+    throw std::invalid_argument("A transition overlap must have a positive duration");
   auto& node = RequireNode(key);
+  if (node.overlap && overlap && *node.overlap != *overlap) {
+    if (const auto* script = Find<Script>(key); script && script->kind == ScriptKind::Transition) {
+      auto retimed = *script;
+      RetimeTransitionParameters(retimed, *node.overlap, *overlap);
+      Assign(key, std::move(retimed));
+    } else if (const auto* mask = Find<MaskTransition>(key)) {
+      auto retimed = *mask;
+      RetimeTransitionKeys(retimed.feather_keys, *node.overlap, *overlap);
+      Assign(key, std::move(retimed));
+    }
+  }
   node.from = std::move(from);
   node.to = std::move(to);
+  node.overlap = overlap;
+}
+
+std::optional<std::array<std::string_view, 2>> SceneDefinition::TransitionSources(std::string_view key) const {
+  const auto* node = FindNode(key);
+  if (!node || node->from.empty()) return std::nullopt;
+  return std::array<std::string_view, 2>{node->from, node->to};
+}
+
+std::optional<media::MediaTimestamp> SceneDefinition::TransitionOverlap(std::string_view key) const {
+  const auto* node = FindNode(key);
+  return node ? node->overlap : std::nullopt;
 }
 
 const SceneDefinition::Node* SceneDefinition::FindNode(std::string_view key) const noexcept {
@@ -46,6 +149,27 @@ SceneDefinition::Node& SceneDefinition::RequireNode(std::string_view key) {
   const auto node = std::ranges::find(nodes_, key, &Node::key);
   if (node == nodes_.end()) throw std::invalid_argument("Unknown scene entity: " + std::string(key));
   return *node;
+}
+
+bool SceneTemplate::RemoveEntity(std::string_view key) {
+  const auto removed = scene.RemoveEntity(key);
+  if (removed.empty()) return false;
+  const auto deleted = [&](std::string_view candidate) { return std::ranges::find(removed, candidate) != removed.end(); };
+  for (auto& slot : media_slots) std::erase_if(slot.entity_keys, deleted);
+  std::erase_if(media_slots, [](const auto& slot) { return slot.entity_keys.empty(); });
+  std::erase_if(text_slots, [&](const auto& slot) { return deleted(slot.entity_key); });
+  if (beat_cut && std::ranges::find(media_slots, beat_cut->music_slot, &MediaSlot::name) == media_slots.end()) {
+    beat_cut.reset();
+    const auto clear = [&](auto&& self, std::string_view parent) -> void {
+      for (const auto child : scene.EntityKeys(parent)) {
+        scene.Remove<BeatLength>(child);
+        self(self, child);
+      }
+    };
+    clear(clear, {});
+    placement = TemplatePlacement::Sequence;
+  }
+  return true;
 }
 
 void TemplateInputs::AddOrReplace(Media input) {
@@ -85,6 +209,11 @@ void TemplateInputs::SetText(std::string slot, std::string text) {
   else text_.emplace_back(std::move(slot), std::move(text));
 }
 
+void TemplateInputs::SetMusicBeats(MusicBeats beats) {
+  if (beats.source.key.empty()) throw std::invalid_argument("Music beats need an audio resource key");
+  music_beats_ = std::move(beats);
+}
+
 namespace detail {
 
 struct SceneTemplateAccess {
@@ -95,6 +224,8 @@ struct SceneTemplateAccess {
   static const auto& Media(const TemplateInputs& inputs) { return inputs.media_; }
 
   static const auto& Text(const TemplateInputs& inputs) { return inputs.text_; }
+
+  static const auto& Beats(const TemplateInputs& inputs) { return inputs.music_beats_; }
 
   template<class... T>
   static void Remove(SceneDefinition& scene, std::string_view key) {
@@ -139,6 +270,9 @@ void ValidateSlots(const SceneTemplate& source, const TemplateInputs& inputs, co
       (source.placement != TemplatePlacement::Explicit && source.placement != TemplatePlacement::Sequence &&
        source.placement != TemplatePlacement::Parallel))
     throw std::invalid_argument("A scene template needs a valid canvas and placement");
+  if (!source.beat_cut && (SceneTemplateAccess::Beats(inputs) || std::ranges::any_of(nodes, [&](const auto& node) {
+        return scene.Find<BeatLength>(node.key) != nullptr;
+      }))) throw std::invalid_argument("Beat markers and beat lengths need a beat-cut template");
   for (std::size_t index = 0; index < source.media_slots.size(); ++index) {
     const auto& slot = source.media_slots[index];
     const auto first = std::ranges::find(source.media_slots, slot.name, &SceneTemplate::MediaSlot::name);
@@ -289,8 +423,9 @@ struct ClipInput {
   const BoundMedia* media;
   const AssetTrack* track;
   const AssetTrack* original_audio;
-  MediaTimestamp source_start, duration;
+  MediaTimestamp source_start, duration, available_duration;
   bool reverse;
+  std::optional<TimeRange> placement;
 };
 
 ClipInput PrepareClip(const SceneTemplate& source, const Node& node, const SceneTemplate::MediaSlot& slot,
@@ -319,13 +454,161 @@ ClipInput PrepareClip(const SceneTemplate& source, const Node& node, const Scene
   if (!timing && interval) end = Difference(interval->end, interval->start);
   if (!in_composition && source.placement == TemplatePlacement::Explicit && Before(limit, end))
     throw std::invalid_argument("Template trim exceeds the selected source: " + node.key);
-  auto duration = Difference(std::min(end, limit, Before), start);
+  const auto available = Difference(std::min(end, limit, Before), start);
+  auto duration = available;
   if (!Before({}, duration)) throw std::invalid_argument("Empty template source trim: " + node.key);
   if (!in_composition && source.placement != TemplatePlacement::Explicit) {
     const auto aligned = FloorOnGrid(duration, 12);
     if (aligned.ticks > 0) duration = aligned;
   }
-  return {&node, &media, &*picture, original, start, duration, timing && timing->reverse};
+  return {&node, &media, &*picture, original, start, duration, available, timing && timing->reverse,
+          interval ? std::optional{*interval} : std::nullopt};
+}
+
+struct BeatShot {
+  ClipInput& clip;
+  const BeatLength& length;
+  bool fixed_trim;
+  bool extendable;
+  MediaTimestamp lead, tail;
+};
+
+using IncomingTransitions = std::map<std::string_view, const Node*>;
+using ResolvedTransitions = std::map<std::string_view, TimeRange>;
+
+std::vector<std::size_t> FitBeatShots(std::span<const BeatShot> shots, std::span<const MediaTimestamp> points) {
+  struct Step {
+    std::size_t beat, previous;
+  };
+  std::vector<std::vector<Step>> steps{{{0, 0}}};
+  std::size_t last = 0;
+  for (const auto& shot : shots) {
+    const auto& previous = steps.back();
+    last += std::min<std::size_t>(shot.length.beats, points.size() - 1 - last);
+    std::vector<bool> reached(last + 1);
+    std::vector<Step> next;
+    // Keep the first path to each beat. Paths are visited in shot order with longer choices first.
+    for (std::size_t i = 0; i < previous.size(); ++i) {
+      const auto at = previous[i].beat;
+      for (auto count = shot.length.beats;; count = count / 2 + count % 2) {
+        if (count < points.size() - at && !reached[at + count] &&
+            (shot.extendable || !Before(shot.clip.duration, Difference(points[at + count], points[at])))) {
+          reached[at + count] = true;
+          next.push_back({at + count, i});
+        }
+        if (count == 1 || !shot.length.allow_shorten) break;
+      }
+    }
+    if (next.empty()) throw std::invalid_argument("No beat interval fits template shot: " + shot.clip.node->key);
+    steps.push_back(std::move(next));
+  }
+  std::vector<std::size_t> ends(shots.size());
+  for (std::size_t i = shots.size(), path = 0; i > 0; --i) {
+    const auto step = steps[i][path];
+    ends[i - 1] = step.beat;
+    path = step.previous;
+  }
+  return ends;
+}
+
+void CenterBeatTransitions(std::span<BeatShot> shots, const IncomingTransitions& incoming,
+                           ResolvedTransitions& resolved) {
+  if (incoming.empty()) return;
+  const auto reserve = [](const BeatShot& shot, bool lead, MediaTimestamp requested) {
+    if (shot.extendable) return requested;
+    // Keep the source boundary chosen for an authored trim on the original beat grid.
+    if (shot.fixed_trim && lead != shot.clip.reverse) return MediaTimestamp{};
+    const auto spare = Difference(shot.clip.available_duration, shot.clip.duration);
+    return std::min(requested, Difference(spare, Add(shot.lead, shot.tail)), Before);
+  };
+  for (std::size_t index = 1; index < shots.size(); ++index) {
+    auto& from = shots[index - 1];
+    auto& to = shots[index];
+    const auto found = incoming.find(to.clip.node->key);
+    if (found == incoming.end()) continue;
+    const auto& transition = *found->second;
+    if (transition.from != from.clip.node->key)
+      throw std::invalid_argument("A beat transition needs adjacent shots on the beat track: " + transition.key);
+    const auto beat = to.clip.placement->start;
+    auto half = Retime(*transition.overlap, {2, 1}, {1, 1});
+    // Leave the previous transition's incoming wing intact when this shot also transitions out.
+    half = std::min(half, Difference(from.clip.duration, from.lead), Before);
+    half = std::min(half, to.clip.duration, Before);
+    half = std::min(reserve(from, false, half), reserve(to, true, half), Before);
+    from.tail = to.lead = half;
+    resolved.emplace(transition.key, TimeRange{Difference(beat, half), Add(beat, half)});
+  }
+
+  for (auto& shot : shots) {
+    auto& clip = shot.clip;
+    const auto placement = *clip.placement;
+    clip.placement = TimeRange{Difference(placement.start, shot.lead), Add(placement.end, shot.tail)};
+    clip.duration = Add(clip.duration, Add(shot.lead, shot.tail));
+  }
+}
+
+void PlaceBeatCut(const SceneTemplate& source, const TemplateInputs& inputs, std::span<ClipInput> clips,
+                  const IncomingTransitions& incoming, ResolvedTransitions& resolved) {
+  const auto& cut = *source.beat_cut;
+  const auto& scene = source.scene;
+  const auto slot = std::ranges::find(source.media_slots, cut.music_slot, &SceneTemplate::MediaSlot::name);
+  if (source.placement != TemplatePlacement::Explicit || slot == source.media_slots.end() ||
+      slot->kind != TrackKind::Audio || slot->live || slot->entity_keys.size() != 1 ||
+      (cut.preset && slot->default_resource != cut.preset->source))
+    throw std::invalid_argument("A beat cut needs one explicit soundtrack slot and matching preset markers");
+  const auto music = std::ranges::find_if(clips, [&](const auto& clip) { return clip.node->key == slot->entity_keys[0]; });
+  if (music == clips.end() || music->reverse || music->placement || IsPagComposition(scene, music->node->parent))
+    throw std::invalid_argument("A beat-cut soundtrack needs a forward audio clip with automatic placement");
+
+  std::vector<BeatShot> shots;
+  for (const auto& node : SceneTemplateAccess::Nodes(scene)) {
+    const auto* length = scene.Find<BeatLength>(node.key);
+    if (!length) continue;
+    const auto clip = std::ranges::find(clips, &node, &ClipInput::node);
+    const auto* track = scene.Find<TrackKind>(node.parent);
+    if (!length->beats || clip == clips.end() || clip->placement || !track || *track != TrackKind::Video ||
+        (!shots.empty() && shots.front().clip.node->parent != node.parent))
+      throw std::invalid_argument("Invalid beat-cut shot: " + node.key);
+    const bool fixed_trim = scene.Find<SourceTiming>(node.key) != nullptr;
+    shots.push_back({*clip, *length, fixed_trim, clip->media->source.still_image && !fixed_trim});
+  }
+  if (shots.empty() || std::ranges::any_of(clips, [&](const auto& clip) {
+        return clip.node->parent == shots.front().clip.node->parent && !scene.Find<BeatLength>(clip.node->key);
+      })) throw std::invalid_argument("A beat cut needs beat lengths for all clips on its visual track");
+
+  const auto& supplied = SceneTemplateAccess::Beats(inputs);
+  const bool replaced = std::ranges::any_of(SceneTemplateAccess::Media(inputs), [&](const auto& input) {
+    return input.slot == cut.music_slot;
+  });
+  const auto* beats = supplied ? &*supplied : cut.preset && !replaced ? &*cut.preset : nullptr;
+  if (!beats || beats->source != music->media->key || beats->track != music->track->id)
+    throw std::invalid_argument("Beat markers must match the selected soundtrack: " + cut.music_slot);
+  const auto& available = music->track->presentation;
+  const auto& times = beats->times;
+  if (std::ranges::any_of(times, [&](auto at) {
+        return !at.timescale || Before(at, available.start) || Before(available.end, at);
+      }) || std::adjacent_find(times.begin(), times.end(), [](auto a, auto b) { return !Before(a, b); }) != times.end())
+    throw std::invalid_argument("Beat markers must increase within the soundtrack's presentation range");
+  const auto trim_start = Add(available.start, music->source_start);
+  const auto trim_end = Add(trim_start, music->duration);
+  const auto first = std::ranges::lower_bound(times, trim_start, Before);
+  const auto end = std::ranges::upper_bound(first, times.end(), trim_end, Before);
+  const std::span<const MediaTimestamp> points(first, end);
+  if (points.size() <= shots.size())
+    throw std::invalid_argument("The soundtrack has too few beat intervals for the template shots");
+  const auto ends = FitBeatShots(shots, points);
+  MediaTimestamp start;
+  for (std::size_t i = 0; i < shots.size(); ++i) {
+    auto& clip = shots[i].clip;
+    const auto finish = Difference(points[ends[i]], points.front());
+    clip.placement = TimeRange{start, finish};
+    clip.duration = Difference(finish, start);
+    start = finish;
+  }
+  music->source_start = Difference(points.front(), available.start);
+  music->duration = start;
+  music->placement = TimeRange{{}, start};
+  CenterBeatTransitions(shots, incoming, resolved);
 }
 
 MediaSource CompositionMedia(const ClipSource& source, const AssetSource& media, const AssetTrack& track,
@@ -417,7 +700,7 @@ void SetClipEffects(ProjectEdit& edit, ClipId id, const SceneDefinition& scene, 
   const auto count = std::size_t(bool(beauty)) + std::size_t(bool(crop)) + std::size_t(bool(transform)) +
       std::size_t(bool(background)) + masks + std::size_t(bool(scene.Find<SourceTiming>(key))) +
       std::size_t(bool(scene.Find<TimeRange>(key))) + std::size_t(bool(scene.Find<AudioMix>(key))) +
-      std::size_t(bool(scene.Find<VoiceEffect>(key)));
+      std::size_t(bool(scene.Find<VoiceEffect>(key))) + std::size_t(bool(scene.Find<BeatLength>(key)));
   if (node.components.size() != count || masks != std::size_t(bool(background)) ||
       (transform && (!transform->Validate() || transform->pivot != Point{.5F, .5F})))
     throw std::invalid_argument("Unsupported template media component: " + key);
@@ -450,19 +733,31 @@ void AssembleProject(ProjectEdit& edit, const ProjectSnapshot& base, const Resou
     if (!IsPagComposition(scene, node.parent) && source.placement == TemplatePlacement::Parallel &&
         (!shared_duration || Before(clip.duration, *shared_duration))) shared_duration = clip.duration;
   }
-
   struct Track {
     TrackId id;
     std::optional<TrackId> original_audio;
     MediaTimestamp end;
+    std::string_view previous;
+    MediaTimestamp previous_start;
   };
   using TrackKey = std::pair<std::string_view, TrackKind>;
   std::map<TrackKey, Track> tracks;
   std::map<std::string_view, ClipId> ids;
+  IncomingTransitions incoming_transitions;
+  ResolvedTransitions resolved_transitions;
   std::vector<EditTarget> targets;
   MediaTimestamp end;
   const Script* frame_script = nullptr;
   for (const auto& node : nodes) {
+    if (node.overlap) {
+      const auto* script = scene.Find<Script>(node.key);
+      const auto valid_effect = (script && script->kind == ScriptKind::Transition) ||
+          scene.Find<MaskTransition>(node.key) || scene.Find<PagTransition>(node.key);
+      if (!valid_effect || (source.placement != TemplatePlacement::Sequence && !source.beat_cut) ||
+          scene.Find<TimeRange>(node.key) ||
+          !incoming_transitions.emplace(node.to, &node).second)
+        throw std::invalid_argument("Invalid automatic transition on a sequential or beat-cut track: " + node.key);
+    }
     if (const auto* kind = scene.Find<TrackKind>(node.key)) {
       if (!node.parent.empty() || !node.from.empty() || node.components.size() != 1)
         throw std::invalid_argument("Invalid authored track: " + node.key);
@@ -473,6 +768,7 @@ void AssembleProject(ProjectEdit& edit, const ProjectSnapshot& base, const Resou
       frame_script = script;
     }
   }
+  if (source.beat_cut) PlaceBeatCut(source, inputs, clips, incoming_transitions, resolved_transitions);
   for (const auto& node : nodes) {
     const auto& key = node.key;
     if (IsPagComposition(scene, node.parent)) continue;
@@ -494,6 +790,8 @@ void AssembleProject(ProjectEdit& edit, const ProjectSnapshot& base, const Resou
       ids.emplace(key, id);
       targets.push_back(EditTarget::ForClip(id));
       track->second.end = std::max(track->second.end, placement.end, Before);
+      track->second.previous = key;
+      track->second.previous_start = placement.start;
       end = std::max(end, placement.end, Before);
       continue;
     }
@@ -505,9 +803,18 @@ void AssembleProject(ProjectEdit& edit, const ProjectSnapshot& base, const Resou
     auto track = tracks.find(track_key);
     if (track == tracks.end()) track = tracks.emplace(track_key, Track{edit.AddTrack(kind)}).first;
     const auto duration = shared_duration.value_or(clip.duration);
-    const auto* explicit_range = scene.Find<TimeRange>(key);
-    const auto start = source.placement == TemplatePlacement::Sequence ? track->second.end : MediaTimestamp{};
-    const auto placed = explicit_range ? *explicit_range : TimeRange{start, Add(start, duration)};
+    auto start = source.placement == TemplatePlacement::Sequence ? track->second.end : MediaTimestamp{};
+    if (const auto incoming = incoming_transitions.find(key);
+        !source.beat_cut && incoming != incoming_transitions.end()) {
+      const auto& transition = *incoming->second;
+      const auto overlap = *transition.overlap;
+      if (kind != TrackKind::Video || track->second.previous != transition.from || !Before(overlap, duration) ||
+          !Before(overlap, Difference(track->second.end, track->second.previous_start)))
+        throw std::invalid_argument("The transition needs two adjacent visual clips longer than its overlap: " + transition.key);
+      start = Difference(start, overlap);
+      resolved_transitions.emplace(transition.key, TimeRange{start, track->second.end});
+    }
+    const auto placed = clip.placement ? *clip.placement : TimeRange{start, Add(start, duration)};
     const auto insert = [&](TrackId destination, const AssetTrack& media_track) {
       const auto trim = Add(media_track.presentation.start, clip.source_start);
       return edit.InsertClip(destination, {{clip.media->key, media_track.id, {trim, Add(trim, duration)}, clip.reverse},
@@ -532,21 +839,36 @@ void AssembleProject(ProjectEdit& edit, const ProjectSnapshot& base, const Resou
       if (voice) edit.SetVoiceEffect(id, *voice);
     }
     track->second.end = std::max(track->second.end, placed.end, Before);
+    track->second.previous = key;
+    track->second.previous_start = placed.start;
     end = std::max(end, placed.end, Before);
   }
   for (const auto& node : nodes) {
     if (node.from.empty()) continue;
     const auto from = ids.find(node.from), to = ids.find(node.to);
-    const auto* range = scene.Find<TimeRange>(node.key);
+    const auto* authored_range = scene.Find<TimeRange>(node.key);
+    const auto resolved = resolved_transitions.find(node.key);
+    const auto* range = resolved == resolved_transitions.end() ? authored_range : &resolved->second;
     const auto* mask = scene.Find<MaskTransition>(node.key);
     const auto* pag = scene.Find<PagTransition>(node.key);
     const auto* script = scene.Find<Script>(node.key);
-    if (from == ids.end() || to == ids.end() || !range || !node.parent.empty() || node.components.size() != 2 ||
+    if (from == ids.end() || to == ids.end() || !range || !node.parent.empty() ||
+        node.components.size() != 1 + std::size_t(authored_range != nullptr) ||
         std::size_t(bool(mask)) + std::size_t(bool(pag)) + std::size_t(bool(script)) != 1)
       throw std::invalid_argument("Invalid template transition: " + node.key);
-    if (mask) edit.SetTransition(from->second, to->second, {*range, *mask});
+    if (source.beat_cut && resolved != resolved_transitions.end() && range->start == range->end) continue;
+    const auto actual = Difference(range->end, range->start);
+    if (mask) {
+      auto effect = *mask;
+      if (node.overlap && actual != *node.overlap) RetimeTransitionKeys(effect.feather_keys, *node.overlap, actual);
+      edit.SetTransition(from->second, to->second, {*range, std::move(effect)});
+    }
     if (pag) edit.SetTransition(from->second, to->second, {*range, *pag});
-    if (script) edit.SetTransition(from->second, to->second, {*range, *script});
+    if (script) {
+      auto effect = *script;
+      if (node.overlap && actual != *node.overlap) RetimeTransitionParameters(effect, *node.overlap, actual);
+      edit.SetTransition(from->second, to->second, {*range, std::move(effect)});
+    }
   }
   VisitOverlays(source, inputs, catalog, [&](const Node& node, auto overlay) {
     if (node.parent.empty()) {
@@ -691,27 +1013,27 @@ detail::CaptureTemplate detail::ResolveCaptureTemplate(const ResourceInputs& res
   return result;
 }
 
-SceneTemplate OpenSceneTemplate(const ResourceInputs& resources, const ResourceRef& reference) {
+SceneTemplate SceneTemplate::FromResource(const ResourceInputs& resources, const ResourceRef& reference) {
   const auto catalog = detail::ResourceAccess::Catalog(resources);
   if (!catalog) throw std::invalid_argument("Missing scene template resources: " + reference.key);
   return catalog->Get<SceneTemplate>(reference);
 }
 
-PreparedEdit PrepareTemplateEdit(const Project& project, const SceneTemplate& source, const TemplateInputs& inputs) {
+PreparedEdit SceneTemplate::PrepareEdit(const Project& project, const TemplateInputs& inputs) const {
   const auto base = project.Snapshot();
-  if (base->canvas_size != source.scene.canvas_size || !base->tracks.empty() || !base->overlays.Empty() ||
+  if (base->canvas_size != scene.canvas_size || !base->tracks.empty() || !base->overlays.Empty() ||
       !base->scripts.empty())
     throw std::invalid_argument("Template assembly needs an empty project with the authored canvas");
   const auto& catalog = *detail::ResourceAccess::Catalog(*base);
-  ValidateSlots(source, inputs, catalog);
-  auto prepared = project.PrepareEdit([&](ProjectEdit& edit) { AssembleProject(edit, *base, catalog, source, inputs); });
+  ValidateSlots(*this, inputs, catalog);
+  auto prepared = project.PrepareEdit([&](ProjectEdit& edit) { AssembleProject(edit, *base, catalog, *this, inputs); });
   detail::SceneTemplateAccess::RequireAvailableMedia(prepared);
   return prepared;
 }
 
-Project CreateTemplateProject(const ResourceInputs& resources, const SceneTemplate& source, const TemplateInputs& inputs) {
-  Project project(source.scene.canvas_size, resources);
-  const auto revision = project.CommitEdit(PrepareTemplateEdit(project, source, inputs));
+Project SceneTemplate::CreateProject(const ResourceInputs& resources, const TemplateInputs& inputs) const {
+  Project project(scene.canvas_size, resources);
+  const auto revision = project.CommitEdit(PrepareEdit(project, inputs));
   return Project::FromSnapshot(*revision);
 }
 

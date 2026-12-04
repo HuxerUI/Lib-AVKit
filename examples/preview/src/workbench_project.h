@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -95,5 +96,15 @@ huxerui::Rect FitWorkbenchInset(huxerui::Rect bounds, huxerui::avkit::PixelSize 
 WorkbenchDocument MakeWorkbenchTemplate(const huxerui::avkit::ResourceInputs& resources,
                                         const huxerui::avkit::ResourceRef& reference, std::string title,
                                         std::vector<huxerui::avkit::AssetSource> assets);
+
+struct WorkbenchTemplateCandidate {
+  std::shared_ptr<huxerui::avkit::Project> project;
+  huxerui::avkit::PreparedEdit edit;
+};
+
+WorkbenchTemplateCandidate PrepareWorkbenchBeatCut(huxerui::avkit::ResourceInputs resources,
+    const huxerui::avkit::ResourceRef& reference, std::vector<huxerui::avkit::AssetSource> assets,
+    const huxerui::File& data, const huxerui::RawAsset& builtin_music, const std::optional<huxerui::File>& music,
+    std::stop_token stop);
 
 } // namespace avkit_preview

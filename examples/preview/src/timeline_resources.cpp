@@ -4,6 +4,7 @@
 #include <huxerui/avkit/template.h>
 
 #include <array>
+#include <tuple>
 #include <utility>
 
 namespace avkit_preview {
@@ -43,6 +44,27 @@ std::shared_ptr<const ResourceInputs> LoadWorkbenchResources(const Resources& re
   add_template("stage-cut", {640, 360}, 6, false);
   add_template("portrait", {360, 640}, 5, false);
   add_template("picture-in-picture", {640, 360}, 6, true);
+
+  SceneTemplate beat_cut;
+  beat_cut.scene.canvas_size = {640, 360};
+  beat_cut.scene.AddEntity("main-track");
+  beat_cut.scene.Assign("main-track", TrackKind::Video);
+  for (const auto& [key, label, beats] : {std::tuple{"opening", "开场", 4U},
+                                        std::tuple{"accent", "节奏切点", 2U}, std::tuple{"ending", "收尾", 4U}}) {
+    beat_cut.scene.AddEntity(key, "main-track");
+    beat_cut.scene.Assign(key, BeatLength{beats});
+    beat_cut.media_slots.push_back({label, {key}});
+  }
+  beat_cut.scene.AddEntity("soundtrack");
+  beat_cut.scene.Assign("soundtrack", TrackKind::Audio);
+  beat_cut.scene.AddEntity("music", "soundtrack");
+  const ResourceRef music{"music/beat-cut-v1"};
+  beat_cut.media_slots.push_back({"bgm", {"music"}, TrackKind::Audio, music});
+  MusicBeats preset{music, 1, {}};
+  for (std::int64_t i = 0; i < 18; ++i) preset.times.push_back({i, 2});
+  beat_cut.beat_cut = BeatCut{"bgm", std::move(preset)};
+  catalog.RegisterResource({"beat-cut"}, std::move(beat_cut));
+
   const auto raw = [&](RawResource resource) { return resources.GetRawResource(resource); };
   for (const auto& transition : kWorkbenchTransitions)
     catalog.RegisterScript({transition.key}, raw(transition.script));

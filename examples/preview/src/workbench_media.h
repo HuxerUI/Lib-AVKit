@@ -74,6 +74,7 @@ struct EditorMonitorViews {
   std::function<bool()> finish_preview_edit;
   const char* back_label{"返回工作台"};
   huxerui::State<std::shared_ptr<huxerui::avkit::TimelinePreviewSession>> strip_preview;
+  bool preview_only{};
 };
 
 [[huxerui::composable]] huxerui::View WorkbenchCropEditor(const CropPage& page,

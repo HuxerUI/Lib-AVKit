@@ -259,7 +259,7 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
   Lifecycle([active, editing_preview] {
     if (active && editing_preview) active->Pause();
   }, active, editing_preview);
-  const auto drag = preview_drag();
+  const auto drag = preview_drag ? preview_drag() : std::nullopt;
   Lifecycle([active, pending = session.pending, drag] {
     if (!active) return;
     if (drag) active->Pause();
@@ -351,13 +351,13 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
         .With(InheritForeground{}, Frame{.width = 19.0F, .height = 19.0F}),
         status.playing ? "暂停" : "播放", theme, play, allowed && bool(active) && !editing_preview)
         .With(Frame{.width = 46.0F, .height = 36.0F}),
-    Row{
+    views.preview_only ? View(Spacer().With(Grow())) : View(Row {
       Spacer(),
       WorkbenchTool(app::images::icons_undo, "撤销", theme, [change_history] { change_history(false); },
                     allowed && !editing_preview && document && document->project->CanUndo(), false),
       WorkbenchTool(app::images::icons_redo, "重做", theme, [change_history] { change_history(true); },
                     allowed && !editing_preview && document && document->project->CanRedo(), false),
-    }.With(Grow(), CrossAlign(CrossAxisAlignment::Center)),
+    }.With(Grow(), CrossAlign(CrossAxisAlignment::Center))),
   }.With(Frame{.height = 48.0F}, Padding(EdgeInsets::Symmetric(12.0F, 0.0F)),
         CrossAlign(CrossAxisAlignment::Center), Background(theme.colors.surface));
 
@@ -380,7 +380,7 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
     return [poll] { poll.Cancel(); };
   }, export_work);
   const auto export_probe = UseState(std::optional<std::pair<PixelSize, bool>>{});
-  const auto largest = has_media ? std::optional(ExportSize(project->canvas_size, 2160U)) : std::nullopt;
+  const auto largest = has_media && !views.preview_only ? std::optional(ExportSize(project->canvas_size, 2160U)) : std::nullopt;
   Lifecycle([tasks, export_probe, largest] {
     TaskHandle probe;
     if (largest) probe = tasks.Launch([export_probe, largest]() -> Task<void> {
@@ -494,6 +494,7 @@ View EditorMonitor(WorkbenchContext context, std::shared_ptr<const ProjectSnapsh
               Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch), ClipChildren{}),
     std::move(transport),
   }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+  if (views.preview_only) return stage;
   View monitor = Column{
     Row{
       wide ? View{} : WorkbenchBack(views.back_label,

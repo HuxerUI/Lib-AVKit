@@ -56,7 +56,7 @@ CaptureDevice UseCaptureDevice(State<bool> robot, State<bool> sticker, FaceBeaut
   Lifecycle([=] {
     try {
       const auto catalog = LoadWorkbenchResources(*resources);
-      auto stage = OpenSceneTemplate(*catalog, kStageSceneTemplate);
+      auto stage = SceneTemplate::FromResource(*catalog, kStageSceneTemplate);
       stage.scene.Assign(stage.media_slots.front().entity_keys.front(), beauty);
       auto capture_effects = std::make_shared<CaptureEffects>(canvas, *catalog, stage, TemplateInputs{});
       Overlays overlays;
